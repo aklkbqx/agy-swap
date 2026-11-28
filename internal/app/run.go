@@ -591,8 +591,7 @@ func readLogChunkFrom(logPath string, offset int64, maxBytes int64) ([]byte, int
 }
 
 func hasChildFlushMarker(text string) bool {
-	return strings.Contains(text, "CLI store manager shutting down") ||
-		strings.Contains(text, "Stopping conversation stream")
+	return strings.Contains(text, "Stopping conversation stream")
 }
 
 func (a *Application) escalateChildDrain(

@@ -419,20 +419,95 @@ func parseUserInputWithUploads(raw string) (string, []string) {
 	return cleaned, uploads
 }
 
+func isCommandMetadataLine(lower string) bool {
+	return strings.HasPrefix(lower, "created at:") || strings.HasPrefix(lower, "completed at:")
+}
+
+func isCommandResultGeneric(text string) bool {
+	var bodyLines []string
+	for _, rawLine := range strings.Split(text, "\n") {
+		trim := strings.TrimSpace(rawLine)
+		if trim == "" {
+			continue
+		}
+		if isCommandMetadataLine(strings.ToLower(trim)) {
+			continue
+		}
+		bodyLines = append(bodyLines, trim)
+	}
+	if len(bodyLines) == 0 {
+		return false
+	}
+	first := bodyLines[0]
+	if strings.HasPrefix(first, "Showing lines ") ||
+		(strings.HasPrefix(first, "Made ") && strings.Contains(first, " replacement")) ||
+		first == "OK" ||
+		first == "Created file." ||
+		first == "Plan mode is on." ||
+		first == "Plan mode is off." ||
+		strings.HasPrefix(first, "Task: ") {
+		return false
+	}
+	for _, line := range bodyLines {
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "command exited with code") ||
+			strings.HasPrefix(lower, "command output:") ||
+			strings.HasPrefix(lower, "tool is running as a background task") ||
+			strings.HasPrefix(lower, "command timed out") ||
+			strings.HasPrefix(lower, "exit status ") {
+			return true
+		}
+	}
+	return false
+}
+
+func firstRawText(values ...any) string {
+	for _, v := range values {
+		if s, ok := v.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
 func summarizeCommandOutcome(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	lines := strings.Split(raw, "\n")
-	var picked []string
-	for _, line := range lines {
+	var bodyLines []string
+	for _, line := range strings.Split(raw, "\n") {
 		trim := strings.TrimSpace(line)
 		if trim == "" {
 			continue
 		}
 		lower := strings.ToLower(trim)
-		if strings.Contains(lower, "command exited with code") ||
+		if strings.HasPrefix(lower, "task description:") {
+			break
+		}
+		if isCommandMetadataLine(lower) ||
+			strings.HasPrefix(lower, "the tool's output was truncated") ||
+			strings.HasPrefix(lower, "here is a preview") ||
+			lower == "command output:" {
+			continue
+		}
+		bodyLines = append(bodyLines, trim)
+	}
+	if len(bodyLines) == 0 {
+		return ""
+	}
+	var picked []string
+	for _, trim := range bodyLines {
+		lower := strings.ToLower(trim)
+		if strings.HasPrefix(lower, "tool is running as a background task") {
+			picked = append(picked, trim)
+			break
+		}
+		if strings.HasPrefix(lower, "command exited with code") ||
+			strings.HasPrefix(lower, "command timed out") ||
+			strings.HasPrefix(lower, "exit status ") ||
 			strings.HasPrefix(trim, "FAIL") ||
 			strings.HasPrefix(trim, "PASS") ||
 			strings.Contains(lower, "error:") {
@@ -443,12 +518,7 @@ func summarizeCommandOutcome(raw string) string {
 		}
 	}
 	if len(picked) == 0 {
-		for _, line := range lines {
-			if trim := strings.TrimSpace(line); trim != "" {
-				picked = append(picked, trim)
-				break
-			}
-		}
+		picked = append(picked, bodyLines[0])
 	}
 	return truncateUTF8(strings.Join(picked, " · "), 180)
 }
@@ -562,6 +632,10 @@ func applyPathReplacements(text string, replacements map[string]string) string {
 	return text
 }
 
+func isCheckpointTopHeading(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "# ") || strings.HasPrefix(trimmed, "## ")
+}
+
 func compactCheckpointDigest(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -574,9 +648,15 @@ func compactCheckpointDigest(raw string) string {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	inFence := false
 	hasHeading := false
 	for _, l := range lines {
-		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+		trim := strings.TrimSpace(l)
+		if strings.HasPrefix(trim, "```") || strings.HasPrefix(trim, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if !inFence && isCheckpointTopHeading(trim) {
 			hasHeading = true
 			break
 		}
@@ -591,9 +671,17 @@ func compactCheckpointDigest(raw string) string {
 	}
 	var sections []section
 	var cur *section
+	inFence = false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#") {
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			if cur != nil {
+				cur.body = append(cur.body, line)
+			}
+			continue
+		}
+		if !inFence && isCheckpointTopHeading(trimmed) {
 			sections = append(sections, section{heading: trimmed})
 			cur = &sections[len(sections)-1]
 			continue
@@ -812,9 +900,10 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 	var turns []handoffTurn
 	var allEditedOrder []string
 	var postCPEditedOrder []string
+	var allCmds []handoffCmdOutcome
 	var postCPCmds []handoffCmdOutcome
 	seenCheckpoint := false
-	awaitingCmdResult := false
+	pendingCmdResults := 0
 	lastTurnInterrupted := false
 
 	recordEdit := func(raw string) {
@@ -825,6 +914,19 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 		allEditedOrder = append(allEditedOrder, cleaned)
 		if seenCheckpoint {
 			postCPEditedOrder = append(postCPEditedOrder, cleaned)
+		}
+	}
+	appendCmd := func(list []handoffCmdOutcome, cmdLine string) []handoffCmdOutcome {
+		list = append(list, handoffCmdOutcome{Command: truncateUTF8(cmdLine, 140)})
+		if len(list) > maxHandoffCommands {
+			list = list[len(list)-maxHandoffCommands:]
+		}
+		return list
+	}
+	attachCmdSummary := func(list []handoffCmdOutcome, pending int, summary string) {
+		idx := len(list) - pending
+		if idx >= 0 && idx < len(list) && list[idx].Summary == "" {
+			list[idx].Summary = summary
 		}
 	}
 
@@ -849,6 +951,7 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 
 						kind := strings.ToUpper(strings.TrimSpace(getString(entry, "type")))
 						calls := collectEntryToolCalls(entry)
+						runCmdsInEntry := 0
 						for _, call := range calls {
 							name := strings.ToLower(strings.TrimSpace(firstNonEmptyText(call["name"], call["tool"], call["tool_name"])))
 							args := parseToolCallArgs(call)
@@ -869,19 +972,19 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 								}
 							case name == "exit_plan_mode":
 								if args != nil {
-									if p := strings.TrimSpace(firstNonEmptyText(args["plan"], args["reason"])); p != "" {
+									if p := firstRawText(args["plan"], args["reason"]); p != "" {
 										latestPlan = p
 									}
 								}
 							case name == "run_command":
 								if args != nil {
-									cmdLine := strings.TrimSpace(firstNonEmptyText(args["CommandLine"], args["command"], args["cmd"]))
-									if cmdLine != "" && seenCheckpoint {
-										postCPCmds = append(postCPCmds, handoffCmdOutcome{Command: truncateUTF8(cmdLine, 140)})
-										if len(postCPCmds) > maxHandoffCommands {
-											postCPCmds = postCPCmds[len(postCPCmds)-maxHandoffCommands:]
+									cmdLine := strings.Join(strings.Fields(firstRawText(args["CommandLine"], args["command"], args["cmd"])), " ")
+									if cmdLine != "" {
+										allCmds = appendCmd(allCmds, cmdLine)
+										if seenCheckpoint {
+											postCPCmds = appendCmd(postCPCmds, cmdLine)
 										}
-										awaitingCmdResult = true
+										runCmdsInEntry++
 									}
 								}
 							}
@@ -895,16 +998,21 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 								seenCheckpoint = true
 								postCPEditedOrder = nil
 								postCPCmds = nil
-								awaitingCmdResult = false
+								pendingCmdResults = 0
 							}
 						case "GENERIC":
-							if awaitingCmdResult && len(postCPCmds) > 0 {
-								if text := extractTranscriptText(entry, "content", "text", "output"); text != "" {
-									postCPCmds[len(postCPCmds)-1].Summary = summarizeCommandOutcome(text)
-									awaitingCmdResult = false
+							if pendingCmdResults > 0 {
+								if text := extractTranscriptText(entry, "content", "text", "output"); text != "" && isCommandResultGeneric(text) {
+									summary := summarizeCommandOutcome(text)
+									attachCmdSummary(allCmds, pendingCmdResults, summary)
+									if seenCheckpoint {
+										attachCmdSummary(postCPCmds, pendingCmdResults, summary)
+									}
+									pendingCmdResults--
 								}
 							}
 						case "USER_INPUT":
+							pendingCmdResults = 0
 							source := strings.ToUpper(strings.TrimSpace(firstNonEmptyText(entry["source"], entry["input_source"])))
 							if source == "" || source == "USER_EXPLICIT" || source == "USER" {
 								if rawText := extractTranscriptText(entry, "content", "text", "user_input", "message"); rawText != "" {
@@ -914,6 +1022,7 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 								}
 							}
 						case "PLANNER_RESPONSE":
+							pendingCmdResults = runCmdsInEntry
 							text := extractTranscriptText(entry, "content", "response", "text", "message")
 							if text != "" {
 								turns = append(turns, handoffTurn{role: "assistant", text: text})
@@ -1010,15 +1119,24 @@ func buildCleanHandoffBrief(home, convID, cwd string, maxBytes int) (handoffBrie
 		}
 	}
 
+	chosenCmds := postCPCmds
+	if len(chosenCmds) == 0 {
+		chosenCmds = allCmds
+	}
+
 	var deltaSB strings.Builder
-	if len(recentEdits) > 0 || len(postCPCmds) > 0 {
-		deltaSB.WriteString("\n## Post-Checkpoint Changes & Recently Modified Files\n")
+	if len(recentEdits) > 0 || len(chosenCmds) > 0 {
+		if seenCheckpoint {
+			deltaSB.WriteString("\n## Post-Checkpoint Changes & Recently Modified Files\n")
+		} else {
+			deltaSB.WriteString("\n## Recent Changes & Commands\n")
+		}
 		for _, p := range recentEdits {
 			deltaSB.WriteString("- `" + redactHandoffText(p, convID) + "`\n")
 		}
-		if len(postCPCmds) > 0 {
+		if len(chosenCmds) > 0 {
 			deltaSB.WriteString("\n### Recent Commands\n")
-			for _, c := range postCPCmds {
+			for _, c := range chosenCmds {
 				line := "- `" + redactHandoffText(c.Command, convID) + "`"
 				if c.Summary != "" {
 					line += " -> " + redactHandoffText(c.Summary, convID)

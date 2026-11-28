@@ -249,3 +249,107 @@ func TestHandoffV2StartupErrorFilter(t *testing.T) {
 		t.Fatal("real agent executor 429/401 errors must still be detected")
 	}
 }
+
+func TestCompactCheckpointDigestPreservesSubheadingsAndCodeComments(t *testing.T) {
+	checkpoint := strings.Join([]string{
+		"# Resuming from a compaction",
+		"You are continuing work on the task described above.",
+		"",
+		"## 2. Progress",
+		"### Stage 2 Implementation",
+		"- Wired sessions table",
+		"```bash",
+		"# shell comment",
+		"echo ok",
+		"```",
+		"",
+		"## 3. Code Map",
+		"### Internal Helpers",
+		"- Should be dropped completely",
+		"",
+		"## 6. Next Steps",
+		"### Verification",
+		"1. Run race tests",
+	}, "\n")
+
+	digest := compactCheckpointDigest(checkpoint)
+	for _, want := range []string{
+		"### Stage 2 Implementation",
+		"Wired sessions table",
+		"# shell comment",
+		"echo ok",
+		"### Verification",
+		"1. Run race tests",
+	} {
+		if !strings.Contains(digest, want) {
+			t.Fatalf("compactCheckpointDigest missing %q:\n%s", want, digest)
+		}
+	}
+	for _, forbidden := range []string{
+		"Resuming from a compaction",
+		"Code Map",
+		"Internal Helpers",
+		"Should be dropped completely",
+	} {
+		if strings.Contains(digest, forbidden) {
+			t.Fatalf("compactCheckpointDigest should drop %q:\n%s", forbidden, digest)
+		}
+	}
+}
+
+func TestHandoffV2PreservesCommandsWithoutCheckpointAndIgnoresParallelReadFile(t *testing.T) {
+	home := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "no-cp-repo")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	convID := "22345678-1234-1234-1234-1234567890ab"
+	logsDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	readFileGeneric := "Created At: 2026-11-28T23:00:00+07:00\nCompleted At: 2026-11-28T23:00:00+07:00\nShowing lines 420-450 of 1421\n435: if strings.Contains(lower, \"command exited with code\") {\n"
+	cmd1Generic := "Created At: 2026-11-28T23:00:01+07:00\nCompleted At: 2026-11-28T23:00:02+07:00\nCommand exited with code 1.\n\nCommand output:\n-> Created At: ignored-stdout-preview\nFAIL internal/app/run_test.go\n"
+	cmd2Generic := "Created At: 2026-11-28T23:00:03+07:00\nTool is running as a background task with task id: conv/task-1\nTask Description: set -e\necho error: ignore-script-body\n"
+
+	lines := []string{
+		`{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":1,"content":"Fix race test"}`,
+		`{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"exit_plan_mode","args":{"plan":"### Step A\nDo work"}},{"name":"read_file","args":{"Path":"handoff.go"}},{"name":"run_command","args":{"CommandLine":"set -e\ngo test ./internal/app"}}]}`,
+		fmt.Sprintf(`{"type":"GENERIC","step_index":3,"content":%q}`, "Plan mode is off."),
+		fmt.Sprintf(`{"type":"GENERIC","step_index":4,"content":%q}`, readFileGeneric),
+		fmt.Sprintf(`{"type":"GENERIC","step_index":5,"content":%q}`, cmd1Generic),
+		`{"type":"PLANNER_RESPONSE","step_index":6,"tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60"}}]}`,
+		fmt.Sprintf(`{"type":"GENERIC","step_index":7,"content":%q}`, cmd2Generic),
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "transcript_full.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := buildCleanHandoffBrief(home, convID, workspace, defaultHandoffMaxBytes)
+	if err != nil {
+		t.Fatalf("buildCleanHandoffBrief failed: %v", err)
+	}
+	for _, want := range []string{
+		"### Step A\nDo work",
+		"set -e go test ./internal/app",
+		"Command exited with code 1.",
+		"FAIL internal/app/run_test.go",
+		"sleep 60",
+		"Tool is running as a background task",
+	} {
+		if !strings.Contains(res.Markdown, want) {
+			t.Fatalf("handoff brief missing %q:\n%s", want, res.Markdown)
+		}
+	}
+	for _, forbidden := range []string{
+		"Showing lines 420-450",
+		"Created At:",
+		"set -ego",
+		"ignore-script-body",
+	} {
+		if strings.Contains(res.Markdown, forbidden) {
+			t.Fatalf("handoff brief leaked/mis-paired %q:\n%s", forbidden, res.Markdown)
+		}
+	}
+}

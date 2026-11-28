@@ -37,10 +37,20 @@ func TestAutoSwapHelperProcess(t *testing.T) {
 	appendLog("E1128 19:57:05.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached.: RESOURCE_EXHAUSTED")
 
 	go func() {
+		handled := false
 		for range sigCh {
-			if mode == "flush-hang" {
+			if handled {
+				continue
+			}
+			handled = true
+			switch mode {
+			case "flush-hang":
 				appendLog("I1128 19:57:05.100000 1 manager.go:1008] CLI store manager shutting down")
 				appendLog("I1128 19:57:05.101000 1 conversation_manager.go:1219] Stopping conversation stream")
+			case "store-then-stream":
+				appendLog("I1128 19:57:05.100000 1 manager.go:1008] CLI store manager shutting down")
+				time.Sleep(160 * time.Millisecond)
+				appendLog("I1128 19:57:05.260000 1 conversation_manager.go:1219] Stopping conversation stream")
 			}
 			// Intentionally keep sleeping/hanging until SIGKILL arrives.
 		}
@@ -91,6 +101,66 @@ func TestAutoSwapFastDrainEscalatesAfterFlushMarker(t *testing.T) {
 	}
 	if elapsed >= 1200*time.Millisecond {
 		t.Fatalf("expected fast-drain after flush marker (<1.2s, before 2s hard cap), took %v", elapsed)
+	}
+}
+
+func TestHasChildFlushMarkerRequiresStreamStop(t *testing.T) {
+	if hasChildFlushMarker("I1128 19:57:05.100000 1 manager.go:1008] CLI store manager shutting down") {
+		t.Fatal("store manager shutdown alone must not trigger SIGKILL grace before conversation stream stops")
+	}
+	if !hasChildFlushMarker("I1128 19:57:05.260000 1 conversation_manager.go:1219] Stopping conversation stream") {
+		t.Fatal("Stopping conversation stream must be recognized as child flush marker")
+	}
+}
+
+func TestAutoSwapFastDrainWaitsForStreamStopNotStoreShutdownOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGTERM escalation test")
+	}
+	origPoll := autoSwapPollInterval
+	origSettle := autoSwapSettleDelay
+	origGrace := autoSwapFlushGrace
+	origCap := autoSwapDrainHardCap
+	defer func() {
+		autoSwapPollInterval = origPoll
+		autoSwapSettleDelay = origSettle
+		autoSwapFlushGrace = origGrace
+		autoSwapDrainHardCap = origCap
+	}()
+	autoSwapPollInterval = 15 * time.Millisecond
+	autoSwapSettleDelay = 15 * time.Millisecond
+	autoSwapFlushGrace = 40 * time.Millisecond
+	autoSwapDrainHardCap = 2 * time.Second
+
+	t.Setenv("AGY_SWAP_TEST_HELPER", "store-then-stream")
+	a, _, _ := newPhaseTestApp(t)
+	a.stdinTTY = true
+	a.stdoutTTY = true
+	logPath := filepath.Join(t.TempDir(), "cli-swap-test-store-then-stream.log")
+
+	start := time.Now()
+	outcome := a.runManagedChild(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=^TestAutoSwapHelperProcess$", "--", "--log-file", logPath},
+		true,
+		start,
+		"user@example.invalid",
+		logPath,
+	)
+	elapsed := time.Since(start)
+	if outcome.Trigger != "quota" {
+		t.Fatalf("expected Trigger=quota, got %+v", outcome)
+	}
+	rawLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read helper log %q: %v", logPath, err)
+	}
+	if !strings.Contains(string(rawLog), "Stopping conversation stream") {
+		t.Fatalf("expected child to finish Stopping conversation stream before SIGKILL (elapsed=%v):\n%s", elapsed, string(rawLog))
+	}
+	if elapsed < 150*time.Millisecond || elapsed >= 1200*time.Millisecond {
+		t.Fatalf("expected drain to wait for stream stop (>=150ms) and escalate before 2s cap (<1.2s), took %v", elapsed)
 	}
 }
 
