@@ -133,6 +133,7 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 | `profile` / `bind` | Define account profiles and bind project directories to them |
 | `recommend` | Explain which account is safest to use now |
 | `run now` | Launch the configured CLI with the recommended or bound account |
+| `auto-swap` | Manage supervised CLI auto-swapping, inspect active sessions, and reset the circuit breaker |
 | `install-agy` | Download and install the Google Antigravity CLI (`agy`), verifying its SHA-512 checksum |
 | `doctor` | Check local storage, credentials, vault, and platform readiness |
 | `statusline` | Render or install a compact statusline for Starship, tmux, or zsh |
@@ -210,6 +211,32 @@ HOME="$PROFILE_HOME" AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1 "$AGY_BIN"
 ```
 
 On the first run, `agy` signs in for `$PROFILE_HOME` and keeps that session in `$PROFILE_HOME/.gemini`, while your normal terminals and the Antigravity IDE continue switching through `agy-swap`.
+
+### Supervised CLI auto-swapping
+
+When `auto_swap.enabled` is turned on, interactive `agy` launches run under `agy-swap run --auto-swap` automatically (passing through `--version`, `--help`, `--hub`, `conversations`, and subcommands, with `AGY_SWAP_NO_AUTO=1` to opt out for a single run).
+
+```bash
+# Enable or disable automatic supervised swapping
+agy-swap auto-swap enable
+agy-swap auto-swap disable
+
+# Show budgets, circuit state, active supervised sessions, and the latest handoff brief
+agy-swap auto-swap status
+
+# List running agy CLI sessions across terminals with auto-swap status and swap counts
+agy-swap auto-swap sessions
+agy-swap auto-swap sessions --json
+
+# Clear a tripped safety circuit breaker after reviewing accounts
+agy-swap auto-swap reset
+
+# Adjust handoff brief size (4096-65536 bytes, default 16384) and wait ceiling (300-28800s, default 7200)
+agy-swap config set auto_swap.handoff_max_bytes 16384
+agy-swap config set auto_swap.max_wait_seconds 7200
+```
+
+When a supervised run reaches quota exhaustion or an expired auth token, `agy-swap` reads the conversation ID from the supervised process log first, drains the process right after CLI store flush and stream-stop markers appear, prepares a clean handoff brief concurrently from `transcript_full.jsonl` (preserving recent user requests, step checklists, plans, post-checkpoint edits, command outcomes, and `git diff --stat`), and stages any recent uploaded images or plan files privately under `~/.gemini/agy-swap/handoffs/media/` with `0600` permissions and credential/ID redaction. If multiple terminals share an account when quota runs out, stale sessions adopt the already-switched account without tripping the rapid-exhaustion circuit breaker.
 
 ### Diagnostics, statusline, backups, and support
 

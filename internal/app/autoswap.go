@@ -267,9 +267,9 @@ func (a *Application) resolveOrAttemptAutoSwap(ctx context.Context, sessionEmail
 				}
 			}
 		}
-		return a.attemptGuardrailedAutoSwapLocked(ctx, diskActive, profileName, family, now)
+		return a.attemptGuardrailedAutoSwapLockedWithContext(ctx, diskActive, sessionEmail, profileName, family, now, false)
 	}
-	return a.attemptGuardrailedAutoSwapLocked(ctx, firstString(sessionEmail, diskActive), profileName, family, now)
+	return a.attemptGuardrailedAutoSwapLockedWithContext(ctx, firstString(sessionEmail, diskActive), "", profileName, family, now, true)
 }
 
 // attemptGuardrailedAutoSwap enforces every non-bypassable safety guardrail
@@ -289,6 +289,11 @@ func (a *Application) attemptGuardrailedAutoSwap(ctx context.Context, activeEmai
 }
 
 func (a *Application) attemptGuardrailedAutoSwapLocked(ctx context.Context, activeEmail, profileName, family string, now time.Time) autoSwapOutcome {
+	return a.attemptGuardrailedAutoSwapLockedWithContext(ctx, activeEmail, "", profileName, family, now, true)
+}
+
+func (a *Application) attemptGuardrailedAutoSwapLockedWithContext(ctx context.Context, activeEmail, excludeEmail, profileName, family string, now time.Time, triggeredOnActive bool) autoSwapOutcome {
+	wallStart := time.Now()
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -329,7 +334,7 @@ func (a *Application) attemptGuardrailedAutoSwapLocked(ctx context.Context, acti
 	}
 
 	// Gate 1b: Rapid 429 / exhaustion within 60s of a fresh auto-swap indicates IP/device throttling.
-	if state.LastSwapAt != "" && state.LastSwapEmail != "" && strings.EqualFold(state.LastSwapEmail, activeEmail) {
+	if triggeredOnActive && state.LastSwapAt != "" && state.LastSwapEmail != "" && strings.EqualFold(state.LastSwapEmail, activeEmail) {
 		if lastAt, parseErr := parseUTC(state.LastSwapAt); parseErr == nil {
 			if since := now.Sub(lastAt); since >= 0 && since < rapidPostSwap429Window {
 				reason := fmt.Sprintf("rapid exhaustion on %s (%ds after last swap); halting to protect accounts", activeEmail, int(since.Seconds()))
@@ -422,6 +427,9 @@ func (a *Application) attemptGuardrailedAutoSwapLocked(ctx context.Context, acti
 	}
 	for idx, email := range accounts.Order {
 		if strings.EqualFold(email, activeEmail) {
+			continue
+		}
+		if excludeEmail != "" && strings.EqualFold(email, excludeEmail) {
 			continue
 		}
 		if len(allowed) > 0 && !allowed[email] {
@@ -579,9 +587,10 @@ func (a *Application) attemptGuardrailedAutoSwapLocked(ctx context.Context, acti
 		return autoSwapOutcome{Status: "error", Reason: "failed to apply credentials for " + chosenEmail}
 	}
 
-	state.LastSwapAt = isoTime(now.UTC())
+	completedAt := now.UTC().Add(time.Since(wallStart))
+	state.LastSwapAt = isoTime(completedAt)
 	state.LastSwapEmail = chosenEmail
-	state.SwapTimestamps = append(state.SwapTimestamps, isoTime(now.UTC()))
+	state.SwapTimestamps = append(state.SwapTimestamps, isoTime(completedAt))
 	state.ConsecutiveFailures = 0
 	a.saveAutoSwapState(state)
 
@@ -589,6 +598,46 @@ func (a *Application) attemptGuardrailedAutoSwapLocked(ctx context.Context, acti
 		Swapped:     true,
 		TargetEmail: chosenEmail,
 		Status:      "swapped",
+	}
+}
+
+func latestHandoffFileInfo(home string) map[string]any {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return nil
+	}
+	dir := filepath.Join(home, ".gemini", "agy-swap", "handoffs")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var bestName string
+	var bestPath string
+	var bestSize int64
+	var bestMod time.Time
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "handoff-") || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		if bestName == "" || info.ModTime().After(bestMod) || (info.ModTime().Equal(bestMod) && entry.Name() > bestName) {
+			bestName = entry.Name()
+			bestPath = filepath.Join(dir, bestName)
+			bestSize = info.Size()
+			bestMod = info.ModTime().UTC()
+		}
+	}
+	if bestName == "" {
+		return nil
+	}
+	return map[string]any{
+		"file":        bestName,
+		"path":        bestPath,
+		"size_bytes":  bestSize,
+		"modified_at": isoTime(bestMod),
 	}
 }
 
@@ -661,6 +710,9 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 		}
 		return 0
 
+	case "sessions":
+		return a.cmdAutoSwapSessions(opts)
+
 	case "status":
 		dwellRemaining := 0
 		if state.LastSwapAt != "" {
@@ -670,10 +722,20 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 				}
 			}
 		}
+		sessions, _ := discoverSupervisedSessions(a.paths.Home)
+		autoSessions := 0
+		for _, s := range sessions {
+			if s.AutoSwap {
+				autoSessions++
+			}
+		}
+		latestHandoff := latestHandoffFileInfo(a.paths.Home)
 		data := map[string]any{
 			"enabled":                 settings.AutoSwap.Enabled,
 			"mode":                    settings.AutoSwap.Mode,
 			"handoff_mode":            settings.AutoSwap.HandoffMode,
+			"handoff_max_bytes":       settings.AutoSwap.HandoffMaxBytes,
+			"max_wait_seconds":        settings.AutoSwap.MaxWaitSeconds,
 			"tier_policy":             settings.AutoSwap.TierPolicy,
 			"exclude_free_tier":       settings.AutoSwap.ExcludeFreeTier,
 			"circuit_open":            state.CircuitOpen,
@@ -689,8 +751,13 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 			"dwell_remaining_seconds": dwellRemaining,
 			"switch_out_pct":          settings.AutoSwap.SwitchOutPct,
 			"switch_in_pct":           settings.AutoSwap.SwitchInPct,
+			"active_sessions":         len(sessions),
+			"supervised_sessions":     autoSessions,
 			"protected_accounts":      protectedEmails,
 			"suspended_accounts":      suspendedEmails,
+		}
+		if latestHandoff != nil {
+			data["latest_handoff"] = latestHandoff
 		}
 		if opts.JSON {
 			return a.extendedResult("auto-swap status", opts, data, nil)
@@ -704,6 +771,14 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 		fmt.Fprintf(a.Out, "Circuit breaker:  %s\n", circuitLabel)
 		fmt.Fprintf(a.Out, "Budgets:          %d/%d per hour · %d/%d per 24h · min dwell %ds\n", swaps1h, settings.AutoSwap.MaxSwapsPerHour, swaps24h, settings.AutoSwap.MaxSwapsPerDay, settings.AutoSwap.MinDwellSeconds)
 		fmt.Fprintf(a.Out, "Thresholds:       switch_out <= %d%% · switch_in >= %d%%\n", settings.AutoSwap.SwitchOutPct, settings.AutoSwap.SwitchInPct)
+		handoffLine := fmt.Sprintf("max %d KB · max wait %s", settings.AutoSwap.HandoffMaxBytes/1024, formatDuration(float64(settings.AutoSwap.MaxWaitSeconds)))
+		if latestHandoff != nil {
+			if sz, ok := latestHandoff["size_bytes"].(int64); ok {
+				handoffLine += fmt.Sprintf(" · latest %s (%.1f KB)", getString(latestHandoff, "file"), float64(sz)/1024.0)
+			}
+		}
+		fmt.Fprintf(a.Out, "Handoff:          %s\n", handoffLine)
+		fmt.Fprintf(a.Out, "Sessions:         %d active (%d auto-swap)\n", len(sessions), autoSessions)
 		if state.LastSwapEmail != "" {
 			fmt.Fprintf(a.Out, "Last swap:        %s at %s\n", state.LastSwapEmail, state.LastSwapAt)
 		}
@@ -743,6 +818,6 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 		return 0
 
 	default:
-		return a.extendedError("auto-swap", opts, errors.New("usage: auto-swap <enable|disable|status|reset>"))
+		return a.extendedError("auto-swap", opts, errors.New("usage: auto-swap <enable|disable|status|sessions|reset>"))
 	}
 }

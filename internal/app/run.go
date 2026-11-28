@@ -523,9 +523,12 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	// tail the child's dedicated --log-file or fall back to scanning Antigravity
 	// logs scoped to sessionEmail.
 	var logStop chan struct{}
+	var logDone chan struct{}
 	if watchQuota && interactiveTTY {
 		logStop = make(chan struct{})
+		logDone = make(chan struct{})
 		go func() {
+			defer close(logDone)
 			if sessionLogPath != "" {
 				a.watchChildLogFile(ctx, logStop, cmd, handle, sessionLogPath, launchTime, setTrigger)
 				return
@@ -559,6 +562,7 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	}
 	if logStop != nil {
 		close(logStop)
+		<-logDone
 	}
 	triggerMu.Lock()
 	kind, fam := triggerKind, triggerFamily

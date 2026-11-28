@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- Upgrade supervised CLI handoff briefs (`clean-summary`): read `transcript_full.jsonl` when present, match each terminal's conversation ID from its own supervised log file first, allocate the configurable `auto_swap.handoff_max_bytes` budget (default 16 KB, up to 64 KB) across latest user requests, live step checklists, active plans, post-checkpoint edits and commands, checkpoint digests, and workspace git diffs, stage recent user uploads and plan artifacts privately with `0600` permissions and redaction, ignore startup experiment-polling noise, and resume active work directly on relaunch (#115).
+- Speed up supervised auto-swap transitions and surface live status: poll supervised process logs every 100 ms, escalate child termination 350 ms after store-flush and stream-stop markers appear (with a 2 s hard cap), prepare handoff briefs in parallel with candidate selection, skip blocking session reconciliation on immediate swaps, extend configurable cooldown waiting up to `auto_swap.max_wait_seconds` (default 2 hours), show Antigravity-styled operator transition output with live countdowns (`NO_COLOR` and `AGY_SWAP_REDUCED_MOTION` compatible), and add `agy-swap auto-swap sessions` plus enriched `auto-swap status` (#115).
+- Improve multi-terminal reliability and log hygiene: stop lagging terminals from tripping the rapid-429 circuit breaker against a newly switched account, exclude the exhausted source account during fallback selection, record `LastSwapAt` upon swap completion, pass `agy conversations` through the managed wrapper with automatic wrapper upgrades, and prune or skip expired dead `cli-swap-*.log` files (#115).
+
 ## 2.27.0
 
 ### Changes

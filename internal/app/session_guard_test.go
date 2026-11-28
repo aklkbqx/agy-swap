@@ -634,3 +634,73 @@ func TestEnsureAgyLauncherGuardReplacesWrapperAtomically(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureAgyLauncherGuardPassesConversationsAndUpgradesV227Wrapper(t *testing.T) {
+	dir := t.TempDir()
+	realLog := filepath.Join(dir, "real.log")
+	swapLog := filepath.Join(dir, "swap.log")
+	realBin := filepath.Join(dir, "agy.real")
+	swapBin := filepath.Join(dir, "agy-swap")
+	reloadMarker := filepath.Join(dir, "reload-marker")
+	autoMarker := filepath.Join(dir, ".auto-swap-enabled")
+
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\necho \"REAL:$*\" >> \""+realLog+"\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swapBin, []byte("#!/bin/sh\necho \"SWAP:$*\" >> \""+swapLog+"\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(autoMarker, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapperPath := filepath.Join(dir, "agy")
+	script := buildAgyLauncherScriptForPathsWithAutoSwap(realBin, swapBin, reloadMarker, autoMarker, true)
+	if err := os.WriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(wrapperPath, "conversations", "list")
+	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AGY_SWAP_SKIP_SYNC=1"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper conversations list failed: %v\n%s", err, out)
+	}
+	realBytes, _ := os.ReadFile(realLog)
+	if !strings.Contains(string(realBytes), "REAL:conversations list") {
+		t.Fatalf("expected conversations list to pass through to real binary, got %q", string(realBytes))
+	}
+	if swapBytes, _ := os.ReadFile(swapLog); len(swapBytes) > 0 {
+		t.Fatalf("conversations list must not delegate to agy-swap run --auto-swap, got %q", string(swapBytes))
+	}
+
+	// Verify an older v2.27.0-shaped wrapper (missing conversations) is automatically upgraded.
+	app, _, _ := newSessionGuardTestApp(t)
+	gemBin := filepath.Join(app.paths.Home, ".gemini", "bin")
+	if err := os.MkdirAll(gemBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyBin := filepath.Join(gemBin, "agy")
+	v227Wrapper := `#!/bin/sh
+# Managed by agy-swap session guard
+real_command="` + filepath.Join(gemBin, ".agy.real") + `"
+reload_marker="/tmp/reload"
+auto_swap_marker="/tmp/auto"
+is_hub=0
+export AGY_SWAP_SUPERVISED=0
+export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+"$swap_command" --sync-session
+hub_pid=""
+case "$arg" in
+  acp|agent|agents|auth|changelog|config|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+    ;;
+esac
+`
+	if err := os.WriteFile(agyBin, []byte(v227Wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.ensureAgyLauncherGuardForPath(agyBin)
+	upgraded, _ := os.ReadFile(agyBin)
+	if !strings.Contains(string(upgraded), "conversations") {
+		t.Fatalf("v2.27.0 wrapper missing conversations was not upgraded:\n%s", string(upgraded))
+	}
+}

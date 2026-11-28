@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,6 +68,25 @@ type logCandidate struct {
 	info os.FileInfo
 }
 
+func isExpiredDeadCLISwapLog(path string, info os.FileInfo, now time.Time) bool {
+	if info == nil {
+		return false
+	}
+	name := filepath.Base(path)
+	if !strings.HasPrefix(name, "cli-swap-") || !strings.HasSuffix(name, ".log") {
+		return false
+	}
+	if now.Sub(info.ModTime()) <= 2*time.Hour {
+		return false
+	}
+	if m := cliSwapLogAttemptRE.FindStringSubmatch(name); len(m) == 3 {
+		if pid, err := strconv.Atoi(m[1]); err == nil && pid > 0 && isProcessAlive(pid) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *LogScanner) discover() []logCandidate {
 	roots := []string{
 		filepath.Join(s.paths.Home, "Library", "Logs", "Google Antigravity"),
@@ -89,7 +109,8 @@ func (s *LogScanner) discover() []logCandidate {
 			roots = append(roots, filepath.Join(roaming, "Antigravity IDE", "logs"))
 		}
 	}
-	cutoff := time.Now().Add(-maxLimitDuration)
+	now := time.Now()
+	cutoff := now.Add(-maxLimitDuration)
 	seen := make(map[string]struct{})
 	var result []logCandidate
 	add := func(path string, info os.FileInfo) {
@@ -113,7 +134,7 @@ func (s *LogScanner) discover() []logCandidate {
 				return nil
 			}
 			if !entry.IsDir() && strings.EqualFold(filepath.Ext(path), ".log") {
-				if info, infoErr := entry.Info(); infoErr == nil {
+				if info, infoErr := entry.Info(); infoErr == nil && !isExpiredDeadCLISwapLog(path, info, now) {
 					add(path, info)
 				}
 			}

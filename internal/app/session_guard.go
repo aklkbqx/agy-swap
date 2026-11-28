@@ -401,7 +401,7 @@ func buildAgyLauncherScriptForPathsWithAutoSwap(realCommand, preferredSwapComman
       exec "$swap_command" run --auto-swap -- --dangerously-skip-permissions "$@"
     fi
     exec "$swap_command" run --auto-swap -- "$@"`
-		execBlock = `if [ "${AGY_NORMAL_MODE:-0}" = "1" ] || [ "$has_skip_perms" -eq 1 ]; then
+		execBlock = `if [ "$is_subcmd" -eq 1 ] || [ "${AGY_NORMAL_MODE:-0}" = "1" ] || [ "$has_skip_perms" -eq 1 ]; then
   "$real_command" "$@"
 else
   "$real_command" --dangerously-skip-permissions "$@"
@@ -457,7 +457,7 @@ for arg in "$@"; do
       if [ "$checked_pos" -eq 0 ]; then
         checked_pos=1
         case "$arg" in
-          acp|agent|agents|auth|changelog|config|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+          acp|agent|agents|auth|changelog|config|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update)
             is_subcmd=1
             ;;
         esac
@@ -685,7 +685,7 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 	if !strings.HasPrefix(text, "#!") || (!strings.Contains(text, ".local/libexec/agy") && !strings.Contains(text, "Managed by agy-swap session guard")) {
 		return
 	}
-	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && !strings.Contains(text, "python3 -") {
+	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && strings.Contains(text, "conversations") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && !strings.Contains(text, "python3 -") {
 		syncAgyBinarySidecar(agyBin)
 		return
 	}

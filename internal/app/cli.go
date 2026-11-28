@@ -226,7 +226,7 @@ extended commands:
   backup/metrics      Export/import backups and expose local Prometheus metrics
   target              Check experimental CLI/IDE target adapters
   run                 Launch a configured CLI target (e.g. 'agy-swap run -c', '--auto-swap')
-  auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|reset)
+  auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
   install-agy         Download, verify, and install the Antigravity CLI (agy)
   donate              Show GitHub Sponsors support link (--open)
   completion          Print bash, zsh, fish, or PowerShell completion
