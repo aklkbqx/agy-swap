@@ -61,6 +61,8 @@ type AutoSwapConfig struct {
 	HaltOnTosViolation bool   `json:"halt_on_tos_violation"`
 	PreferPaidTiers    bool   `json:"prefer_paid_tiers"`
 	ExcludeFreeTier    bool   `json:"exclude_free_tier,omitempty"`
+	HandoffMaxBytes    int    `json:"handoff_max_bytes,omitempty"`
+	MaxWaitSeconds     int    `json:"max_wait_seconds,omitempty"`
 }
 
 type Profile struct {
@@ -162,6 +164,8 @@ func defaultSettings() AppSettings {
 			HaltOnTosViolation: true,
 			PreferPaidTiers:    true,
 			ExcludeFreeTier:    false,
+			HandoffMaxBytes:    defaultHandoffMaxBytes,
+			MaxWaitSeconds:     7200,
 		},
 	}
 }
@@ -336,6 +340,24 @@ func normalizeSettings(s AppSettings) (AppSettings, error) {
 	}
 	// Non-bypassable safety invariant: always halt auto-swap on TOS violations.
 	s.AutoSwap.HaltOnTosViolation = true
+	if s.AutoSwap.HandoffMaxBytes <= 0 {
+		s.AutoSwap.HandoffMaxBytes = defaults.AutoSwap.HandoffMaxBytes
+	}
+	if s.AutoSwap.HandoffMaxBytes < 4096 {
+		s.AutoSwap.HandoffMaxBytes = 4096
+	}
+	if s.AutoSwap.HandoffMaxBytes > 65536 {
+		s.AutoSwap.HandoffMaxBytes = 65536
+	}
+	if s.AutoSwap.MaxWaitSeconds <= 0 {
+		s.AutoSwap.MaxWaitSeconds = defaults.AutoSwap.MaxWaitSeconds
+	}
+	if s.AutoSwap.MaxWaitSeconds < 300 {
+		s.AutoSwap.MaxWaitSeconds = 300
+	}
+	if s.AutoSwap.MaxWaitSeconds > 28800 {
+		s.AutoSwap.MaxWaitSeconds = 28800
+	}
 	for name, profile := range s.Profiles {
 		if strings.TrimSpace(name) == "" || strings.TrimSpace(profile.Account) == "" {
 			return AppSettings{}, errors.New("profiles require a name and account")

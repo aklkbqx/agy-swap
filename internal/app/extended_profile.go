@@ -277,6 +277,18 @@ func setConfigValue(settings *AppSettings, key, value string) error {
 			return err
 		}
 		settings.AutoSwap.ExcludeFreeTier = parsed
+	case "auto_swap.handoff_max_bytes":
+		parsed, err := parseInt(4096, 65536)
+		if err != nil {
+			return err
+		}
+		settings.AutoSwap.HandoffMaxBytes = parsed
+	case "auto_swap.max_wait_seconds":
+		parsed, err := parseInt(300, 28800)
+		if err != nil {
+			return err
+		}
+		settings.AutoSwap.MaxWaitSeconds = parsed
 	default:
 		return fmt.Errorf("unknown configuration key %q", key)
 	}

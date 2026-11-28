@@ -12,6 +12,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,11 @@ var (
 		case <-timer.C:
 		}
 	}
+
+	autoSwapPollInterval = 100 * time.Millisecond
+	autoSwapSettleDelay  = 100 * time.Millisecond
+	autoSwapFlushGrace   = 350 * time.Millisecond
+	autoSwapDrainHardCap = 2 * time.Second
 )
 
 type runChildOutcome struct {
@@ -97,6 +104,68 @@ func (a *Application) prepareRunAccount(ctx context.Context, target string, sett
 	}
 	fmt.Fprintf(a.Out, "✓ Switched to %s before running.\n", email)
 	return nil
+}
+
+// pruneOldCLISwapLogs removes stale dead-process cli-swap-*.log files older
+// than maxAge or exceeding keep, never touching logs owned by live PIDs.
+func pruneOldCLISwapLogs(logDir string, keep int, maxAge time.Duration) {
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	type deadLog struct {
+		path    string
+		modTime time.Time
+	}
+	var dead []deadLog
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "cli-swap-") || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		if m := cliSwapLogAttemptRE.FindStringSubmatch(name); len(m) == 3 {
+			if pid, convErr := strconv.Atoi(m[1]); convErr == nil && pid > 0 && isProcessAlive(pid) {
+				continue
+			}
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		fullPath := filepath.Join(logDir, name)
+		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(fullPath)
+			continue
+		}
+		dead = append(dead, deadLog{path: fullPath, modTime: info.ModTime()})
+	}
+	if keep >= 0 && len(dead) > keep {
+		sort.Slice(dead, func(i, j int) bool { return dead[i].modTime.After(dead[j].modTime) })
+		for _, old := range dead[keep:] {
+			_ = os.Remove(old.path)
+		}
+	}
+}
+
+func accountTierDisplayLabel(acc Account) string {
+	if acc == nil {
+		return ""
+	}
+	snapshot := getMap(acc["quota_snapshot"])
+	tier := getMap(snapshot["tier"])
+	name := cleanText(getString(tier, "name"))
+	id := cleanText(getString(tier, "id"))
+	if name == "" && id != "" {
+		name = tierNames[id]
+	}
+	if name == "" {
+		name = id
+	}
+	return name
 }
 
 func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, positional []string) int {
@@ -173,6 +242,11 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	currentArgs := append([]string(nil), opts.RunArgs...)
 	interactiveTTY := a.stdinTTY && a.stdoutTTY
 	cwd, _ := os.Getwd()
+	if autoSwapActive && interactiveTTY && isAgyTarget && strings.TrimSpace(a.paths.Home) != "" {
+		logDir := filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "log")
+		pruneOldCLISwapLogs(logDir, 20, 24*time.Hour)
+	}
+	ui := newAutoSwapTransitionUI(a.Err, a.color)
 
 	for attempt := 0; ; attempt++ {
 		launchTime := autoSwapNow()
@@ -205,14 +279,43 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 				_ = os.Remove(sessionLogPath)
 			}
 		}
-		a.reconcileActiveSession(context.Background())
 
 		if !autoSwapActive || childOutcome.Trigger == "" || ctx.Err() != nil {
+			a.reconcileActiveSession(context.Background())
 			return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
+		}
+
+		swapStart := time.Now()
+		ui.Start(childOutcome.Trigger, childOutcome.Family)
+
+		convID := extractConversationIDFromLog(sessionLogPath)
+		if convID == "" {
+			convID = extractConversationArg(currentArgs)
+		}
+		if convID == "" {
+			convID = findLatestConversationID(a.paths.Home, cwd)
+		}
+
+		type briefMsg struct {
+			res handoffBriefResult
+			err error
+		}
+		var briefCh chan briefMsg
+		if handoffMode != "resume" {
+			briefCh = make(chan briefMsg, 1)
+			handoffBudget := settings.AutoSwap.HandoffMaxBytes
+			if handoffBudget <= 0 {
+				handoffBudget = defaultHandoffMaxBytes
+			}
+			go func(homeDir, cid, workDir string, maxB int) {
+				res, bErr := buildCleanHandoffBrief(homeDir, cid, workDir, maxB)
+				briefCh <- briefMsg{res: res, err: bErr}
+			}(a.paths.Home, convID, cwd, handoffBudget)
 		}
 
 		accounts, loadErr := a.store.Load(true)
 		if loadErr != nil {
+			a.reconcileActiveSession(context.Background())
 			return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
 		}
 		if sessionEmail == "" {
@@ -236,21 +339,28 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 
 		var targetEmail string
 		var adopted bool
+		targetFamily := firstString(opts.Family, childOutcome.Family)
+		maxWait := settings.AutoSwap.MaxWaitSeconds
+		if maxWait <= 0 {
+			maxWait = 7200
+		}
+
 		if refreshedSameAccount {
 			targetEmail = sessionEmail
 		} else {
-			targetFamily := firstString(opts.Family, childOutcome.Family)
 			outcome := a.resolveOrAttemptAutoSwap(ctx, sessionEmail, opts.Profile, targetFamily, autoSwapNow())
-			for !outcome.Swapped && outcome.WaitSeconds > 0 && outcome.WaitSeconds <= 1800 &&
+			for !outcome.Swapped && outcome.WaitSeconds > 0 && outcome.WaitSeconds <= maxWait &&
 				(outcome.Status == "dwell_wait" || outcome.Status == "hourly_budget_exceeded" || outcome.Status == "no_candidate") {
 				waitDur := time.Duration(outcome.WaitSeconds) * time.Second
-				fmt.Fprintf(a.Err, "agy-swap: waiting %s (%s) before auto-swapping... (Ctrl+C to stop)\n", formatDuration(waitDur.Seconds()), outcome.Status)
 				remaining := waitDur
 				adoptedEarly := false
 				for remaining > 0 {
+					ui.UpdateWait(remaining, outcome.Status)
 					slice := min(remaining, 5*time.Second)
 					autoSwapWaitSleep(ctx, slice)
 					if ctx.Err() != nil {
+						ui.ClearWait()
+						a.reconcileActiveSession(context.Background())
 						return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
 					}
 					remaining -= slice
@@ -267,38 +377,50 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 					break
 				}
 			}
+			ui.ClearWait()
 			if !outcome.Swapped {
-				fmt.Fprintf(a.Err, "agy-swap: auto-swap skipped (%s): %s\n", outcome.Status, outcome.Reason)
+				ui.Skipped(outcome.Status, outcome.Reason)
+				a.reconcileActiveSession(context.Background())
 				return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
 			}
 			targetEmail = outcome.TargetEmail
 			adopted = outcome.Adopted
 		}
 
-		convID := extractConversationArg(currentArgs)
-		if convID == "" {
-			convID = findLatestConversationID(a.paths.Home, cwd)
-		}
 		var handoffFile string
+		var briefRes handoffBriefResult
 		if handoffMode == "resume" {
 			fmt.Fprintln(a.Err, "agy-swap: warning: --handoff=resume reuses conversation trajectory across accounts.")
-		} else {
-			brief, briefErr := buildCleanHandoffMarkdown(a.paths.Home, convID, cwd, defaultHandoffMaxBytes)
-			if briefErr == nil {
-				if written, writeErr := writeHandoffBrief(a.paths.Home, cwd, brief); writeErr == nil {
+		} else if briefCh != nil {
+			bMsg := <-briefCh
+			if bMsg.err == nil {
+				briefRes = bMsg.res
+				if written, writeErr := writeHandoffBrief(a.paths.Home, cwd, briefRes.Markdown); writeErr == nil {
 					handoffFile = written
 				}
 			}
 		}
+
+		var tierLabel string
+		var remPct float64
+		var remKnown bool
+		if refreshedAccs, rErr := a.store.Load(false); rErr == nil {
+			if targetAcc := refreshedAccs.ByEmail[targetEmail]; targetAcc != nil {
+				tierLabel = accountTierDisplayLabel(targetAcc)
+				remPct, remKnown = accountFamilyRemainingPct(targetAcc, targetFamily)
+			}
+		}
+
+		switchMode := "switched"
 		switch {
 		case refreshedSameAccount:
-			fmt.Fprintf(a.Err, "agy-swap: refreshed session for %s; relaunching (%s)...\n", targetEmail, handoffMode)
+			switchMode = "refreshed"
 		case adopted:
-			fmt.Fprintf(a.Err, "agy-swap: adopted %s; relaunching session (%s)...\n", targetEmail, handoffMode)
-		default:
-			fmt.Fprintf(a.Err, "agy-swap: switched to %s; relaunching session (%s)...\n", targetEmail, handoffMode)
+			switchMode = "adopted"
 		}
-		currentArgs = buildHandoffRelaunchArgs(opts.RunArgs, handoffMode, handoffFile, convID)
+		ui.Switched(switchMode, targetEmail, tierLabel, remPct, remKnown, time.Since(swapStart), briefRes, handoffMode)
+
+		currentArgs = buildHandoffRelaunchArgsForState(opts.RunArgs, handoffMode, handoffFile, convID, briefRes.ActiveWork)
 	}
 }
 
@@ -398,8 +520,8 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	}()
 
 	// For interactive TTY sessions where we do not intercept stdout/stderr pipes,
-	// tail the child's dedicated --log-file (fast 300ms reaction) or fall back
-	// to scanning Antigravity logs scoped to sessionEmail.
+	// tail the child's dedicated --log-file or fall back to scanning Antigravity
+	// logs scoped to sessionEmail.
 	var logStop chan struct{}
 	if watchQuota && interactiveTTY {
 		logStop = make(chan struct{})
@@ -421,6 +543,7 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 					if hit, fam := detectFreshQuotaExhaustion(scanner, sessionEmail, launchTime); hit {
 						setTrigger("quota", fam)
 						handle.signalGraceful(cmd)
+						a.escalateChildDrain(ctx, logStop, cmd, handle, "", 0)
 						return
 					}
 				}
@@ -432,7 +555,7 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	select {
 	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		waitErr = drainManagedChild(cmd, handle, waitCh, 5*time.Second)
+		waitErr = drainManagedChild(cmd, handle, waitCh, autoSwapDrainHardCap)
 	}
 	if logStop != nil {
 		close(logStop)
@@ -441,6 +564,88 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	kind, fam := triggerKind, triggerFamily
 	triggerMu.Unlock()
 	return runChildOutcome{Trigger: kind, Family: fam, WaitErr: waitErr}
+}
+
+func readLogChunkFrom(logPath string, offset int64, maxBytes int64) ([]byte, int64) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return nil, offset
+	}
+	defer func() { _ = f.Close() }()
+	info, statErr := f.Stat()
+	if statErr != nil || info.Size() <= offset {
+		return nil, offset
+	}
+	if _, seekErr := f.Seek(offset, io.SeekStart); seekErr != nil {
+		return nil, offset
+	}
+	chunk, readErr := io.ReadAll(io.LimitReader(f, maxBytes))
+	if readErr != nil || len(chunk) == 0 {
+		return nil, offset
+	}
+	return chunk, offset + int64(len(chunk))
+}
+
+func hasChildFlushMarker(text string) bool {
+	return strings.Contains(text, "CLI store manager shutting down") ||
+		strings.Contains(text, "Stopping conversation stream")
+}
+
+func (a *Application) escalateChildDrain(
+	ctx context.Context,
+	stopCh <-chan struct{},
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	logPath string,
+	offset int64,
+) {
+	hardTimer := time.NewTimer(autoSwapDrainHardCap)
+	defer hardTimer.Stop()
+	pollTicker := time.NewTicker(50 * time.Millisecond)
+	defer pollTicker.Stop()
+
+	var graceTimer *time.Timer
+	var graceCh <-chan time.Time
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	var tailBuf strings.Builder
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-ctx.Done():
+			handle.forceKill(cmd)
+			return
+		case <-hardTimer.C:
+			handle.forceKill(cmd)
+			return
+		case <-graceCh:
+			handle.forceKill(cmd)
+			return
+		case <-pollTicker.C:
+			if graceTimer != nil || logPath == "" {
+				continue
+			}
+			chunk, nextOffset := readLogChunkFrom(logPath, offset, 512*1024)
+			offset = nextOffset
+			if len(chunk) > 0 {
+				tailBuf.Write(chunk)
+				if tailBuf.Len() > 64*1024 {
+					s := tailBuf.String()
+					tailBuf.Reset()
+					tailBuf.WriteString(s[len(s)-32*1024:])
+				}
+				if hasChildFlushMarker(tailBuf.String()) {
+					graceTimer = time.NewTimer(autoSwapFlushGrace)
+					graceCh = graceTimer.C
+				}
+			}
+		}
+	}
 }
 
 func (a *Application) watchChildLogFile(
@@ -452,7 +657,7 @@ func (a *Application) watchChildLogFile(
 	launchTime time.Time,
 	setTrigger func(kind, family string) bool,
 ) {
-	ticker := time.NewTicker(300 * time.Millisecond)
+	ticker := time.NewTicker(autoSwapPollInterval)
 	defer ticker.Stop()
 
 	var offset int64
@@ -461,7 +666,7 @@ func (a *Application) watchChildLogFile(
 	currentLabelFamily := ""
 
 	sleepSettle := func() {
-		timer := time.NewTimer(350 * time.Millisecond)
+		timer := time.NewTimer(autoSwapSettleDelay)
 		defer timer.Stop()
 		select {
 		case <-stopCh:
@@ -477,25 +682,11 @@ func (a *Application) watchChildLogFile(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			f, err := os.Open(logPath)
-			if err != nil {
+			chunk, nextOffset := readLogChunkFrom(logPath, offset, 2*1024*1024)
+			if len(chunk) == 0 {
 				continue
 			}
-			info, statErr := f.Stat()
-			if statErr != nil || info.Size() <= offset {
-				_ = f.Close()
-				continue
-			}
-			if _, seekErr := f.Seek(offset, io.SeekStart); seekErr != nil {
-				_ = f.Close()
-				continue
-			}
-			chunk, readErr := io.ReadAll(io.LimitReader(f, 2*1024*1024))
-			_ = f.Close()
-			if readErr != nil || len(chunk) == 0 {
-				continue
-			}
-			offset += int64(len(chunk))
+			offset = nextOffset
 			text := partial + string(chunk)
 			lines := strings.Split(text, "\n")
 			if !bytes.HasSuffix(chunk, []byte("\n")) {
@@ -525,12 +716,14 @@ func (a *Application) watchChildLogFile(
 					setTrigger("quota", fam)
 					sleepSettle()
 					handle.signalGraceful(cmd)
+					a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
 					return
 				}
 				if (seenAuthLoaded || time.Since(launchTime) > 5*time.Second) && isAuthExpiredOutputLine(line) {
 					setTrigger("auth", "")
 					sleepSettle()
 					handle.signalGraceful(cmd)
+					a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
 					return
 				}
 			}
