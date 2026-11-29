@@ -54,10 +54,28 @@ func TestASCIILinesKeepEveryRowTheSameWidthAndDropNonASCII(t *testing.T) {
 		}
 	}
 	text := strings.Join(ascii, "\n")
-	for _, want := range []string{"agy--\\__swap", "#", "+--", "> "} {
+	for _, want := range []string{"agy/swap", "==\\--.", "+--", "> "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("ASCII frame is missing %q", want)
 		}
+	}
+}
+
+func TestHorizonV7GlyphsConvertCleanlyToASCIIWithoutQuestionMarks(t *testing.T) {
+	in := " ━━┓──·  ┗━━●  ┗━●  ━━━╸───  ╵ · ╵  ╭─╮ ╰─┤ ──╯  ● ○ ◇ △ × ▎ ↵ ° ╱ "
+	got := asciiLine(in)
+	if visibleWidth(got) != visibleWidth(in) {
+		t.Fatalf("ASCII width %d != %d (%q)", visibleWidth(got), visibleWidth(in), got)
+	}
+	if strings.ContainsRune(got, '?') {
+		t.Fatalf("Horizon v7 glyph unmapped in ASCII mode: %q", got)
+	}
+	if asciiLine("━━┓──·") != "==\\--." || asciiLine("  ┗━━●") != "  \\==*" || asciiLine("┗━●") != "\\=*" {
+		t.Fatalf("Switchtrack ASCII stand-in mismatch: %q / %q / %q", asciiLine("━━┓──·"), asciiLine("  ┗━━●"), asciiLine("┗━●"))
+	}
+	bar := asciiLine(renderMeter(meterLine, 0.35, 10, "", "", ""))
+	if !strings.Contains(bar, "=") || !strings.Contains(bar, "-") || strings.ContainsRune(bar, '?') {
+		t.Fatalf("meterLine ASCII fill/rail collapsed: %q", bar)
 	}
 }
 

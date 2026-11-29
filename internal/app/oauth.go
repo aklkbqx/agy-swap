@@ -120,9 +120,10 @@ func cloneRequestForRetry(request *http.Request) (*http.Request, error) {
 
 type isolatedHTTPClientKey struct{}
 
-// withIsolatedAccount binds an ephemeral non-keep-alive HTTP client with TLS
-// session resumption disabled to ctx so separate Google accounts never share a
-// TCP socket, TLS session ticket, or HTTP/2 connection.
+// withIsolatedAccount binds an ephemeral HTTP client with TLS session
+// resumption disabled to ctx so separate Google accounts never share a
+// TCP socket, TLS session ticket, or HTTP/2 connection, while requests within
+// the same account can still reuse their own socket.
 func (h *HTTPService) withIsolatedAccount(ctx context.Context) (context.Context, func()) {
 	if h == nil || h.client == nil {
 		return ctx, func() {}
@@ -132,9 +133,9 @@ func (h *HTTPService) withIsolatedAccount(ctx context.Context) (context.Context,
 		return ctx, func() {}
 	}
 	tr := base.Clone()
-	tr.DisableKeepAlives = true
-	tr.MaxIdleConns = 0
-	tr.MaxIdleConnsPerHost = 0
+	tr.DisableKeepAlives = false
+	tr.MaxIdleConns = 4
+	tr.MaxIdleConnsPerHost = 2
 	if tr.TLSClientConfig != nil {
 		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
 	} else {

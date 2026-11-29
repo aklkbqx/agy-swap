@@ -32,6 +32,7 @@ const (
 	tuiPalette
 	tuiForm
 	tuiDialogOpen // a question or the help screen, see tuiDialog
+	tuiLangPicker // [L] display language modal
 )
 
 type tuiView uint8
@@ -111,6 +112,9 @@ type tuiState struct {
 	availableUpdate string
 	width           int
 	height          int
+	lang            string
+	langIndex       int
+	langBefore      string
 	motionEnabled   bool
 	// Motion: tweens by key, and when each one-off effect began.
 	tweens          map[string]*tuiTween
@@ -127,8 +131,10 @@ type tuiState struct {
 	dragging        bool
 	// refreshStartedAt is when a refresh the user asked for began; ambient
 	// says the active dot breathes, which keeps slow frames coming.
-	refreshStartedAt time.Time
-	ambient          bool
+	refreshStartedAt    time.Time
+	ambient             bool
+	ambientDisabled     bool
+	initialFocusPending bool
 	// The last painted frame, so a redraw rewrites only changed rows.
 	lastFrame      []string
 	lastFrameWidth int
@@ -180,6 +186,7 @@ func newTUIState(accounts *Accounts, current string) *tuiState {
 	state := &tuiState{
 		accounts:      accounts,
 		current:       current,
+		lang:          "en",
 		quotaErrors:   map[string]string{},
 		messageType:   "info",
 		motionEnabled: tuiMotionEnabled(),
@@ -187,8 +194,48 @@ func newTUIState(accounts *Accounts, current string) *tuiState {
 		stackRuleBase: -1,
 	}
 	state.active = localActiveEmail(accounts, current)
+	if state.active != "" && accounts != nil {
+		for _, email := range accounts.Order {
+			if strings.EqualFold(email, state.active) {
+				state.selectedEmail = email
+				break
+			}
+		}
+	}
+	if state.selectedEmail == "" && current != "" {
+		state.initialFocusPending = true
+	}
 	state.clampSelection()
 	return state
+}
+
+// markSelectionTouched records explicit user navigation so late async active
+// resolution never overrides the row the user already chose.
+func (s *tuiState) markSelectionTouched() {
+	s.initialFocusPending = false
+}
+
+// focusActiveInitial moves initial focus onto email when the active account
+// resolved asynchronously before the user moved away.
+func (s *tuiState) focusActiveInitial(email string) bool {
+	if !s.initialFocusPending || email == "" || s.accounts == nil {
+		return false
+	}
+	if s.mode != tuiBrowse || s.view != tuiViewDashboard || s.search != "" {
+		s.initialFocusPending = false
+		return false
+	}
+	for _, visible := range s.visibleEmails() {
+		if strings.EqualFold(visible, email) {
+			s.selectedEmail = visible
+			s.initialFocusPending = false
+			s.bandEmail = visible
+			delete(s.tweens, "selection")
+			return true
+		}
+	}
+	s.initialFocusPending = false
+	return false
 }
 
 func (s *tuiState) accountNeedsAttention(email string) (bool, string) {
@@ -420,6 +467,7 @@ func (s *tuiState) move(delta int) {
 		index += len(emails)
 	}
 	s.selectedEmail = emails[index]
+	s.markSelectionTouched()
 	s.beginAnimation("focus", 140*time.Millisecond)
 }
 
@@ -433,10 +481,12 @@ func (s *tuiState) moveToBoundary(last bool) {
 	} else {
 		s.selectedEmail = emails[0]
 	}
+	s.markSelectionTouched()
 	s.beginAnimation("focus", 140*time.Millisecond)
 }
 
 func (s *tuiState) beginSearch() {
+	s.markSelectionTouched()
 	s.searchPrevious = s.search
 	s.selectedBefore = s.selectedEmail
 	s.mode = tuiSearch
@@ -450,6 +500,56 @@ func (s *tuiState) cancelSearch() {
 	s.selectedBefore = ""
 	s.mode = tuiBrowse
 	s.clampSelection()
+}
+
+func (s *tuiState) beginLangPicker() {
+	if s == nil {
+		return
+	}
+	s.langBefore = normalizeTUILanguage(s.lang)
+	s.lang = s.langBefore
+	s.langIndex = tuiLangIndexFor(s.lang)
+	s.mode = tuiLangPicker
+	s.modalOpenedAt = time.Now()
+}
+
+func (s *tuiState) moveLang(delta int) {
+	if s == nil || len(tuiLangOrder) == 0 {
+		return
+	}
+	s.langIndex = (s.langIndex + delta) % len(tuiLangOrder)
+	if s.langIndex < 0 {
+		s.langIndex += len(tuiLangOrder)
+	}
+	s.lang = tuiLangOrder[s.langIndex].Code
+}
+
+func (s *tuiState) selectLangAt(idx int) {
+	if s == nil || idx < 0 || idx >= len(tuiLangOrder) {
+		return
+	}
+	s.langIndex = idx
+	s.lang = tuiLangOrder[idx].Code
+}
+
+func (s *tuiState) cancelLangPicker() {
+	if s == nil {
+		return
+	}
+	if s.langBefore != "" {
+		s.lang = normalizeTUILanguage(s.langBefore)
+	}
+	s.langIndex = tuiLangIndexFor(s.lang)
+	s.mode = tuiBrowse
+}
+
+func (s *tuiState) langPickerRows() []int {
+	// Lines 0..1 are title & blank air; rows 2..6 are the 5 locales.
+	rows := []int{-1, -1}
+	for i := range tuiLangOrder {
+		rows = append(rows, i)
+	}
+	return rows
 }
 
 func (s *tuiState) beginAnimation(kind string, duration time.Duration) {
@@ -518,10 +618,9 @@ func (s *tuiState) adjustSplit(delta int) {
 	s.setSplit(s.splitOffset + delta)
 }
 
-// stacked says the last dashboard drawn put the list above the detail.
+// stacked says the last dashboard drawn placed sections vertically with a resizable rule.
 func (s *tuiState) stacked() bool {
-	_, _, _, _, wide := s.wideSplitBounds()
-	return !wide && s.view == tuiViewDashboard && s.stackRule > 0 // the body opens on a blank row
+	return s != nil && s.view == tuiViewDashboard && s.stackRule > 0
 }
 
 // dragStackRule moves the stacked rule to a terminal row; the next frame

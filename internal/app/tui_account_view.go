@@ -24,7 +24,7 @@ func (a *Application) tuiActiveLine(state *tuiState, width int) string {
 			status = a.p.Green + "SAVED" + a.p.Reset
 		}
 	}
-	content := a.p.Orange + "⬢ " + a.p.Bold + a.p.White + "ACTIVE" + a.p.Reset + "  " + a.p.Blue + "●" + a.p.Reset + " " + avatar(name, state.active, a.color) + " " + a.p.White + a.p.Bold + tuiText(name) + a.p.Reset + " " + a.p.Gray + "<" + tuiText(state.active) + ">" + a.p.Reset + "  " + "[" + status + "]"
+	content := a.p.Blue + "●" + a.p.Reset + " " + avatar(name, state.active, a.color) + " " + a.p.White + a.p.Bold + tuiText(name) + a.p.Reset + "  " + a.p.Gray + tuiText(state.active) + "  ·  " + a.p.Reset + status
 	return a.barRow(content, g)
 }
 
@@ -127,9 +127,8 @@ func (a *Application) tuiAccountView(state *tuiState, email string, now time.Tim
 	return view
 }
 
-// tuiSelectionBar marks the selected account down the left edge of every line
-// of its block, so the selection reads as a band rather than a single glyph.
-const tuiSelectionBar = "┃"
+// tuiSelectionBar marks the selected row down the left edge in Horizon v7 Cobalt Blue.
+const tuiSelectionBar = "▎"
 
 func (a *Application) tuiSelectionMarker(view tuiAccountView, state *tuiState) string {
 	if !view.selected || view.banded {
@@ -139,7 +138,7 @@ func (a *Application) tuiSelectionMarker(view tuiAccountView, state *tuiState) s
 	if state != nil && state.animation.kind == "focus" && state.animation.active && state.animationPhase()%2 == 1 {
 		marker = "*"
 	}
-	return a.p.Orange + marker + a.p.Reset
+	return firstString(a.p.Blue, a.p.Orange) + marker + a.p.Reset
 }
 
 // tuiSelectionGutter is the left edge of a block's continuation lines.
@@ -147,7 +146,7 @@ func (a *Application) tuiSelectionGutter(view tuiAccountView) string {
 	if !view.selected || view.banded {
 		return " "
 	}
-	return a.p.Orange + tuiSelectionBar + a.p.Reset
+	return firstString(a.p.Blue, a.p.Orange) + tuiSelectionBar + a.p.Reset
 }
 
 func (a *Application) tuiActiveMarker(view tuiAccountView) string {

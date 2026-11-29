@@ -10,52 +10,78 @@ import (
 )
 
 func (a *Application) tuiStatusLines(state *tuiState, width int) []string {
-	g := newTUIGeometry(width, 12)
+	g := newTUIGeometry(width, 24)
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	accent := firstString(p.Blue, p.Cyan)
 	content := ""
 	switch {
-	case state.mode == tuiSearch:
+	case state != nil && state.mode == tuiSearch:
 		caret := "▌"
 		if state.motionEnabled && a.renderTime().UnixMilli()/tuiCaretBlink.Milliseconds()%2 == 1 {
 			caret = " "
 		}
-		content = a.p.Cyan + "/" + cleanText(state.search) + caret + a.p.Reset
-	case state.mode == tuiDialogOpen && state.dialog != nil && state.dialog.Kind != "help":
-		content = a.p.Yellow + cleanText(state.dialog.Title) + "?" + a.p.Reset + a.p.Gray + "  ←→ choose · Enter select · Esc cancel" + a.p.Reset
-	case state.mode == tuiPalette:
-		content = a.p.Cyan + "Action palette · type to filter · Enter to run" + a.p.Reset
-	case state.mode == tuiForm:
-		content = a.p.Cyan + "Editing · choose a field, then Enter to save" + a.p.Reset
-	case state.job != nil && !state.job.Done:
-		content = a.p.Cyan + "◐ " + cleanText(state.job.Label) + "…" + a.p.Reset
-	case state.refreshing:
+		content = accent + "/" + cleanText(state.search) + caret + p.Reset
+	case state != nil && state.mode == tuiLangPicker:
+		content = accent + "● " + p.Reset + p.White + tuiT(lang, "lang_modal_title") + p.Reset + muted + " · " + tuiT(lang, "lang_modal_footer") + p.Reset
+	case state != nil && state.mode == tuiDialogOpen && state.dialog != nil && state.dialog.Kind != "help":
+		content = p.Yellow + cleanText(state.dialog.Title) + "?" + p.Reset + p.Gray + "  ←→ choose · Enter select · Esc cancel" + p.Reset
+	case state != nil && state.mode == tuiPalette:
+		content = accent + "● " + p.Reset + p.White + tuiT(lang, "palette_title") + p.Reset + muted + " · " + tuiT(lang, "palette_footer") + p.Reset
+	case state != nil && state.mode == tuiForm:
+		content = accent + "Editing · choose a field, then Enter to save" + p.Reset
+	case state != nil && state.job != nil && !state.job.Done:
+		content = accent + "◐ " + cleanText(state.job.Label) + "…" + p.Reset
+	case state != nil && state.refreshing:
 		if state.refreshTotal > 1 && state.refreshDone > 0 {
-			content = a.p.Cyan + fmt.Sprintf("◐ Syncing usage (%d/%d)…", state.refreshDone, state.refreshTotal) + a.p.Reset
+			content = accent + fmt.Sprintf("◇ %s (%d/%d)…", tuiT(lang, "syncing"), state.refreshDone, state.refreshTotal) + p.Reset
 		} else {
-			content = a.p.Cyan + "◐ Syncing usage…" + a.p.Reset
+			content = accent + "◇ " + tuiT(lang, "syncing") + "…" + p.Reset
 		}
-	case state.resolvingToken != "":
-		content = a.p.Cyan + "⌁ Resolving active session…" + a.p.Reset
-	case state.message != "":
-		prefix, color := "› ", a.p.Cyan
+	case state != nil && state.resolvingToken != "":
+		content = accent + "⌁ Resolving active session…" + p.Reset
+	case state != nil && state.message != "":
+		prefix, color := "› ", accent
 		switch state.messageType {
 		case "success":
-			prefix, color = "✓ ", a.p.Green
+			prefix, color = "✓ ", p.Green
 		case "error":
-			prefix, color = "✕ ", a.p.Red
+			prefix, color = "✕ ", p.Red
 		case "warning":
-			prefix, color = "⚠ ", a.p.Yellow
+			prefix, color = "⚠ ", p.Yellow
 		}
-		content = color + prefix + cleanText(state.message) + a.p.Reset
-	case state.accounts == nil || state.accounts.Len() == 0:
-		content = a.p.Yellow + "No accounts yet · press a to add your first account" + a.p.Reset
+		content = color + prefix + cleanText(state.message) + p.Reset
+	case state == nil || state.accounts == nil || state.accounts.Len() == 0:
+		content = p.Yellow + "No accounts yet · press a to add your first account" + p.Reset
 	case state.view != tuiViewDashboard:
-		content = a.p.Gray + tuiViewHint(state.view) + a.p.Reset
+		content = p.Gray + tuiViewHint(state.view) + p.Reset
 	default:
-		content = a.p.Gray + "Ready · select an account to inspect health" + a.p.Reset
+		total := state.accounts.Len()
+		pos := 1
+		for i, em := range state.visibleEmails() {
+			if strings.EqualFold(em, state.selectedEmail) {
+				pos = i + 1
+				break
+			}
+		}
+		content = p.Green + "● " + p.Reset + muted + fmt.Sprintf("%d/%d · %s · %s", pos, total, tuiT(lang, "vault_sealed"), tuiT(lang, "status_ready_hi")) + p.Reset
+	}
+
+	motionLabel := "[M] subtle"
+	if state != nil && !state.motionEnabled {
+		motionLabel = "[M] off"
+	}
+	rightMeta := muted + motionLabel + " · " + tuiT(lang, "idle_0fps") + p.Reset
+	if g.contentWidth >= 80 {
+		rightMeta = muted + motionLabel + " · " + tuiT(lang, "idle_0fps") + " · aklkbqx" + p.Reset
+	}
+	if visibleWidth(content)+3+visibleWidth(rightMeta) <= g.contentWidth {
+		content = rowSpread(content, rightMeta, g.contentWidth, p)
 	}
 	return []string{
-		a.barRow("", g),
-		a.barRow(content, g),
+		a.tuiRuleRow(g, p.Track),
+		a.statRow(content, g),
 	}
 }
 
@@ -133,14 +159,23 @@ func (a *Application) tuiFlashKey(state *tuiState, row string) string {
 	label := map[string]string{
 		"enter": "Enter", "up": "↑↓", "down": "↑↓", "k": "↑↓", "j": "↑↓", "ctrl-k": "^K", ":": "^K",
 		"?": "?", "q": "q", "w": "w", "b": "b", "c": "c", "x": "x", "i": "i", "v": "v", "e": "e",
-		"a": "a", "t": "t", "d": "d", "f": "f", "[": "[ ]", "]": "[ ]",
+		"a": "a", "t": "t", "d": "d", "f": "f", "[": "[ ]", "]": "[ ]", "L": "L", "M": "M", "/": "/", "r": "r",
 	}[state.keyFlash]
 	if label == "" {
 		return row
 	}
-	chip := a.p.KeyBg + a.p.Bold + a.p.White + " " + label + " " + a.p.Reset
-	lit := tuiAsBackground(a.p.Orange) + a.p.Bold + tuiAsForeground(a.p.BodyBg) + " " + label + " " + a.p.Reset
-	return strings.Replace(row, chip, lit, 1)
+	accent := firstString(a.p.Blue, a.p.Orange)
+	lit := tuiAsBackground(accent) + tuiAsForeground(firstString(a.p.WellBg, firstString(a.p.BodyBg, "\x1b[48;5;232m"))) + a.p.Bold + " " + label + " " + a.p.Reset
+	for _, fg := range []string{a.p.White, a.p.Blue} {
+		if fg == "" {
+			continue
+		}
+		chip := a.p.KeyBg + a.p.Bold + fg + " " + label + " " + a.p.Reset
+		if strings.Contains(row, chip) {
+			return strings.Replace(row, chip, lit, 1)
+		}
+	}
+	return row
 }
 
 // tuiAsBackground turns a foreground colour code into the same colour as a
@@ -162,6 +197,14 @@ func tuiAsForeground(bg string) string {
 	return "\x1b[30m"
 }
 
+func isPrimaryHorizonKey(inner string) bool {
+	switch inner {
+	case "^K", "Enter", "↵", "L", "M", "w":
+		return true
+	}
+	return false
+}
+
 func formatKeycaps(p palette, pairs ...string) string {
 	parts := make([]string, 0, len(pairs)/2)
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -171,15 +214,20 @@ func formatKeycaps(p palette, pairs ...string) string {
 			if inner == "[]/[]" {
 				inner = "[ ]"
 			}
-			key = p.KeyBg + p.Bold + p.White + " " + inner + " " + p.Reset
+			fg := p.White
+			if isPrimaryHorizonKey(inner) && p.Blue != "" {
+				fg = p.Blue
+			}
+			key = p.KeyBg + p.Bold + fg + " " + inner + " " + p.Reset
 		}
-		parts = append(parts, key+" "+p.Gray+pairs[i+1]+p.Reset)
+		parts = append(parts, key+" "+p.muted()+pairs[i+1]+p.Reset)
 	}
-	return strings.Join(parts, "   ")
+	return strings.Join(parts, "  ")
 }
 
 func (a *Application) tuiFooterLines(state *tuiState, width int) []string {
-	g := newTUIGeometry(width, 12)
+	g := newTUIGeometry(width, 24)
+	lang := tuiStateLang(state)
 	canVerify := false
 	if state != nil && state.accounts != nil {
 		if _, account, ok := state.selectedAccount(); ok {
@@ -188,52 +236,94 @@ func (a *Application) tuiFooterLines(state *tuiState, width int) []string {
 			}
 		}
 	}
-	hints := []keyHint{{"[↑↓]", "Move", 4}, {"[Enter]", "Switch", 5}, {"[^K]", "Actions", 2}, {"[?]", "Help", 3}, {"[q]", "Quit", 4}}
-	if canVerify {
-		hints = []keyHint{{"[↑↓]", "Move", 4}, {"[Enter]", "Switch", 5}, {"[w]", "Verify", 5}, {"[^K]", "Actions", 2}, {"[?]", "Help", 3}, {"[q]", "Quit", 4}}
+	langLabel := strings.ToUpper(lang)
+	hints := []keyHint{
+		{"[↑↓]", tuiT(lang, "key_move"), 4},
+		{"[Enter]", tuiT(lang, "key_swap"), 5},
+		{"[/]", tuiT(lang, "key_search"), 2},
+		{"[r]", tuiT(lang, "key_sync"), 3},
+		{"[^K]", tuiT(lang, "key_palette"), 4},
+		{"[L]", langLabel, 4},
+		{"[M]", tuiT(lang, "key_motion"), 2},
+		{"[?]", tuiT(lang, "key_help"), 3},
+		{"[q]", tuiT(lang, "key_quit"), 5},
 	}
-	if state.view == tuiViewDashboard && g.layout == tuiLayoutWide {
-		hints = []keyHint{{"[↑↓]", "Move", 4}, {"[Enter]", "Switch", 5}, {"[[]/[]]", "Resize", 1}, {"[^K]", "Actions", 2}, {"[?]", "Help", 3}, {"[q]", "Quit", 4}}
+	if canVerify {
+		hints = []keyHint{
+			{"[↑↓]", tuiT(lang, "key_move"), 4},
+			{"[Enter]", tuiT(lang, "key_swap"), 5},
+			{"[w]", tuiT(lang, "key_verify"), 5},
+			{"[^K]", tuiT(lang, "key_palette"), 4},
+			{"[L]", langLabel, 3},
+			{"[?]", tuiT(lang, "key_help"), 2},
+			{"[q]", tuiT(lang, "key_quit"), 5},
+		}
+	}
+	if state != nil && state.view == tuiViewDashboard && g.layout == tuiLayoutWide && g.contentWidth >= 96 {
+		// Fit cleanly with room on wide terminals; include [L] and [M].
+		hints = []keyHint{
+			{"[↑↓]", tuiT(lang, "key_move"), 4},
+			{"[Enter]", tuiT(lang, "key_swap"), 5},
+			{"[/]", tuiT(lang, "key_search"), 2},
+			{"[r]", tuiT(lang, "key_sync"), 3},
+			{"[^K]", tuiT(lang, "key_palette"), 4},
+			{"[L]", langLabel, 4},
+			{"[M]", tuiT(lang, "key_motion"), 2},
+			{"[?]", tuiT(lang, "key_help"), 3},
+			{"[q]", tuiT(lang, "key_quit"), 5},
+		}
 		if canVerify {
-			hints = []keyHint{{"[↑↓]", "Move", 4}, {"[Enter]", "Switch", 5}, {"[w]", "Verify", 5}, {"[[]/[]]", "Resize", 1}, {"[^K]", "Actions", 2}, {"[?]", "Help", 3}, {"[q]", "Quit", 4}}
+			hints = []keyHint{
+				{"[↑↓]", tuiT(lang, "key_move"), 4},
+				{"[Enter]", tuiT(lang, "key_swap"), 5},
+				{"[w]", tuiT(lang, "key_verify"), 5},
+				{"[r]", tuiT(lang, "key_sync"), 2},
+				{"[^K]", tuiT(lang, "key_palette"), 4},
+				{"[L]", langLabel, 3},
+				{"[?]", tuiT(lang, "key_help"), 2},
+				{"[q]", tuiT(lang, "key_quit"), 5},
+			}
 		}
 	}
 	footer := a.fitKeycaps(hints, g.contentWidth)
-	if state.view != tuiViewDashboard {
-		viewHints := []keyHint{{"[↑↓]", "Navigate", 4}, {"[Enter]", "Edit", 5}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}, {"[?]", "Help", 1}}
+	if state != nil && state.view != tuiViewDashboard {
+		viewHints := []keyHint{{"[↑↓]", "Navigate", 4}, {"[Enter]", "Edit", 5}, {"[b]", tuiT(lang, "key_back"), 4}, {"[L]", langLabel, 2}, {"[^K]", tuiT(lang, "key_actions"), 3}, {"[?]", tuiT(lang, "key_help"), 1}}
 		switch state.view {
 		case tuiViewBackup:
-			viewHints = []keyHint{{"[x]", "Export", 5}, {"[e]", "Encrypt export", 4}, {"[i]", "Import", 5}, {"[v]", "Verify", 3}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}}
+			viewHints = []keyHint{{"[x]", "Export", 5}, {"[e]", "Encrypt export", 4}, {"[i]", "Import", 5}, {"[v]", "Verify", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewHistory:
-			viewHints = []keyHint{{"[c]", "Clear", 5}, {"[x]", "Export", 4}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}}
+			viewHints = []keyHint{{"[c]", "Clear", 5}, {"[x]", "Export", 4}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewSettings:
-			viewHints = []keyHint{{"[e]", "Edit", 5}, {"[a]", "Alias", 3}, {"[f]", "Binding", 4}, {"[t]", "Target", 3}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}}
+			viewHints = []keyHint{{"[e]", "Edit", 5}, {"[a]", "Alias", 3}, {"[f]", "Binding", 4}, {"[t]", "Target", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewDoctor:
-			viewHints = []keyHint{{"[Enter]", "Run again", 5}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}}
+			viewHints = []keyHint{{"[Enter]", tuiT(lang, "key_run_again"), 5}, {"[M]", tuiT(lang, "key_motion"), 3}, {"[L]", langLabel, 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}, {"[q]", tuiT(lang, "key_quit"), 4}}
+			if canVerify {
+				viewHints = append([]keyHint{{"[w]", tuiT(lang, "key_verify"), 5}}, viewHints...)
+			}
 		case tuiViewProfiles:
-			viewHints = []keyHint{{"[c]", "Create", 5}, {"[Enter]", "Edit", 4}, {"[d]", "Delete", 3}, {"[b]", "Dashboard", 4}, {"[^K]", "Actions", 2}}
+			viewHints = []keyHint{{"[c]", "Create", 5}, {"[Enter]", "Edit", 4}, {"[d]", "Delete", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		}
 		footer = a.fitKeycaps(viewHints, g.contentWidth)
 	}
-	switch state.mode {
-	case tuiSearch:
-		footer = a.fitKeycaps([]keyHint{{"[Type]", "Filter", 5}, {"[Enter]", "Apply", 5}, {"[Esc]", "Cancel", 4}, {"[Bksp]", "Erase", 2}}, g.contentWidth)
-	case tuiDialogOpen:
-		if state.dialog != nil && state.dialog.Kind == "help" {
-			footer = a.p.White + "[Any key]" + a.p.Reset + " " + a.p.Gray + "Close help" + a.p.Reset
-		} else {
-			footer = a.fitKeycaps([]keyHint{{"[←→]", "Choose", 4}, {"[Enter]", "Select", 5}, {"[y/n]", "Shortcut", 2}, {"[Esc]", "Cancel", 4}}, g.contentWidth)
+	if state != nil {
+		switch state.mode {
+		case tuiSearch:
+			footer = a.fitKeycaps([]keyHint{{"[Type]", "Filter", 5}, {"[Enter]", tuiT(lang, "key_apply"), 5}, {"[Esc]", tuiT(lang, "key_cancel"), 4}, {"[Bksp]", "Erase", 2}}, g.contentWidth)
+		case tuiLangPicker:
+			footer = a.fitKeycaps([]keyHint{{"[↑↓]", tuiT(lang, "key_select"), 4}, {"[Enter]", tuiT(lang, "key_apply"), 5}, {"[1-5]", "Jump", 2}, {"[Esc]", tuiT(lang, "key_cancel"), 4}}, g.contentWidth)
+		case tuiDialogOpen:
+			if state.dialog != nil && state.dialog.Kind == "help" {
+				footer = a.p.White + "[Any key]" + a.p.Reset + " " + a.p.Gray + tuiT(lang, "key_close") + a.p.Reset
+			} else {
+				footer = a.fitKeycaps([]keyHint{{"[←→]", tuiT(lang, "key_choose"), 4}, {"[Enter]", tuiT(lang, "key_select"), 5}, {"[y/n]", "Shortcut", 2}, {"[Esc]", tuiT(lang, "key_cancel"), 4}}, g.contentWidth)
+			}
+		case tuiPalette:
+			footer = a.fitKeycaps([]keyHint{{"[↑↓]", tuiT(lang, "key_move"), 4}, {"[Enter]", "Run", 5}, {"[Type]", "Filter", 2}, {"[Esc]", tuiT(lang, "key_close"), 4}}, g.contentWidth)
+		case tuiForm:
+			footer = a.fitKeycaps([]keyHint{{"[↑↓]", "Field", 4}, {"[←→]", tuiT(lang, "key_choose"), 3}, {"[Enter]", "Next/Save", 5}, {"[Esc]", tuiT(lang, "key_cancel"), 4}}, g.contentWidth)
 		}
-	case tuiPalette:
-		footer = a.fitKeycaps([]keyHint{{"[↑↓]", "Move", 4}, {"[Enter]", "Run", 5}, {"[Type]", "Filter", 2}, {"[Esc]", "Close", 4}}, g.contentWidth)
-	case tuiForm:
-		footer = a.fitKeycaps([]keyHint{{"[↑↓]", "Field", 4}, {"[←→]", "Choice", 3}, {"[Enter]", "Next/Save", 5}, {"[Esc]", "Cancel", 4}}, g.contentWidth)
 	}
-	return []string{
-		a.barRow("", g),
-		a.barRow(a.tuiFlashKey(state, footer), g),
-		a.barRow("", g),
-	}
+	return []string{a.statRow(a.tuiFlashKey(state, footer), g)}
 }
 
 // keyHint is one footer key. A higher keep value survives narrower screens.
@@ -285,6 +375,47 @@ func (a *Application) fitKeycaps(hints []keyHint, width int) string {
 	return render()
 }
 
+func (a *Application) tuiLangPickerLines(state *tuiState, width int) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	boxInner := minInt(64, maxInt(18, width-8))
+	lines := []string{
+		rowSpread(p.White+p.Bold+tuiT(lang, "lang_modal_title")+" (L)"+p.Reset, muted+"settings.json"+p.Reset, boxInner-2, p),
+		p.Track + strings.Repeat("─", maxInt(1, boxInner-2)) + p.Reset,
+	}
+	activeIdx := tuiLangIndexFor(state.lang)
+	for idx, info := range tuiLangOrder {
+		selected := idx == state.langIndex
+		sym := muted + "○" + p.Reset
+		tag := muted + "[" + info.Code + "] · " + tuiT(lang, "lang_modal_ready") + p.Reset
+		if idx == activeIdx {
+			sym = p.Blue + "●" + p.Reset
+			tag = p.Blue + p.Bold + "[" + info.Code + "] · " + tuiT(lang, "lang_modal_active") + p.Reset
+		}
+		name := info.Native
+		if info.Subtitle != "" && info.Subtitle != info.Native {
+			name = info.Native + " · " + info.Subtitle
+		}
+		mark := "  "
+		if selected {
+			mark = p.Blue + p.Bold + tuiSelectionBar + " " + p.Reset
+		}
+		nameStyled := p.secondary() + name + p.Reset
+		if selected {
+			nameStyled = p.White + p.Bold + name + p.Reset
+		}
+		row := rowSpread(mark+sym+" "+nameStyled, tag, boxInner-2, p)
+		if selected && p.SelectBg != "" {
+			row = p.SelectBg + strings.ReplaceAll(fitVisible(row, boxInner-2, p), p.Reset, p.Reset+p.SelectBg) + p.Reset
+		}
+		lines = append(lines, row)
+	}
+	lines = append(lines, p.Track+strings.Repeat("─", maxInt(1, boxInner-2))+p.Reset)
+	lines = append(lines, muted+tuiT(lang, "lang_modal_footer")+p.Reset)
+	return lines
+}
+
 func (a *Application) tuiHelpLines(width int) []string {
 	lines := []string{
 		tuiWordmark(a.p) + a.p.Gray + "  v" + tuiText(stateVersion(a.Version)) + "  ·  by " + strings.TrimPrefix(tuiCredit, "credit: ") + "  ·  MIT" + a.p.Reset,
@@ -297,6 +428,8 @@ func (a *Application) tuiHelpLines(width int) []string {
 		"Enter       Switch selected account",
 		"/           Search by name or email",
 		"Ctrl-K / :  Open action palette",
+		"L           Switch display language (EN/TH/JA/KO/ZH)",
+		"M           Toggle subtle motion (0fps idle)",
 		"p h s o b   Profiles, history, settings, doctor, backup",
 		"r           Refresh quota",
 		"w           Open Google's verification page (VERIFY)",
@@ -348,12 +481,20 @@ func (a *Application) tuiOverlayOpening(base, overlay []string, width, height in
 		overlay[len(overlay)-1] = a.p.Gray + "… the window is too short for every key" + a.p.Reset
 	}
 	dialog := make([]string, 0, len(overlay)+2)
-	dialog = append(dialog, a.p.Blue+"╭"+strings.Repeat("─", contentWidth)+"╮"+a.p.Reset)
+	borderColor := firstString(a.p.Blue, a.p.BorderStrong)
+	innerBg := a.p.PanelBg
+	paintBoxLine := func(content string) string {
+		if innerBg == "" {
+			return content
+		}
+		return innerBg + strings.ReplaceAll(content, a.p.Reset, a.p.Reset+innerBg)
+	}
+	dialog = append(dialog, innerBg+borderColor+"╭"+strings.Repeat("─", contentWidth)+"╮"+a.p.Reset)
 	for _, line := range overlay {
 		content := fitVisible(" "+line, contentWidth, a.p)
-		dialog = append(dialog, a.p.Blue+"│"+a.p.Reset+content+a.p.Blue+"│"+a.p.Reset)
+		dialog = append(dialog, innerBg+borderColor+"│"+a.p.Reset+paintBoxLine(content)+innerBg+borderColor+"│"+a.p.Reset)
 	}
-	dialog = append(dialog, a.p.Blue+"╰"+strings.Repeat("─", contentWidth)+"╯"+a.p.Reset)
+	dialog = append(dialog, innerBg+borderColor+"╰"+strings.Repeat("─", contentWidth)+"╯"+a.p.Reset)
 	start := maxInt(1, (g.frameHeight-len(dialog))/2)
 	if open < 1 && len(dialog) > 2 {
 		inner := dialog[1 : len(dialog)-1]
@@ -395,25 +536,40 @@ func oneOfMode(mode tuiMode, modes ...tuiMode) bool {
 	return false
 }
 
-// barRow is a frame row drawn as part of a solid bar: the header and the
-// footer. Every reset inside it hands back to the bar colour, so colours in
-// the content do not punch holes in the bar.
+// barRow is a full-bleed row drawn on the masthead surface (BarBg). Every
+// reset inside it hands back to BarBg so inline accents stay grounded.
 func (a *Application) barRow(content string, g tuiGeometry) string {
-	inner := "  " + fitVisible(content, g.contentWidth, a.p) + "  "
+	pad := strings.Repeat(" ", maxInt(1, g.sidePad))
+	inner := pad + fitVisible(content, g.contentWidth, a.p) + pad
 	if a.p.BarBg == "" {
 		return inner
 	}
 	return a.p.BarBg + strings.ReplaceAll(inner, a.p.Reset, a.p.Reset+a.p.BarBg) + a.p.Reset
 }
 
-// tuiSeparator is the quiet line between the list and the gauges when they
-// are stacked, the horizontal form of the middle divider.
-func (a *Application) tuiSeparator(g tuiGeometry) string {
-	return "  " + a.p.Track + strings.Repeat("─", g.contentWidth) + a.p.Reset + "  "
+// statRow is a full-bleed row drawn on the footer statusline surface (StatBg,
+// falling back to BarBg when partial test palettes omit StatBg).
+func (a *Application) statRow(content string, g tuiGeometry) string {
+	pad := strings.Repeat(" ", maxInt(1, g.sidePad))
+	inner := pad + fitVisible(content, g.contentWidth, a.p) + pad
+	bg := firstString(a.p.StatBg, a.p.BarBg)
+	if bg == "" {
+		return inner
+	}
+	return bg + strings.ReplaceAll(inner, a.p.Reset, a.p.Reset+bg) + a.p.Reset
+}
+
+// tuiRuleRow draws a hairline rule inside the geometry content span.
+func (a *Application) tuiRuleRow(g tuiGeometry, fg string) string {
+	if fg == "" {
+		fg = a.p.Track
+	}
+	return frameRow(fg+strings.Repeat("─", g.contentWidth)+a.p.Reset, g, a.p)
 }
 
 func frameRow(content string, g tuiGeometry, p palette) string {
-	return "  " + fitVisible(content, g.contentWidth, p) + "  "
+	pad := strings.Repeat(" ", maxInt(1, g.sidePad))
+	return pad + fitVisible(content, g.contentWidth, p) + pad
 }
 
 func panelRowWithDivider(left, right string, g tuiGeometry, p palette, dividerColor string) string {
@@ -459,9 +615,13 @@ func fitVisible(value string, width int, p palette) string {
 	}
 	valueWidth := visibleWidth(value)
 	if valueWidth > width {
-		return truncateVisible(value, width, p)
+		value = truncateVisible(value, width, p)
+		valueWidth = visibleWidth(value)
 	}
-	return value + strings.Repeat(" ", width-valueWidth)
+	if valueWidth < width {
+		return value + strings.Repeat(" ", width-valueWidth)
+	}
+	return value
 }
 
 // overlayVisible draws overlay over base from visible column left. The base
@@ -480,10 +640,12 @@ func overlayVisible(base, overlay string, left int, p palette) string {
 
 // visibleSpan returns columns [from, to) of s. Every escape sequence is kept,
 // so the span starts and ends with the colors of the original row. A wide rune
-// cut by either edge becomes spaces to preserve the column count.
+// cut by either edge becomes spaces to preserve the column count, and zero-width
+// combining marks stay attached only to base glyphs rendered inside [from, to).
 func visibleSpan(s string, from, to int) string {
 	var b strings.Builder
 	col := 0
+	lastIncluded := false
 	for len(s) > 0 {
 		if s[0] == '\x1b' {
 			if size := ansiPrefixLen(s); size > 0 {
@@ -494,10 +656,22 @@ func visibleSpan(s string, from, to int) string {
 		}
 		r, size := utf8.DecodeRuneInString(s)
 		runeWidth := terminalRuneWidth(r)
-		if col >= from && col+runeWidth <= to {
+		if runeWidth == 0 {
+			if lastIncluded {
+				b.WriteString(s[:size])
+			}
+			s = s[size:]
+			continue
+		}
+		switch {
+		case col >= from && col+runeWidth <= to:
 			b.WriteString(s[:size])
-		} else if col < to && col+runeWidth > from {
+			lastIncluded = true
+		case col < to && col+runeWidth > from:
 			b.WriteString(strings.Repeat(" ", minInt(col+runeWidth, to)-maxInt(col, from)))
+			lastIncluded = false
+		default:
+			lastIncluded = false
 		}
 		col += runeWidth
 		s = s[size:]

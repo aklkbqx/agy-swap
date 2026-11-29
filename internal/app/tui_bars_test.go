@@ -41,17 +41,17 @@ func TestTheHeaderAndFooterAreSolidBars(t *testing.T) {
 	a, state := barApp()
 	lines := a.tuiLines(state, 98, 40)
 	assertSolidBar(t, "top padding", lines[0])
-	assertSolidBar(t, "logo row", lines[1])
-	assertSolidBar(t, "air row", lines[2])
-	assertSolidBar(t, "active row", lines[3])
-	assertSolidBar(t, "status row", lines[len(lines)-4])
+	assertSolidBar(t, "masthead row 0", lines[1])
+	assertSolidBar(t, "masthead row 1", lines[2])
+	if strings.HasPrefix(lines[3], testBarBg) {
+		t.Fatalf("masthead hairline row unexpectedly carries BarBg: %q", lines[3])
+	}
+	assertSolidBar(t, "status row", lines[len(lines)-3])
 	assertSolidBar(t, "key row", lines[len(lines)-2])
 	assertSolidBar(t, "bottom padding", lines[len(lines)-1])
-	rail := testBarBg + " \x1b[0m"
-	for i := 5; i < len(lines)-5; i++ {
-		inner := strings.TrimSuffix(strings.TrimPrefix(lines[i], rail), rail)
-		if strings.Contains(inner, testBarBg) {
-			t.Fatalf("body row %d has the bar colour inside its rails: %q", i, lines[i])
+	for i := 4; i < len(lines)-4; i++ {
+		if strings.Contains(lines[i], testBarBg) {
+			t.Fatalf("body row %d unexpectedly carries BarBg: %q", i, lines[i])
 		}
 	}
 	for i, line := range lines {
@@ -63,8 +63,8 @@ func TestTheHeaderAndFooterAreSolidBars(t *testing.T) {
 
 func TestKeysAreChipsWithColourAndBracketsWithout(t *testing.T) {
 	a, state := barApp()
-	row := a.tuiFooterLines(state, 98)[1]
-	if !strings.Contains(row, testKeyBg+"\x1b[1m\x1b[37m Enter \x1b[0m") || strings.Contains(row, "[Enter]") {
+	row := a.tuiFooterLines(state, 98)[0]
+	if !strings.Contains(row, testKeyBg+"\x1b[1m\x1b[34m Enter \x1b[0m") || !strings.Contains(row, testKeyBg+"\x1b[1m\x1b[37m q \x1b[0m") || strings.Contains(row, "[Enter]") {
 		t.Fatalf("coloured key row = %q", row)
 	}
 	if got := formatKeycaps(palette{}, "[Enter]", "Switch"); got != "[Enter] Switch" {
@@ -74,73 +74,63 @@ func TestKeysAreChipsWithColourAndBracketsWithout(t *testing.T) {
 		t.Fatalf("resize chip = %q", got)
 	}
 	for _, width := range []int{26, 36, 50, 118} {
-		if got := visibleWidth(a.tuiFooterLines(state, width)[1]); got != width+2 {
+		if got := visibleWidth(a.tuiFooterLines(state, width)[0]); got != width+2 {
 			t.Fatalf("width %d: key row is %d wide", width, got)
 		}
 	}
 }
 
-// A bar has one row of padding above and below its content and two columns
-// on either side, the same air a quota card has.
+// A bar has balanced horizontal air and full-bleed surface treatment across the masthead and footer.
 func TestBarsHaveEqualPaddingOnEverySide(t *testing.T) {
 	a, state := barApp()
-	// A bar row is coloured across; a body row only at its one-column rails.
-	isBar := func(line string) bool {
-		return strings.HasPrefix(line, testBarBg) && !strings.HasPrefix(line, testBarBg+" \x1b[0m")
-	}
+	isBar := func(line string) bool { return strings.HasPrefix(line, testBarBg) }
 	blank := func(line string) bool { return isBar(line) && strings.TrimSpace(stripEscapes(line)) == "" }
 	for _, tc := range []struct {
 		height int
-		header []string // what each header row holds
+		header []string
 	}{
-		{40, []string{"pad", "logo", "pad", "active", "pad"}},
-		{24, []string{"pad", "logo", "active", "pad"}},
+		{40, []string{"pad", "logo", "sub"}},
+		{24, []string{"logo", "sub"}},
 	} {
 		lines := a.tuiLines(state, 98, tc.height)
 		for i, kind := range tc.header {
 			switch {
 			case kind == "pad" && !blank(lines[i]):
 				t.Fatalf("height %d: header row %d is not padding: %q", tc.height, i, lines[i])
-			case kind == "logo" && !strings.Contains(lines[i], "agy"):
-				t.Fatalf("height %d: header row %d is not the logo: %q", tc.height, i, lines[i])
-			case kind == "active" && !strings.Contains(lines[i], "ACTIVE"):
-				t.Fatalf("height %d: header row %d is not the active line: %q", tc.height, i, lines[i])
+			case kind == "logo" && !strings.Contains(stripEscapes(lines[i]), "agy/swap"):
+				t.Fatalf("height %d: header row %d is not the masthead logo: %q", tc.height, i, lines[i])
+			case kind == "sub" && !strings.Contains(lines[i], "Antigravity"):
+				t.Fatalf("height %d: header row %d is not the subtitle row: %q", tc.height, i, lines[i])
 			}
 		}
 		if isBar(lines[len(tc.header)]) {
-			t.Fatalf("height %d: the header bar runs into the body", tc.height)
+			t.Fatalf("height %d: header runs without hairline separator into body: %q", tc.height, lines[len(tc.header)])
 		}
 		n := len(lines)
-		footer := []string{lines[n-5], lines[n-4], lines[n-3], lines[n-2], lines[n-1]}
-		if !blank(footer[0]) || blank(footer[1]) || !blank(footer[2]) || blank(footer[3]) || !blank(footer[4]) || isBar(lines[n-6]) {
-			t.Fatalf("height %d: footer is not pad, status, pad, keys, pad:\n%q", tc.height, footer)
-		}
-		// Bar text lines up with the body: the rail column, then two of air.
-		if plain := stripEscapes(lines[1]); !strings.HasPrefix(plain, "   agy") || strings.HasPrefix(plain, "    ") || !strings.HasSuffix(plain, "LOCAL   ") {
-			t.Fatalf("height %d: the logo row is not inset by three columns: %q", tc.height, plain)
-		}
-		if !strings.HasPrefix(stripEscapes(footer[3]), "   ") || !strings.Contains(footer[3], testKeyBg) {
-			t.Fatalf("height %d: the key row is not inset by three columns: %q", tc.height, footer[3])
+		if tc.height >= tuiHeaderAirMinHeight {
+			if isBar(lines[n-4]) || !isBar(lines[n-3]) || !isBar(lines[n-2]) || !blank(lines[n-1]) {
+				t.Fatalf("height %d footer mismatch:\n%q", tc.height, lines[n-4:])
+			}
+			if !strings.HasPrefix(stripEscapes(lines[n-2]), "  ") || !strings.Contains(lines[n-2], testKeyBg) {
+				t.Fatalf("height %d: key row is not inset by 2 cols: %q", tc.height, lines[n-2])
+			}
+		} else if isBar(lines[n-3]) || !isBar(lines[n-2]) || !isBar(lines[n-1]) {
+			t.Fatalf("height %d compact footer mismatch:\n%q", tc.height, lines[n-3:])
 		}
 	}
 }
 
-// The bars wrap the body: every body row carries a one-column rail of the bar
-// colour at each screen edge, then two columns of air before the content, the
-// same air as the one row between a bar and the body.
 func TestTheBodySitsInsideASolidFrame(t *testing.T) {
 	a, state := barApp()
 	lines := a.tuiLines(state, 98, 40)
-	rail := testBarBg + " " + "\x1b[0m"
 	body := 0
-	for i := 5; i < len(lines)-5; i++ {
+	for i := 4; i < len(lines)-4; i++ {
 		line := lines[i]
-		if !strings.HasPrefix(line, rail) || !strings.HasSuffix(line, rail) {
-			t.Fatalf("body row %d has no solid rail at both edges: %q", i, line)
+		if strings.Contains(line, testBarBg) {
+			t.Fatalf("body row %d unexpectedly has BarBg: %q", i, line)
 		}
-		inner := strings.TrimSuffix(strings.TrimPrefix(line, rail), rail)
-		if plain := stripEscapes(inner); !strings.HasPrefix(plain, "  ") || !strings.HasSuffix(plain, "  ") || strings.HasPrefix(inner, testBarBg) {
-			t.Fatalf("body row %d has no two columns of air inside the rail: %q", i, line)
+		if plain := stripEscapes(line); !strings.HasPrefix(plain, "  ") || !strings.HasSuffix(plain, "  ") {
+			t.Fatalf("body row %d has no two columns of air at edges: %q", i, line)
 		}
 		if visibleWidth(line) != 100 {
 			t.Fatalf("body row %d is %d wide", i, visibleWidth(line))
@@ -153,7 +143,7 @@ func TestTheBodySitsInsideASolidFrame(t *testing.T) {
 	plain, _ := selectionState()
 	for _, line := range plain.tuiLines(state, 98, 40) {
 		if strings.Contains(line, "\x1b[") {
-			t.Fatalf("without colour there is no rail: %q", line)
+			t.Fatalf("without colour there are no escapes: %q", line)
 		}
 	}
 }

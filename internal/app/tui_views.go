@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ func tuiActions(state *tuiState) []tuiAction {
 		{ID: "settings", Label: "Settings", Description: "Edit policy, notifications, and retention", Shortcut: "s", Section: "Navigate", Enabled: true},
 		{ID: "doctor", Label: "Run health check", Description: "Check storage, vault, session, and platform", Shortcut: "o", Section: "Tools", Enabled: true},
 		{ID: "backup", Label: "Backup & restore", Description: "Export, import, or verify account data", Shortcut: "b", Section: "Tools", Enabled: true},
+		{ID: "language", Label: "Display language (EN/TH/JA/KO/ZH)", Description: "Switch live console interface language", Shortcut: "L", Section: "Interface", Enabled: true},
+		{ID: "toggle-motion", Label: "Toggle subtle motion [0fps idle]", Description: "Switch subtle 160ms motion on or off", Shortcut: "M", Section: "Interface", Enabled: true},
 		{ID: "recommend", Label: "Recommend best account", Description: "Score accounts using policy, tags, and cooldowns", Shortcut: "", Section: "Tools", Enabled: hasAccounts},
 		{ID: "forecast", Label: "Forecast quota", Description: "Show remaining capacity and confidence", Shortcut: "", Section: "Tools", Enabled: hasAccounts},
 		{ID: "watch-once", Label: "Run notification check", Description: "Check thresholds once and notify when configured", Shortcut: "", Section: "Tools", Enabled: hasAccounts},
@@ -228,49 +231,79 @@ func (s *tuiState) formKey(key string) (submit, cancel bool) {
 }
 
 func (a *Application) tuiPaletteLines(state *tuiState, width int) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	accent := firstString(p.Blue, p.Cyan)
 	items := state.paletteActions()
-	lines := []string{"ACTION PALETTE", "", a.p.Cyan + ":" + tuiText(state.paletteQuery) + "▌" + a.p.Reset, ""}
+	boxInner := minInt(64, maxInt(18, width-8))
+	rowW := maxInt(16, boxInner-2)
+
+	titleRow := rowSpread(p.White+p.Bold+tuiT(lang, "palette_title")+p.Reset, muted+fmt.Sprintf("%d actions · ^K", len(tuiActions(state)))+p.Reset, rowW, p)
+	queryPart := p.White + tuiText(state.paletteQuery) + accent + "▌" + p.Reset
+	if state.paletteQuery == "" {
+		queryPart = muted + tuiT(lang, "palette_placeholder") + accent + "▌" + p.Reset
+	}
+	wellLine := fitVisible(" "+accent+p.Bold+": _"+p.Reset+" "+queryPart, rowW, p)
+	if p.WellBg != "" {
+		wellLine = p.WellBg + strings.ReplaceAll(wellLine, p.Reset, p.Reset+p.WellBg) + p.Reset
+	}
+	lines := []string{titleRow, "", wellLine, ""}
 	// paletteRows is the action each line runs when clicked, -1 for none.
 	state.paletteRows = []int{-1, -1, -1, -1}
 	if len(items) == 0 {
-		return append(lines, a.p.Gray+"No matching actions"+a.p.Reset)
+		return append(lines, muted+"No matching actions"+p.Reset)
 	}
-	start := maxInt(0, state.paletteIndex-4)
-	end := minInt(len(items), start+9)
-	if end-start < 9 {
-		start = maxInt(0, end-9)
+	visibleCount := 8
+	start := maxInt(0, state.paletteIndex-3)
+	end := minInt(len(items), start+visibleCount)
+	if end-start < visibleCount {
+		start = maxInt(0, end-visibleCount)
 	}
 	lastSection := ""
 	for index := start; index < end; index++ {
 		item := items[index]
 		if item.Section != lastSection {
-			lines = append(lines, a.p.Gray+tuiText(item.Section)+a.p.Reset)
+			lines = append(lines, p.Gray+p.Bold+strings.ToUpper(tuiText(item.Section))+p.Reset)
 			state.paletteRows = append(state.paletteRows, -1)
 			lastSection = item.Section
 		}
+		sel := index == state.paletteIndex
 		marker := "  "
-		if index == state.paletteIndex {
-			marker = a.p.Orange + "> " + a.p.Reset
+		if sel {
+			marker = accent + p.Bold + tuiSelectionBar + " " + p.Reset
 		}
-		color := a.p.White
+		color := p.White
+		if !sel {
+			color = p.secondary()
+		}
 		if !item.Enabled {
-			color = a.p.DarkGray
+			color = muted
 		}
 		shortcut := ""
 		if item.Shortcut != "" {
-			shortcut = a.p.Gray + " [" + item.Shortcut + "]" + a.p.Reset
+			scColor := muted
+			if sel || item.Shortcut == "L" {
+				scColor = accent + p.Bold
+			}
+			shortcut = scColor + "[" + item.Shortcut + "]" + p.Reset
 		}
-		lines = append(lines, marker+color+tuiText(item.Label)+a.p.Reset+shortcut)
-		lines = append(lines, "   "+a.p.Gray+tuiText(item.Description)+a.p.Reset)
+		mainLine := rowSpread(marker+color+tuiText(item.Label)+p.Reset, shortcut, rowW, p)
+		descLine := fitVisible("   "+muted+tuiText(item.Description)+p.Reset, rowW, p)
+		if sel && p.SelectBg != "" {
+			mainLine = p.SelectBg + strings.ReplaceAll(mainLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
+			descLine = p.SelectBg + strings.ReplaceAll(descLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
+		}
+		lines = append(lines, mainLine, descLine)
 		if item.Enabled {
 			state.paletteRows = append(state.paletteRows, index, index)
 		} else {
 			state.paletteRows = append(state.paletteRows, -1, -1)
 		}
 	}
-	lines = append(lines, "", a.p.Gray+"↑↓ Move  Enter Run  Type Filter  Esc Close"+a.p.Reset)
+	lines = append(lines, "", muted+tuiT(lang, "palette_footer")+p.Reset)
 	for i := range lines {
-		lines[i] = truncateVisible(lines[i], maxInt(18, width-8), a.p)
+		lines[i] = fitVisible(lines[i], rowW, p)
 	}
 	return lines
 }
@@ -396,15 +429,20 @@ func (a *Application) tuiProfileViewRows(state *tuiState, width, height int) []s
 	allRows := make([]string, 0, len(state.profileNames))
 	for index, name := range state.profileNames {
 		profile := state.settings.Profiles[name]
+		sel := index == state.profileIndex
 		marker := "  "
-		if index == state.profileIndex {
-			marker = a.p.Orange + "> " + a.p.Reset
+		if sel {
+			marker = firstString(a.p.Blue, a.p.Orange) + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
 		}
 		family := profile.Family
 		if family == "" {
 			family = "any model family"
 		}
-		allRows = append(allRows, marker+a.p.Bold+tuiText(name)+a.p.Reset+"  "+a.p.Gray+tuiText(profile.Account)+" · "+tuiText(family)+a.p.Reset)
+		line := fitVisible(marker+a.p.Bold+tuiText(name)+a.p.Reset+"  "+a.p.Gray+tuiText(profile.Account)+" · "+tuiText(family)+a.p.Reset, width, a.p)
+		if sel && a.p.SelectBg != "" {
+			line = a.p.SelectBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		}
+		allRows = append(allRows, line)
 	}
 	offset := state.scrollTo("profiles", strconv.Itoa(state.profileIndex), state.profileIndex, state.profileIndex+1, len(allRows), listBudget, true)
 	var rows []string
@@ -428,9 +466,10 @@ func (a *Application) tuiHistoryViewRows(state *tuiState, width, height int) []s
 	}
 	allRows := make([]string, 0, len(state.history))
 	for index, event := range state.history {
+		sel := index == state.historyIndex
 		marker := "  "
-		if index == state.historyIndex {
-			marker = a.p.Orange + "> " + a.p.Reset
+		if sel {
+			marker = firstString(a.p.Blue, a.p.Orange) + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
 		}
 		at := event.At
 		if parsed, err := parseUTC(event.At); err == nil {
@@ -440,7 +479,11 @@ func (a *Application) tuiHistoryViewRows(state *tuiState, width, height int) []s
 		if target == "" {
 			target = "system"
 		}
-		allRows = append(allRows, marker+a.p.Gray+at+a.p.Reset+"  "+a.p.Cyan+fitVisible(event.Kind, 16, a.p)+a.p.Reset+"  "+tuiText(target))
+		line := fitVisible(marker+a.p.Gray+at+a.p.Reset+"  "+firstString(a.p.Blue, a.p.Cyan)+fitVisible(event.Kind, 16, a.p)+a.p.Reset+"  "+tuiText(target), width, a.p)
+		if sel && a.p.SelectBg != "" {
+			line = a.p.SelectBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		}
+		allRows = append(allRows, line)
 	}
 	offset := state.scrollTo("history", strconv.Itoa(state.historyIndex), state.historyIndex, state.historyIndex+1, len(allRows), height, true)
 	if len(allRows) > height && width > 12 {
@@ -455,11 +498,15 @@ func (a *Application) tuiSettingsViewRows(state *tuiState, width, height int) []
 		return []string{a.p.Yellow + "Loading settings…" + a.p.Reset}
 	}
 	s := state.settings
+	uiMotion := firstString(s.UI.Motion, "subtle")
+	uiLang := strings.ToUpper(normalizeTUILanguage(firstString(state.lang, s.UI.Language)))
 	rows := []string{
 		"Policy",
 		"  name: " + tuiText(s.Policy.Name),
 		"  preferred family: " + firstString(tuiText(s.Policy.PreferFamily), "any"),
 		fmt.Sprintf("  minimum remaining: %d%% · auto apply: %s", s.Policy.MinRemainingPct, onOff(s.Policy.AllowApply)),
+		"Interface",
+		fmt.Sprintf("  language: %s [L] · motion: %s [M]", uiLang, uiMotion),
 		"Notifications",
 		"  enabled: " + onOff(s.Notifications.Enabled) + " · threshold: " + strconv.Itoa(s.Notifications.Threshold) + "%",
 		"  reset: " + onOff(s.Notifications.Reset) + " · auth: " + onOff(s.Notifications.AuthFailure) + " · stale: " + onOff(s.Notifications.Stale),
@@ -475,32 +522,146 @@ func (a *Application) tuiSettingsViewRows(state *tuiState, width, height int) []
 }
 
 func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []string {
-	if len(state.doctorChecks) == 0 {
-		return []string{a.p.Gray + "Press r or Enter to run the health check." + a.p.Reset}
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	accent := firstString(p.Blue, p.Cyan)
+
+	// Find any account requiring verification to surface the inline Coral action banner.
+	var verName, verEmail string
+	var verHasURL bool
+	if state != nil && state.accounts != nil {
+		for _, em := range state.accounts.Order {
+			acc := state.accounts.ByEmail[em]
+			if elig, ok := accountEligibility(acc); ok {
+				verEmail = em
+				verName = firstString(tuiText(getString(acc, "name")), em)
+				verHasURL = elig.URL != ""
+				break
+			}
+		}
 	}
-	rows := make([]string, 0, height)
-	for _, check := range state.doctorChecks {
-		if len(rows) >= height {
-			break
+
+	buildChecksCol := func(colW int) []string {
+		var rows []string
+		if verEmail != "" {
+			linkBtn := ""
+			if verHasURL && p.Blue != "" {
+				linkBtn = tuiAsBackground(p.Blue) + tuiAsForeground(firstString(p.WellBg, firstString(p.BodyBg, "\x1b[48;5;232m"))) + p.Bold + " w Link " + p.Reset
+			}
+			line1 := fitVisible("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, colW, p)
+			if linkBtn != "" {
+				line1 = rowSpread("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, linkBtn+" ", colW, p)
+			}
+			line2 := fitVisible("  "+p.secondary()+"Google check: "+verEmail+p.Reset, colW, p)
+			rows = append(rows, tuiWrapPanelSurface(p, []string{line1, line2}, colW, p.Red)...)
+			rows = append(rows, "")
 		}
-		symbol, color := "✓", a.p.Green
-		if check.Status == "warning" {
-			symbol, color = "!", a.p.Yellow
+		okCount := 0
+		for _, chk := range state.doctorChecks {
+			if chk.Status != "warning" && chk.Status != "error" {
+				okCount++
+			}
 		}
-		if check.Status == "error" {
-			symbol, color = "✕", a.p.Red
+		statBadge := p.Green + p.Bold + "● Nominal" + p.Reset
+		if !state.doctorHealthy && len(state.doctorChecks) > 0 {
+			statBadge = p.Red + p.Bold + "△ Attention" + p.Reset
 		}
-		rows = append(rows, color+symbol+a.p.Reset+" "+a.p.Cyan+tuiText(check.Name)+a.p.Reset+"  "+tuiText(check.Message))
+		hdrLeft := p.White + p.Bold + fmt.Sprintf("%s · %d / %d OK", tuiT(lang, "doctor_title"), okCount, len(state.doctorChecks)) + p.Reset
+		rows = append(rows, rowSpread(hdrLeft, statBadge, colW, p))
+		rows = append(rows, p.Track+strings.Repeat("─", maxInt(1, colW))+p.Reset)
+
+		if len(state.doctorChecks) == 0 {
+			rows = append(rows, p.Gray+"Press r or Enter to run the health check."+p.Reset)
+		} else {
+			for _, check := range state.doctorChecks {
+				symbol, color, tag := "✓", p.Green, "ok"
+				if check.Status == "warning" {
+					symbol, color, tag = "!", p.Yellow, "warn"
+				}
+				if check.Status == "error" {
+					symbol, color, tag = "✕", p.Red, "err"
+				}
+				nameStr := fitVisible(color+p.Bold+tuiText(check.Name)+p.Reset, minInt(12, maxInt(6, colW/4)), p)
+				leftPart := color + symbol + p.Reset + " " + nameStr + " " + p.secondary() + tuiText(check.Message) + p.Reset
+				rows = append(rows, rowSpread(leftPart, color+p.Bold+tag+p.Reset, colW, p))
+			}
+			rows = append(rows, p.Track+strings.Repeat("─", maxInt(1, colW))+p.Reset)
+			if verEmail != "" {
+				rows = append(rows, muted+"Next action: [w] verify · [r] refresh quota"+p.Reset)
+			} else {
+				statusText := "healthy"
+				statusColor := p.Green
+				if !state.doctorHealthy {
+					statusText, statusColor = "needs attention", p.Red
+				}
+				rows = append(rows, statusColor+"Overall: "+statusText+p.Reset)
+			}
+		}
+		return rows
 	}
-	if len(rows) < height {
-		status := "healthy"
-		color := a.p.Green
-		if !state.doctorHealthy {
-			status, color = "needs attention", a.p.Red
+
+	// Single-column fallback on < 84 cols.
+	if width < 84 {
+		rows := buildChecksCol(width)
+		if len(rows) > height {
+			rows = rows[:height]
 		}
-		rows = append(rows, "", color+"Overall: "+status+a.p.Reset)
+		return rows
 	}
-	return rows
+
+	leftW := maxInt(36, (width-3)*50/100)
+	rightW := maxInt(34, width-3-leftW)
+	leftCol := buildChecksCol(leftW)
+
+	// Right Column: Horizon v7 Runtime & Interface Contract
+	motionMode := "subtle · 160ms · 0fps idle"
+	if state != nil && !state.motionEnabled {
+		motionMode = "off · reduced · 0fps idle"
+	}
+	capsLabel := "256 · UTF-8"
+	if isTrueColorSupported() {
+		capsLabel = "TrueColor · DEC 2026"
+	}
+	if tuiUseASCII(os.Getenv) {
+		capsLabel += " · ASCII"
+	}
+	cardRows := []string{
+		rowSpread("  "+accent+p.Bold+"Motion"+p.Reset+"      "+p.secondary()+motionMode+p.Reset, accent+"[M]"+p.Reset+"  ", rightW, p),
+		"  " + p.Gray + "Sync sweep  " + p.Reset + p.secondary() + "Row 3 shimmer while refreshing only" + p.Reset,
+		rowSpread("  "+accent+p.Bold+"Language"+p.Reset+"    "+p.secondary()+strings.ToUpper(lang)+" · live EN/TH/JA/KO/ZH"+p.Reset, accent+"[L]"+p.Reset+"  ", rightW, p),
+		"  " + p.Gray + "Auto-swap   " + p.Reset + p.secondary() + fmt.Sprintf("Sticky armed below %d%% reserve", maxInt(5, state.settings.AutoSwap.SwitchOutPct)) + p.Reset,
+		"  " + p.Gray + "Frame sync  " + p.Reset + p.secondary() + capsLabel + p.Reset,
+	}
+	contractCard := tuiWrapPanelSurface(p, append([]string{""}, append(cardRows, "")...), rightW, "")
+
+	rightCol := []string{
+		rowSpread(p.White+p.Bold+tuiT(lang, "doctor_contract_title")+p.Reset, accent+"terminal-native"+p.Reset, rightW, p),
+		p.Gray + "Every animation & control below is live Go code" + p.Reset,
+		"",
+	}
+	rightCol = append(rightCol, contractCard...)
+	rightCol = append(rightCol,
+		"",
+		muted+tuiT(lang, "doctor_glyph_key")+p.Reset,
+		accent+p.Bold+"▎"+p.Reset+" "+p.secondary()+"selected  "+p.Blue+"●"+p.Reset+" active  "+p.Green+"○"+p.Reset+" ready  "+p.Yellow+"◇"+p.Reset+" low  "+p.Red+"△"+p.Reset+" verify",
+		muted+tuiT(lang, "doctor_ascii_map")+p.Reset,
+	)
+
+	totalRows := maxInt(len(leftCol), len(rightCol))
+	combined := make([]string, 0, minInt(height, totalRows))
+	sep := " " + p.Track + "│" + p.Reset + " "
+	for i := 0; i < totalRows && len(combined) < height; i++ {
+		l, r := strings.Repeat(" ", leftW), strings.Repeat(" ", rightW)
+		if i < len(leftCol) {
+			l = fitVisible(leftCol[i], leftW, p)
+		}
+		if i < len(rightCol) {
+			r = fitVisible(rightCol[i], rightW, p)
+		}
+		combined = append(combined, l+sep+r)
+	}
+	return combined
 }
 
 func (a *Application) tuiBackupViewRows(state *tuiState, width, height int) []string {
@@ -635,6 +796,8 @@ func (a *Application) beginTUIForm(state *tuiState, kind string) {
 			{Key: "history.enabled", Label: "History", Value: onOff(settings.History.Enabled), Options: []string{"off", "on"}},
 			{Key: "history.retention_days", Label: "Keep days", Value: strconv.Itoa(settings.History.RetentionDays)},
 			{Key: "history.max_bytes", Label: "Max bytes", Value: strconv.Itoa(settings.History.MaxBytes)},
+			{Key: "ui.language", Label: "Language", Value: normalizeTUILanguage(settings.UI.Language), Options: []string{"en", "th", "ja", "ko", "zh"}},
+			{Key: "ui.motion", Label: "Motion", Value: firstString(settings.UI.Motion, "subtle"), Options: []string{"subtle", "off"}},
 		}
 	case "alias":
 		form.Title, form.Description = "ALIAS", "Give an account or profile a short command name."

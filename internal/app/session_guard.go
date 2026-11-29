@@ -176,6 +176,25 @@ func shouldHarvestToken(existingToken, candidateToken string) bool {
 	return true
 }
 
+// tokenMatchesAccountMetadata reports whether token matches the saved
+// account hashes (handling pretty-printed vs compact credential encodings
+// without reading from the vault).
+func tokenMatchesAccountMetadata(acc Account, token string) bool {
+	if acc == nil || token == "" {
+		return false
+	}
+	if storedHash := strings.TrimSpace(getString(acc, "token_hash")); storedHash != "" && storedHash == hashToken(token) {
+		return true
+	}
+	storedAccess := strings.TrimSpace(getString(acc, "access_hash"))
+	storedRefresh := strings.TrimSpace(getString(acc, "refresh_hash"))
+	if storedAccess == "" || storedRefresh == "" {
+		return false
+	}
+	return hashToken(tokenAccessToken(token)) == storedAccess &&
+		hashToken(tokenRefreshToken(token)) == storedRefresh
+}
+
 // reconcileActiveSession keeps the file-backed Antigravity OAuth session aligned
 // with the account selected in agy-swap while harvesting in-place token
 // refreshes written by running agy processes.
@@ -190,17 +209,21 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 	defer func() { _ = lock.Close() }()
 
 	a.credentials.ensureKeyringBypassMarker()
-	a.ensureAgyLauncherGuardLocked()
-	if a.store != nil {
-		if settings, loadErr := a.loadSettings(); loadErr == nil {
-			syncAutoSwapMarker(a.paths.ConfigDir, settings.AutoSwap.Enabled)
-		}
+	var settings AppSettings
+	hasSettings := false
+	if loaded, loadErr := a.loadSettings(); loadErr == nil {
+		settings = loaded
+		hasSettings = true
+		syncAutoSwapMarker(a.paths.ConfigDir, settings.AutoSwap.Enabled)
 	}
+	a.ensureAgyLauncherGuardLockedWithSettings(settings, hasSettings)
 
 	surfacePaths := a.credentials.oauthTokenPaths()
+	surfaceTokens := make([]string, len(surfacePaths))
 	diskTokens := make([]string, 0, len(surfacePaths))
-	for _, p := range surfacePaths {
+	for i, p := range surfacePaths {
 		if tok := readOAuthTokenFromFile(p); tok != "" {
+			surfaceTokens[i] = tok
 			diskTokens = append(diskTokens, tok)
 		}
 	}
@@ -215,6 +238,7 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 
 	var matchedOwners []string
 	unsavedSession := false
+	metadataUpdated := false
 	for _, diskToken := range diskTokens {
 		ownerEmail := matchAccountByToken(ctx, accounts, a.vault, diskToken)
 		if ownerEmail == "" {
@@ -225,9 +249,10 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 		}
 		matchedOwners = append(matchedOwners, ownerEmail)
 		if ownerAcc, ok := accounts.Get(ownerEmail); ok {
-			if storedHash := strings.TrimSpace(getString(ownerAcc, "token_hash")); storedHash == "" || storedHash != hashToken(diskToken) {
+			if !tokenMatchesAccountMetadata(ownerAcc, diskToken) {
 				storedOwnerToken, _ := a.accountToken(ctx, ownerAcc)
-				if shouldHarvestToken(storedOwnerToken, diskToken) {
+				switch {
+				case shouldHarvestToken(storedOwnerToken, diskToken):
 					prevFields := captureSecretFields(ownerAcc)
 					prevRef := getString(ownerAcc, "secret_ref")
 					oldRef, stored := a.saveAccountSecret(ctx, ownerAcc, diskToken)
@@ -246,6 +271,9 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 					} else if stored && oldRef != "" {
 						a.deleteReplacedSecrets(ctx, []string{oldRef})
 					}
+				case storedOwnerToken != "" && getString(ownerAcc, "secret_ref") != "" && getString(ownerAcc, "access_hash") == "" && tokensMatchCredential(storedOwnerToken, diskToken):
+					rememberTokenExpiry(ownerAcc, storedOwnerToken)
+					metadataUpdated = true
 				}
 			}
 		}
@@ -256,8 +284,12 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 		// `agy-swap add` offers to save it.
 		return
 	}
+	if metadataUpdated {
+		_ = a.store.Save(accounts)
+	}
 
-	intendedEmail := a.credentials.StoredActiveEmail()
+	storedActive := a.credentials.StoredActiveEmail()
+	intendedEmail := storedActive
 	if intendedEmail == "" && len(matchedOwners) > 0 {
 		intendedEmail = matchedOwners[0]
 	}
@@ -268,14 +300,26 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 	if !ok {
 		return
 	}
+	if strings.EqualFold(storedActive, intendedEmail) && len(surfacePaths) > 0 {
+		allMatch := true
+		for _, tok := range surfaceTokens {
+			if !tokenMatchesAccountMetadata(intendedAcc, tok) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return
+		}
+	}
 	intendedToken, err := a.accountToken(ctx, intendedAcc)
 	if err != nil || intendedToken == "" {
 		return
 	}
-	needsSync := !strings.EqualFold(a.credentials.StoredActiveEmail(), intendedEmail)
+	needsSync := !strings.EqualFold(storedActive, intendedEmail)
 	if !needsSync {
-		for _, p := range surfacePaths {
-			if !tokensMatchCredential(readOAuthTokenFromFile(p), intendedToken) {
+		for _, tok := range surfaceTokens {
+			if !tokensMatchCredential(tok, intendedToken) {
 				needsSync = true
 				break
 			}
@@ -751,6 +795,18 @@ func (a *Application) ensureAgyLauncherGuard() {
 }
 
 func (a *Application) ensureAgyLauncherGuardLocked() {
+	var settings AppSettings
+	hasSettings := false
+	if a != nil && a.store != nil {
+		if loaded, err := a.loadSettings(); err == nil {
+			settings = loaded
+			hasSettings = true
+		}
+	}
+	a.ensureAgyLauncherGuardLockedWithSettings(settings, hasSettings)
+}
+
+func (a *Application) ensureAgyLauncherGuardLockedWithSettings(settings AppSettings, hasSettings bool) {
 	if a == nil || runtime.GOOS == "windows" || strings.TrimSpace(a.paths.Home) == "" {
 		return
 	}
@@ -764,15 +820,13 @@ func (a *Application) ensureAgyLauncherGuardLocked() {
 		filepath.Clean(envBin) != filepath.Clean(ideBin) {
 		a.ensureAgyLauncherGuardForPathLocked(envBin)
 	}
-	if a.store != nil {
-		if settings, err := a.loadSettings(); err == nil {
-			if target, ok := settings.Targets["agy"]; ok && target.Enabled {
-				cmd := strings.TrimSpace(target.Command)
-				if cmd != "" && cmd != "agy" && filepath.IsAbs(cmd) &&
-					filepath.Clean(cmd) != filepath.Clean(defaultBin) &&
-					filepath.Clean(cmd) != filepath.Clean(ideBin) {
-					a.ensureAgyLauncherGuardForPathLocked(cmd)
-				}
+	if hasSettings {
+		if target, ok := settings.Targets["agy"]; ok && target.Enabled {
+			cmd := strings.TrimSpace(target.Command)
+			if cmd != "" && cmd != "agy" && filepath.IsAbs(cmd) &&
+				filepath.Clean(cmd) != filepath.Clean(defaultBin) &&
+				filepath.Clean(cmd) != filepath.Clean(ideBin) {
+				a.ensureAgyLauncherGuardForPathLocked(cmd)
 			}
 		}
 	}

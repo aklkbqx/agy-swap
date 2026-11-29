@@ -302,10 +302,52 @@ func (c *tuiController) submitForm() {
 	}
 }
 
+func (c *tuiController) toggleTUIMotion() {
+	state := c.state
+	a := c.app
+	state.motionEnabled = !state.motionEnabled
+	mode := "off"
+	key := "motion_off"
+	if state.motionEnabled {
+		mode = "subtle"
+		key = "motion_subtle"
+	}
+	state.settings.UI.Motion = mode
+	if !a.demo && a.store != nil {
+		if settings, err := a.loadSettings(); err == nil {
+			settings.UI.Motion = mode
+			_ = a.store.SaveSettings(settings)
+		}
+	}
+	state.message, state.messageType = tuiT(tuiStateLang(state), key), "info"
+}
+
+func (c *tuiController) commitTUILanguage() {
+	state := c.state
+	a := c.app
+	if len(tuiLangOrder) == 0 {
+		state.mode = tuiBrowse
+		return
+	}
+	idx := maxInt(0, minInt(len(tuiLangOrder)-1, state.langIndex))
+	chosen := tuiLangOrder[idx]
+	state.lang = chosen.Code
+	state.langBefore = chosen.Code
+	state.mode = tuiBrowse
+	state.settings.UI.Language = chosen.Code
+	if !a.demo && a.store != nil {
+		if settings, err := a.loadSettings(); err == nil {
+			settings.UI.Language = chosen.Code
+			_ = a.store.SaveSettings(settings)
+		}
+	}
+	state.message, state.messageType = tuiT(chosen.Code, "lang_modal_title")+": "+chosen.Native, "success"
+}
+
 func (c *tuiController) runAction(id string) {
 	if c.app.demo {
 		switch id {
-		case "dashboard", "quota", "profiles", "history", "settings", "help", "quit", "switch-account", "refresh", "edit-tags", "toggle-tier", "profile-create", "profile-edit", "profile-remove", "history-clear", "settings-edit", "settings-reset", "alias-create", "split-widen", "split-narrow", "split-reset":
+		case "dashboard", "quota", "profiles", "history", "settings", "language", "toggle-motion", "help", "quit", "switch-account", "refresh", "edit-tags", "toggle-tier", "profile-create", "profile-edit", "profile-remove", "history-clear", "settings-edit", "settings-reset", "alias-create", "split-widen", "split-narrow", "split-reset":
 		default:
 			c.demoNotice()
 			return
@@ -325,6 +367,10 @@ func (c *tuiController) runAction(id string) {
 		c.startDoctor(false)
 	case "backup":
 		c.setView(tuiViewBackup)
+	case "language":
+		c.state.beginLangPicker()
+	case "toggle-motion":
+		c.toggleTUIMotion()
 	case "recommend":
 		c.runSuspendedOutput(func() int { return c.app.cmdRecommend(c.ctx(), extendedOptions{}, nil) })
 	case "forecast":
@@ -537,6 +583,25 @@ func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool
 		a.renderTUI(state, outFile)
 		return false
 	}
+	if state.mode == tuiLangPicker {
+		switch key {
+		case "esc", "ctrl-c":
+			state.cancelLangPicker()
+		case "up", "k":
+			state.moveLang(-1)
+		case "down", "j":
+			state.moveLang(1)
+		case "enter":
+			c.commitTUILanguage()
+		default:
+			if len(key) == 1 && key[0] >= '1' && key[0] <= '5' {
+				state.selectLangAt(int(key[0] - '1'))
+			}
+		}
+		a.renderTUI(state, outFile)
+		armFrame()
+		return false
+	}
 	if state.mode == tuiForm {
 		submit, cancel := state.formKey(rawKey)
 		if cancel {
@@ -550,6 +615,23 @@ func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool
 		} else if submit {
 			c.submitForm()
 		}
+		a.renderTUI(state, outFile)
+		armFrame()
+		return false
+	}
+
+	// Uppercase 'L' and 'M' trigger Display Language & Motion controls without
+	// colliding with lowercase 'l' (Logout) or 'm' (Vault Migrate).
+	switch rawKey {
+	case "L":
+		state.keyFlash = "L"
+		state.beginLangPicker()
+		a.renderTUI(state, outFile)
+		armFrame()
+		return false
+	case "M":
+		state.keyFlash = "M"
+		c.toggleTUIMotion()
 		a.renderTUI(state, outFile)
 		armFrame()
 		return false
@@ -794,6 +876,7 @@ func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool
 			emails := state.visibleEmails()
 			if index < len(emails) {
 				state.selectedEmail = emails[index]
+				state.markSelectionTouched()
 				state.beginAnimation("focus", 140*time.Millisecond)
 			}
 		}

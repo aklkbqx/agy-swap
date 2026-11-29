@@ -184,8 +184,8 @@ func NewQuotaService(httpService *HTTPService, store *Store) *QuotaService {
 		pollInterval:   500 * time.Millisecond,
 		maxConcurrency: 1,
 		projectMemoTTL: quotaProjectMemo,
-		jitterMin:      400 * time.Millisecond,
-		jitterMax:      1200 * time.Millisecond,
+		jitterMin:      200 * time.Millisecond,
+		jitterMax:      500 * time.Millisecond,
 	}
 }
 

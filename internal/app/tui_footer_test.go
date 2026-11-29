@@ -18,7 +18,7 @@ func TestDashboardFooterDropsTheLeastUsefulKeysFirstAndNeverOverflows(t *testing
 		{26, []string{"[q]"}, nil},
 	}
 	for _, tc := range cases {
-		row := a.tuiFooterLines(state, tc.width)[1]
+		row := a.tuiFooterLines(state, tc.width)[0]
 		if visibleWidth(row) != tc.width+2 {
 			t.Fatalf("width %d: footer row is %d wide: %q", tc.width, visibleWidth(row), row)
 		}

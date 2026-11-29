@@ -31,4 +31,7 @@ func TestHalfHeightMeterFillsInHalfCellsAndKeepsAVisibleRail(t *testing.T) {
 	if got := renderMeter(meterLine, 0.35, 10, "", "", ""); got != "━━━╸──────" {
 		t.Fatalf("line with a half cell = %q", got)
 	}
+	if tuiMeterStyle != meterLine {
+		t.Fatalf("tuiMeterStyle = %v, want meterLine (%v)", tuiMeterStyle, meterLine)
+	}
 }

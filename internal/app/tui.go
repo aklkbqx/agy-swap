@@ -97,13 +97,18 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	}
 	enableTUIRawOutput(outFile)
 	raw := true
-	// The mouse reports buttons, drags and, for hover, every move (1003).
-	mouseOn, mouseOff := "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h", "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
-	if !tuiMouseEnabled() {
-		mouseOn, mouseOff = "", ""
+	caps := detectTUITerminalCaps()
+	// The mouse reports buttons, drags and, when hover is enabled, every move (1003).
+	mouseOn, mouseOff := "", ""
+	if caps.mouse {
+		if caps.mouseHover {
+			mouseOn, mouseOff = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h", "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+		} else {
+			mouseOn, mouseOff = "\x1b[?1000h\x1b[?1002h\x1b[?1006h", "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+		}
 	}
 	enterScreen := func() { fmt.Fprint(a.Out, "\x1b[?1049h\x1b[?25l"+mouseOn+"\x1b[H") }
-	if mouseOn != "" && tuiPointerShapes() {
+	if mouseOn != "" && caps.pointerShapes {
 		mouseOff = "\x1b]22;default\x1b\\" + mouseOff // give the pointer back as it was
 	}
 	leaveScreen := func() { fmt.Fprint(a.Out, mouseOff+"\x1b[?1049l\x1b[?25h") }
@@ -120,9 +125,26 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	}()
 
 	state := newTUIState(accounts, current)
-	frames = newTUIFrameWriter(a.Out, true)
+	if state.active == "" && current != "" && a.credentials != nil {
+		if candidate := a.credentials.StoredActiveEmail(); candidate != "" && accounts != nil {
+			for _, email := range accounts.Order {
+				if strings.EqualFold(email, candidate) {
+					state.active = email
+					state.selectedEmail = email
+					state.initialFocusPending = false
+					state.clampSelection()
+					break
+				}
+			}
+		}
+	}
+	state.motionEnabled = caps.motion
+	state.ambientDisabled = !caps.ambient
+	frames = newTUIFrameWriterWithMinInterval(a.Out, true, caps.frameInterval)
 	state.frames = frames
-	state.startedAt = time.Now() // the screen wipes in once
+	if state.motionEnabled {
+		state.startedAt = time.Now() // the screen wipes in once
+	}
 	state.vault = a.vault
 	state.vaultCache = a.warmVaultCache(ctx, accounts)
 	var initialSplitOffset, initialStackOffset int
@@ -133,6 +155,18 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		initialSplitOffset = initialSettings.UI.SplitOffset
 		state.stackOffset = initialSettings.UI.StackOffset
 		initialStackOffset = initialSettings.UI.StackOffset
+		state.lang = normalizeTUILanguage(initialSettings.UI.Language)
+		state.langIndex = tuiLangIndexFor(state.lang)
+		if _, hasEnv := os.LookupEnv("AGY_SWAP_REDUCED_MOTION"); !hasEnv {
+			switch initialSettings.UI.Motion {
+			case "off":
+				state.motionEnabled = false
+			case "subtle":
+				if !isHerdrTerminal() {
+					state.motionEnabled = true
+				}
+			}
+		}
 	}
 	defer func() {
 		if (state.splitOffset != initialSplitOffset || state.stackOffset != initialStackOffset) && a.store != nil {
@@ -290,7 +324,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 
 	resizeCh, stopResize := watchTerminalResize()
 	defer stopResize()
-	resizeTicker := time.NewTicker(250 * time.Millisecond)
+	resizeTicker := time.NewTicker(time.Second)
 	defer resizeTicker.Stop()
 	credentialTicker := time.NewTicker(1500 * time.Millisecond)
 	defer credentialTicker.Stop()
@@ -311,12 +345,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		activity.minGap = time.Duration(state.settings.Quota.ActiveMinGapSeconds) * time.Second
 	}
 	if a.quota != nil {
-		if state.settings.Quota.MaxConcurrency >= 1 {
-			a.quota.maxConcurrency = state.settings.Quota.MaxConcurrency
-		}
-		if state.settings.Quota.ProjectMemoTTLHours >= 1 {
-			a.quota.projectMemoTTL = time.Duration(state.settings.Quota.ProjectMemoTTLHours) * time.Hour
-		}
+		a.applyQuotaSettings(state.settings)
 		a.quota.activeHint = func() string { return state.active }
 	}
 	tried := map[string]time.Time{}
@@ -336,7 +365,11 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	var lastClickTime time.Time
 	var lastClickCol, lastClickRow int
 	startActiveResolve()
-	startRefresh(false, true)
+	startRefreshFor(state.startupRefreshEmails(time.Now().UTC(), pollMode), false, true, true)
+	var pointerShapeFn func(string)
+	if caps.pointerShapes {
+		pointerShapeFn = func(shape string) { frames.send("\x1b]22;" + shape + "\x1b\\") }
+	}
 	if !a.shouldSkipUpdateCheck() {
 		go func() {
 			if latest := a.checkForUpdate(workerCtx); latest != "" {
@@ -716,7 +749,11 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			if value.token == current {
 				resolvedToken, resolvedEmail = value.token, value.email
 				state.active, state.resolvingToken = value.email, ""
+				state.focusActiveInitial(value.email)
 				a.renderTUI(state, outFile)
+				if pollMode == "safe" && value.email != "" && !a.demo && a.quota != nil && !refreshCoord.busy() && !switching && state.startupRefreshNeededFor(value.email, time.Now().UTC()) {
+					startRefreshFor([]string{value.email}, false, true, false)
+				}
 			}
 		case tuiResizeEvent:
 			state.width, state.height = maxInt(28, value.width), maxInt(12, value.height)
@@ -806,7 +843,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 						}
 					},
 					confirmSwitch: confirmSwitch,
-					shape:         func(shape string) { frames.send("\x1b]22;" + shape + "\x1b\\") },
+					shape:         pointerShapeFn,
 				}) {
 					a.renderTUI(state, outFile)
 					armFrame()

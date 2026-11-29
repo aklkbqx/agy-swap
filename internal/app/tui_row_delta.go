@@ -117,6 +117,34 @@ func rowWalk(line string, limit int) (col int, style rowStyle, ok bool) {
 	return col, style, offset == limit && len(style.codes) <= rowStyleLimit
 }
 
+func isSafeDeltaCut(s string, idx int) bool {
+	if idx < 0 || idx >= len(s) {
+		return false
+	}
+	if s[idx] == ' ' {
+		return true
+	}
+	return idx+3 <= len(s) && s[idx] == 0xe2 && s[idx+1] == 0x94 && (s[idx+2] == 0x80 || s[idx+2] == 0x81 || s[idx+2] == 0x82)
+}
+
+func lastSafeDeltaCut(s string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if isSafeDeltaCut(s, i) {
+			return i
+		}
+	}
+	return 0
+}
+
+func nextSafeDeltaCut(s string, from int) int {
+	for i := max(0, from); i < len(s); i++ {
+		if isSafeDeltaCut(s, i) {
+			return i
+		}
+	}
+	return -1
+}
+
 // tuiRowDelta gives the changed part of a row: the column it starts at and
 // the text to write there, styling included. toEnd says the text runs to the
 // end of the row. ok is false when the row has to be sent whole.
@@ -125,7 +153,7 @@ func tuiRowDelta(prev, next string) (col int, text string, toEnd, ok bool) {
 	for prefix < len(prev) && prefix < len(next) && prev[prefix] == next[prefix] {
 		prefix++
 	}
-	cut := max(0, strings.LastIndexByte(next[:prefix], ' '))
+	cut := lastSafeDeltaCut(next[:prefix])
 	col, style, ok := rowWalk(next, cut)
 	if !ok {
 		return 0, "", false, false
@@ -135,12 +163,11 @@ func tuiRowDelta(prev, next string) (col int, text string, toEnd, ok bool) {
 		suffix++
 	}
 	end := len(next)
-	for from, tries := len(next)-suffix, 0; tries < 3 && from < len(next); tries++ {
-		space := strings.IndexByte(next[from:], ' ')
-		if space < 0 {
+	for from, tries := len(next)-suffix, 0; tries < 8 && from < len(next); tries++ {
+		stop := nextSafeDeltaCut(next, from)
+		if stop < 0 {
 			break
 		}
-		stop := from + space
 		from = stop + 1
 		if stop <= cut {
 			continue

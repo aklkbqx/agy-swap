@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 )
 
 // tuiFrameWriter sends frames to the terminal away from the interactive loop.
@@ -17,25 +18,41 @@ type tuiFrameWriter struct {
 	// synchronized wraps each frame in DEC private mode 2026, so a terminal
 	// that knows it shows the frame at once; others ignore the markers.
 	synchronized bool
+	minInterval  time.Duration
 
-	mu      sync.Mutex
-	changed *sync.Cond
-	frame   []string // the newest frame not sent yet
-	width   int
-	waiting bool     // frame holds a frame to send
-	control []string // sequences to send before the next frame, in order
-	repaint bool     // the next frame is painted whole
-	writing bool     // a write is with the terminal now
-	closed  bool
-	done    chan struct{}
+	mu           sync.Mutex
+	changed      *sync.Cond
+	frame        []string // the newest frame not sent yet
+	width        int
+	waiting      bool     // frame holds a frame to send
+	control      []string // sequences to send before the next frame, in order
+	repaint      bool     // the next frame is painted whole
+	writing      bool     // a write is with the terminal now
+	flushWaiters int
+	closed       bool
+	done         chan struct{}
+	closeCh      chan struct{}
+	flushWake    chan struct{}
 
 	// Only the writing goroutine reads and sets these.
 	shown      []string // what the terminal last received
 	shownWidth int
+	lastWrite  time.Time
 }
 
 func newTUIFrameWriter(out io.Writer, synchronized bool) *tuiFrameWriter {
-	w := &tuiFrameWriter{out: out, synchronized: synchronized, done: make(chan struct{})}
+	return newTUIFrameWriterWithMinInterval(out, synchronized, 0)
+}
+
+func newTUIFrameWriterWithMinInterval(out io.Writer, synchronized bool, minInterval time.Duration) *tuiFrameWriter {
+	w := &tuiFrameWriter{
+		out:          out,
+		synchronized: synchronized,
+		minInterval:  minInterval,
+		done:         make(chan struct{}),
+		closeCh:      make(chan struct{}),
+		flushWake:    make(chan struct{}, 1),
+	}
 	w.changed = sync.NewCond(&w.mu)
 	go w.run()
 	return w
@@ -96,9 +113,17 @@ func (w *tuiFrameWriter) flush() {
 		return
 	}
 	w.mu.Lock()
+	w.flushWaiters++
+	if w.flushWake != nil {
+		select {
+		case w.flushWake <- struct{}{}:
+		default:
+		}
+	}
 	for !w.closed && (w.writing || w.waiting || len(w.control) > 0) {
 		w.changed.Wait()
 	}
+	w.flushWaiters--
 	w.mu.Unlock()
 }
 
@@ -113,6 +138,9 @@ func (w *tuiFrameWriter) close() {
 	if !w.closed {
 		w.closed = true
 		w.frame, w.waiting, w.control = nil, false, nil
+		if w.closeCh != nil {
+			close(w.closeCh)
+		}
 		w.changed.Broadcast()
 	}
 	w.mu.Unlock()
@@ -129,6 +157,27 @@ func (w *tuiFrameWriter) run() {
 		if w.closed {
 			w.mu.Unlock()
 			return
+		}
+		if w.minInterval > 0 && !w.lastWrite.IsZero() && w.flushWaiters == 0 {
+			if wait := w.minInterval - time.Since(w.lastWrite); wait > 0 {
+				if w.flushWake != nil {
+					select {
+					case <-w.flushWake:
+					default:
+					}
+				}
+				w.mu.Unlock()
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-w.flushWake:
+					timer.Stop()
+				case <-w.closeCh:
+					timer.Stop()
+					return
+				}
+				continue
+			}
 		}
 		frame, width, hasFrame := w.frame, w.width, w.waiting
 		control, repaint := w.control, w.repaint
@@ -157,6 +206,7 @@ func (w *tuiFrameWriter) run() {
 		}
 		if output.Len() > 0 {
 			_, _ = ioWriteString(w.out, output.String())
+			w.lastWrite = time.Now()
 		}
 
 		w.mu.Lock()

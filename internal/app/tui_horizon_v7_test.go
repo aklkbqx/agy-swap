@@ -1,0 +1,463 @@
+package app
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func horizonApp() (*Application, *tuiState) {
+	accounts := NewAccounts()
+	a1 := namedPoolAccount("Studio Primary",
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("5h", 0.49, 4*time.Hour+37*time.Minute),
+			poolBucket("weekly", 1.0, 120*time.Hour)),
+		poolGroup("gemini", "Gemini models",
+			poolBucket("5h", 0.99, 4*time.Hour+58*time.Minute),
+			poolBucket("weekly", 1.0, 120*time.Hour)))
+	a1["email"] = "work@studio.dev"
+	a1["plan"] = "Ultra"
+	a1["quota_snapshot"].(map[string]any)["tier"] = map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+	accounts.Set("work@studio.dev", a1)
+
+	a2 := namedPoolAccount("Build Sandbox",
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("5h", 0.88, 4*time.Hour+52*time.Minute),
+			poolBucket("weekly", 1.0, 120*time.Hour)),
+		poolGroup("gemini", "Gemini models",
+			poolBucket("5h", 1.0, 4*time.Hour+59*time.Minute),
+			poolBucket("weekly", 1.0, 120*time.Hour)))
+	a2["email"] = "sandbox@studio.dev"
+	a2["plan"] = "Pro"
+	accounts.Set("sandbox@studio.dev", a2)
+
+	a := &Application{
+		Version:     "2.28.0",
+		p:           makePalette(true),
+		color:       true,
+		renderClock: func() time.Time { return poolNow },
+	}
+	state := newTUIState(accounts, "")
+	state.active = "work@studio.dev"
+	state.selectedEmail = "work@studio.dev"
+	return a, state
+}
+
+func TestHorizonV7MastheadShowsArchLogoCenteredTabsAndLangChip(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+
+	lines := a.tuiLines(state, 110, 34)
+	if len(lines) != 34 {
+		t.Fatalf("rows = %d, want 34", len(lines))
+	}
+	for i, row := range lines {
+		if got := visibleWidth(row); got != 112 {
+			t.Fatalf("row %d width = %d, want 112 (%q)", i, got, row)
+		}
+	}
+
+	topPlain := stripEscapes(strings.Join(lines[:4], "\n"))
+	for _, want := range []string{"━━┓──·", "  ┗━━●", "agy/swap", "v2.28.0", "Accounts", "Profiles", "History", "Settings", "Doctor", "work@studio.dev", "L:EN"} {
+		if !strings.Contains(topPlain, want) {
+			t.Fatalf("masthead missing %q:\n%s", want, topPlain)
+		}
+	}
+	// Active tab underline appears under Accounts, and hairline sits on row 3 (state.bodyTop - 1).
+	if !strings.Contains(stripEscapes(lines[2]), "━━━━━━━━") {
+		t.Fatalf("expected Cobalt underline on active tab row 2: %q", stripEscapes(lines[2]))
+	}
+	if state.bodyTop != 4 {
+		t.Fatalf("tall 34-row terminal bodyTop = %d, want 4 (3 masthead rows + 1 hairline)", state.bodyTop)
+	}
+	if !strings.Contains(stripEscapes(lines[3]), strings.Repeat("─", 20)) {
+		t.Fatalf("row 3 should be the hairline divider: %q", stripEscapes(lines[3]))
+	}
+
+	// Verify hitTab and hitChip targets were recorded for tabs and L:EN chip.
+	var tabCount int
+	var hasLangChip bool
+	for _, hit := range state.hits {
+		if hit.kind == hitTab {
+			tabCount++
+		}
+		if hit.kind == hitChip && hit.key == "L" {
+			hasLangChip = true
+		}
+	}
+	if tabCount != 5 {
+		t.Fatalf("recorded %d hitTab targets, want 5", tabCount)
+	}
+	if !hasLangChip {
+		t.Fatalf("expected clickable L:EN chip hit target, got %+v", state.hits)
+	}
+
+	// Compact pane (< 64 cols) uses micro-arch and fits 50x24 cleanly.
+	compact := a.tuiLines(state, 48, 24)
+	compactTop := stripEscapes(strings.Join(compact[:3], "\n"))
+	if !strings.Contains(compactTop, "┗━●") || !strings.Contains(compactTop, "agy/swap") || !strings.Contains(compactTop, "L:EN") {
+		t.Fatalf("compact masthead unexpected:\n%s", compactTop)
+	}
+}
+
+func TestHorizonV7Row3OrbitalShimmerAndZeroFPSIdle(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+	state.motionEnabled = true
+
+	// At rest (no animations, no refresh), idle must be 0fps (ambient == false, moving == false).
+	_ = a.tuiLines(state, 110, 34)
+	if state.ambient {
+		t.Fatal("Horizon v7 idle must stay at 0fps (ambient=false by default)")
+	}
+	if state.moving(poolNow) {
+		t.Fatal("settled Horizon v7 state must report moving=false")
+	}
+
+	// During active refresh with motion enabled, ONLY the single hairline row (bodyTop - 1) shimmers.
+	state.refreshing = true
+	state.refreshStartedAt = poolNow
+	a.renderClock = func() time.Time { return poolNow.Add(tuiRefreshSweep / 3) }
+	f1 := a.tuiLines(state, 110, 34)
+	a.renderClock = func() time.Time { return poolNow.Add(tuiRefreshSweep/3 + tuiFrameInterval) }
+	f2 := a.tuiLines(state, 110, 34)
+
+	shimmerRow := state.bodyTop - 1
+	if f1[shimmerRow] == f2[shimmerRow] {
+		t.Fatalf("expected row %d Orbital Cobalt shimmer to animate between ticks", shimmerRow)
+	}
+	if !strings.Contains(f1[shimmerRow], a.p.Peak) && !strings.Contains(f1[shimmerRow], a.p.Blue) {
+		t.Fatalf("shimmer row missing Cobalt/Peak highlight: %q", f1[shimmerRow])
+	}
+	for r := 0; r < state.bodyTop-1; r++ {
+		if !strings.Contains(f1[r], "◇") && f1[r] != f2[r] {
+			t.Fatalf("masthead content row %d should remain stable while hairline shimmers", r)
+		}
+	}
+	for r := state.bodyTop; r < len(f1)-3; r++ {
+		if f1[r] != f2[r] {
+			t.Fatalf("body row %d changed during refresh shimmer", r)
+		}
+	}
+}
+
+func TestHorizonV7DesktopDashboard112x34ShowsRelayTelemetryBayAndTabularLedger(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+
+	lines := a.tuiLines(state, 110, 34)
+	plain := stripEscapes(strings.Join(lines, "\n"))
+
+	// Active Session & Relay Strip
+	for _, want := range []string{
+		"01 / 02", "Active session", "Google AI Ultra", "Keychain sealed",
+		"Studio Primary", "work@studio.dev", "Auto-swap", "Build Sandbox",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("desktop relay strip missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Dual-Pool Telemetry Bay (Claude/GPT-OSS left + Gemini right) with slim 3-row digits & micro-ticks
+	for _, want := range []string{
+		"CLAUDE / GPT-OSS", "GEMINI", "5h & weekly reserve",
+		"╷ ╷ ╭─╮", "╰─┤ ╰─┤", "  ╵ ──╯", // slim 49
+		"╭─╮ ╭─╮", "╰─┤ ╰─┤", // slim 99
+		"╵", "resets in 4h 37m", "100%",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("desktop telemetry bay missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Index(plain, "CLAUDE / GPT-OSS") > strings.Index(plain, "GEMINI") {
+		t.Fatalf("expected CLAUDE / GPT-OSS on left of GEMINI on desktop telemetry bay:\n%s", plain)
+	}
+	if !strings.Contains(strings.Join(lines, "\n"), a.p.PanelBg) {
+		t.Fatalf("telemetry bay missing PanelBg")
+	}
+
+	// Single-Line Tabular Account Ledger
+	for _, want := range []string{
+		"ACCOUNTS · 2", "/ filter",
+		"ACCOUNT", "TIER", "CLAUDE / GPT", "GEMINI", "RESET", "STATE",
+		"▎", "●", "○", "Ultra", "Pro", "active", "ready", "49%", "88%",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("desktop ledger missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Each account has its hitAccount target recorded and zero body repetition.
+	if n := strings.Count(plain, "Build Sandbox"); n != 2 { // 1 in relay target + 1 in ledger row
+		t.Fatalf("expected Build Sandbox once in relay + once in ledger (got %d):\n%s", n, plain)
+	}
+	hitEmails := map[string]bool{}
+	for _, h := range state.hits {
+		if h.kind == hitAccount {
+			hitEmails[h.key] = true
+		}
+	}
+	if !hitEmails["work@studio.dev"] || !hitEmails["sandbox@studio.dev"] {
+		t.Fatalf("missing hitAccount entries: %+v", hitEmails)
+	}
+}
+
+func TestHorizonV7CompactPane50x24MatchesMobileSpec(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+
+	lines := a.tuiLines(state, 48, 24)
+	if len(lines) != 24 {
+		t.Fatalf("compact rows = %d, want 24", len(lines))
+	}
+	for i, row := range lines {
+		if got := visibleWidth(row); got != 50 {
+			t.Fatalf("compact row %d width = %d, want 50 (%q)", i, got, row)
+		}
+	}
+	plain := stripEscapes(strings.Join(lines, "\n"))
+	for _, want := range []string{
+		"┗━●", "agy/swap", "L:EN",
+		"Studio Primary", "C/G 5h", "Gem 5h",
+		"ACCOUNTS · 2", "5h reserve",
+		"▎", "●", "○", "49%", "88%",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("compact 50x24 missing %q:\n%s", want, plain)
+		}
+	}
+}
+
+func TestHorizonV7TelemetryBayShowsArgonVerifyAndStaleStates(t *testing.T) {
+	a, state := horizonApp()
+	// Verify account with URL must surface [w] without exposing https:// or re-auth.
+	verAcc := Account{
+		"email":       "verify@studio.dev",
+		"name":        "Staging Pool",
+		"eligibility": (&eligibilityError{Reason: "VALIDATION_REQUIRED", Message: "Verify", URL: "https://accounts.google.com/v"}).record(poolNow),
+	}
+	state.accounts.Set("verify@studio.dev", verAcc)
+	state.selectedEmail = "verify@studio.dev"
+	lines := a.tuiLines(state, 110, 34)
+	plain := stripEscapes(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "[w]") || !strings.Contains(plain, "Verify") {
+		t.Fatalf("expected [w] verification action in bay:\n%s", plain)
+	}
+	if strings.Contains(plain, "https://") || strings.Contains(plain, "re-auth") {
+		t.Fatalf("telemetry bay leaked forbidden verify text:\n%s", plain)
+	}
+
+	// Argon 3-pool account shows all three pools on wide (112) and stage (80) widths.
+	state.accounts.Set("argon@studio.dev", argonPoolAccount("Argon Pro", 0.25))
+	state.selectedEmail = "argon@studio.dev"
+	for _, sz := range [][2]int{{110, 34}, {78, 38}} {
+		plain = stripEscapes(strings.Join(a.tuiLines(state, sz[0], sz[1]), "\n"))
+		for _, want := range []string{"CLAUDE / GPT", "GEMINI", "ARGON"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("3-pool telemetry bay %dx%d missing %q:\n%s", sz[0]+2, sz[1], want, plain)
+			}
+		}
+	}
+}
+
+func TestHorizonV7LanguageSwitcherAndMotionTogglePreserveLowercaseKeys(t *testing.T) {
+	f := newCLIFixture(t, "work@studio.dev", "sandbox@studio.dev")
+	accounts, err := f.a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := newTUIState(accounts, "")
+	state.motionEnabled = true
+	ctrl := &tuiController{
+		app:               f.a,
+		state:             state,
+		invalidateRefresh: func() {},
+		finish:            func() {},
+		confirmSwitch:     func() {},
+		startRefresh:      func(bool, bool) {},
+	}
+	noopArm := func() {}
+
+	// Lowercase 'l' MUST keep opening Logout confirm dialog (not language switcher).
+	ctrl.handleKeyEvent("l", "l", noopArm)
+	if state.mode != tuiDialogOpen || state.dialog == nil || state.dialog.Kind != "logout" {
+		t.Fatalf("lowercase l mode=%v dialog=%+v, want logout dialog", state.mode, state.dialog)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
+
+	// Uppercase 'L' opens Display Language Switcher modal, down arrow live-previews Thai, Esc reverts.
+	ctrl.handleKeyEvent("L", "l", noopArm)
+	if state.mode != tuiLangPicker {
+		t.Fatalf("uppercase L mode = %v, want tuiLangPicker", state.mode)
+	}
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	if state.lang != "th" {
+		t.Fatalf("moving down in language picker did not live-preview th: got %q", state.lang)
+	}
+	state.modalOpenedAt = time.Time{} // settle modal opening transition for snapshot check
+	lines := f.a.tuiLines(state, 110, 34)
+	plain := stripEscapes(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "ภาษาที่แสดง") || !strings.Contains(plain, "ไทย · ภาษาไทย") {
+		t.Fatalf("Thai live preview / modal content missing:\n%s", plain)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
+	if state.mode != tuiBrowse || state.lang != "en" {
+		t.Fatalf("esc did not revert language: mode=%v lang=%q", state.mode, state.lang)
+	}
+
+	// Uppercase 'L', down, Enter persists UI.Language="th" to settings.json.
+	ctrl.handleKeyEvent("L", "l", noopArm)
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	ctrl.handleKeyEvent("enter", "enter", noopArm)
+	if state.mode != tuiBrowse || state.lang != "th" {
+		t.Fatalf("enter did not commit th: mode=%v lang=%q", state.mode, state.lang)
+	}
+	saved, err := f.a.loadSettings()
+	if err != nil || saved.UI.Language != "th" {
+		t.Fatalf("settings.UI.Language = %q (err=%v), want th", saved.UI.Language, err)
+	}
+
+	// Uppercase 'M' toggles motion and persists UI.Motion; lowercase 'm' triggers Vault Migrate (suspended).
+	ctrl.handleKeyEvent("M", "m", noopArm)
+	if state.motionEnabled {
+		t.Fatal("first uppercase M did not turn motion off")
+	}
+	saved, err = f.a.loadSettings()
+	if err != nil || saved.UI.Motion != "off" {
+		t.Fatalf("settings.UI.Motion = %q (err=%v), want off", saved.UI.Motion, err)
+	}
+	ctrl.handleKeyEvent("M", "m", noopArm)
+	if !state.motionEnabled {
+		t.Fatal("second uppercase M did not restore motion")
+	}
+	migrateCalled := false
+	ctrl.suspendPause = func(func() int) int { migrateCalled = true; return 0 }
+	ctrl.handleKeyEvent("m", "m", noopArm)
+	if !migrateCalled {
+		t.Fatal("lowercase m no longer invoked vault migrate")
+	}
+}
+
+func TestHorizonV7DoctorTwoColumnContractPaletteAllLocalesAndSizes(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+
+	// Add an account needing verification so Doctor shows the verify banner too.
+	verAcc := Account{
+		"email":       "staging@studio.dev",
+		"name":        "Staging Pool",
+		"eligibility": (&eligibilityError{Reason: "VALIDATION_REQUIRED", Message: "Verify", URL: "https://accounts.google.com/v"}).record(poolNow),
+	}
+	state.accounts.Set("staging@studio.dev", verAcc)
+	state.view = tuiViewDoctor
+	state.doctorChecks = []doctorCheck{
+		{Name: "vault", Status: "ok", Message: "keychain sealed · 3 tokens"},
+		{Name: "account", Status: "warning", Message: "staging@studio.dev pending verify"},
+	}
+	state.doctorHealthy = false
+
+	docPlain := stripEscapes(strings.Join(a.tuiLines(state, 110, 34), "\n"))
+	for _, want := range []string{
+		"DOCTOR CHECKS", "RUNTIME & INTERFACE CONTRACT",
+		"Motion", "Sync sweep", "Language", "GLYPH & SYMBOL KEY",
+		"Fallback ASCII map", "Staging Pool", "staging@studio.dev",
+	} {
+		if !strings.Contains(docPlain, want) {
+			t.Fatalf("Horizon v7 Doctor view missing %q:\n%s", want, docPlain)
+		}
+	}
+
+	// Command Palette exposes [L] and [M] plus WellBg input well.
+	state.view = tuiViewDashboard
+	state.beginPalette()
+	palLines := a.tuiLines(state, 110, 34)
+	palPlain := stripEscapes(strings.Join(palLines, "\n"))
+	if !strings.Contains(palPlain, "Display language") || !strings.Contains(palPlain, "Toggle subtle motion") {
+		t.Fatalf("command palette missing Horizon v7 L/M actions:\n%s", palPlain)
+	}
+	if !strings.Contains(strings.Join(palLines, "\n"), a.p.WellBg) {
+		t.Fatalf("command palette input well missing WellBg")
+	}
+
+	// Footer exposes Cobalt primary chips (Swap/Switch, ^K, L, M) and right motion/0fps status.
+	state.mode = tuiBrowse
+	footerPlain := stripEscapes(strings.Join(a.tuiLines(state, 110, 34)[30:], "\n"))
+	for _, want := range []string{"0fps idle", "^K", "L", "M", "?", "q"} {
+		if !strings.Contains(footerPlain, want) {
+			t.Fatalf("footer missing %q:\n%s", want, footerPlain)
+		}
+	}
+
+	// Render every supported locale across key sizes with exact frame width.
+	for _, info := range tuiLangOrder {
+		state.lang = info.Code
+		for _, sz := range [][2]int{{112, 34}, {80, 24}, {50, 24}, {28, 12}} {
+			for _, m := range []tuiMode{tuiBrowse, tuiPalette, tuiLangPicker} {
+				state.mode = m
+				frame := a.tuiLines(state, sz[0]-2, sz[1])
+				if len(frame) != sz[1] {
+					t.Fatalf("lang=%s mode=%d %dx%d: %d rows", info.Code, m, sz[0], sz[1], len(frame))
+				}
+				for r, line := range frame {
+					if got := visibleWidth(line); got != sz[0] {
+						t.Fatalf("lang=%s mode=%d %dx%d row %d width=%d: %q", info.Code, m, sz[0], sz[1], r, got, line)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestHorizonV7VisualSnapshots(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+	state.accounts.Set("argon@studio.dev", argonPoolAccount("Argon Lab", 0.25))
+	verAcc := Account{
+		"email":       "verify@studio.dev",
+		"name":        "Verify Needed",
+		"eligibility": (&eligibilityError{Reason: "VALIDATION_REQUIRED", Message: "Verify", URL: "https://accounts.google.com/v"}).record(poolNow),
+	}
+	state.accounts.Set("verify@studio.dev", verAcc)
+
+	snap := func(title string, w, h int) {
+		t.Helper()
+		lines := a.tuiLines(state, w-2, h)
+		if len(lines) != h {
+			t.Fatalf("%s: got %d rows, want %d", title, len(lines), h)
+		}
+		for i, line := range lines {
+			if got := visibleWidth(line); got != w {
+				t.Fatalf("%s row %d width=%d, want %d", title, i, got, w)
+			}
+		}
+		if testing.Verbose() {
+			t.Logf("\n=== %s (%dx%d) ===\n%s", title, w, h, stripEscapes(strings.Join(lines, "\n")))
+		}
+	}
+
+	snap("Desktop EN", 112, 34)
+	state.lang = "th"
+	snap("Desktop TH", 112, 34)
+	state.lang = "en"
+	snap("Compact Mobile Pane", 50, 24)
+	state.beginLangPicker()
+	state.modalOpenedAt = time.Time{}
+	snap("Language Switcher", 112, 34)
+	state.beginPalette()
+	state.modalOpenedAt = time.Time{}
+	snap("Command Palette", 112, 34)
+	state.mode = tuiBrowse
+	state.view = tuiViewDoctor
+	state.doctorChecks = []doctorCheck{
+		{Name: "vault", Status: "ok", Message: "keychain sealed · 4 tokens"},
+		{Name: "account", Status: "warning", Message: "verify@studio.dev pending verify"},
+	}
+	state.doctorHealthy = false
+	snap("Doctor 2-Column", 112, 34)
+}

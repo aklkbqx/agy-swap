@@ -22,7 +22,7 @@ func TestAVeryWideTerminalCentresAFrameOfAtMostTheContainerWidth(t *testing.T) {
 		t.Fatalf("rows = %d", len(lines))
 	}
 	_, left := tuiFrameBox(480)
-	if !strings.HasPrefix(lines[1], strings.Repeat(" ", left)+"   agy") {
+	if !strings.HasPrefix(lines[1], strings.Repeat(" ", left)+"  ━━┓──·  agy/swap") {
 		t.Fatalf("the logo row is not indented by %d: %q", left, lines[1])
 	}
 	for i, line := range lines {

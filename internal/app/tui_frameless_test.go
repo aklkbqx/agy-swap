@@ -24,19 +24,24 @@ func TestTheScreenHasNoFrameOnlyTheMiddleDivider(t *testing.T) {
 			if visibleWidth(line) != size[0] {
 				t.Fatalf("%v row %d is %d wide", size, i, visibleWidth(line))
 			}
-			for _, glyph := range []string{"╭", "╮", "╰", "╯", "├", "┤", "┬", "┴"} {
-				if strings.Contains(plain, glyph) && !strings.Contains(plain, "GEMINI") && !strings.Contains(plain, "CLAUDE") {
-					t.Fatalf("%v row %d still draws %q: %q", size, i, glyph, plain)
-				}
-			}
-			if strings.HasPrefix(plain, "│") || strings.HasSuffix(plain, "│") {
-				t.Fatalf("%v row %d has a side border: %q", size, i, plain)
+			runes := []rune(plain)
+			if len(runes) > 0 && (runes[0] == '│' || runes[len(runes)-1] == '│' || strings.ContainsAny(string([]rune{runes[0], runes[len(runes)-1]}), "╭╮╰╯")) {
+				t.Fatalf("%v row %d draws an outer edge border: %q", size, i, plain)
 			}
 		}
 	}
-	wide := a.tuiLines(state, 98, 40)
-	if !strings.Contains(wide[10], a.p.Track+"│"+a.p.Reset) {
-		t.Fatalf("the list/gauge divider is drawn quietly: %q", wide[10])
+	a2, state2 := overviewState()
+	a2.p = a.p
+	wide := a2.tuiLines(state2, 98, 40)
+	bayHasDivider := false
+	for _, row := range wide[7:15] {
+		if strings.Contains(row, a2.p.Track+"│"+a2.p.Reset) {
+			bayHasDivider = true
+			break
+		}
+	}
+	if !bayHasDivider {
+		t.Fatalf("the Telemetry Bay divider is not drawn quietly:\n%s", strings.Join(wide[7:15], "\n"))
 	}
 	if !strings.HasPrefix(wide[0], testBarBg) || !strings.HasPrefix(wide[len(wide)-1], testBarBg) {
 		t.Fatalf("the bars run from the first to the last row:\n%q\n%q", wide[0], wide[len(wide)-1])
@@ -52,7 +57,7 @@ func TestQuotaPanelsAreSolidCardsWithAStateEdge(t *testing.T) {
 			t.Fatalf("card row %d is %d wide", i, visibleWidth(row))
 		}
 		plain := stripEscapes(row)
-		if strings.ContainsAny(plain, "╭╮╰╯│─") {
+		if strings.ContainsAny(plain, "╭╮╰╯│") {
 			t.Fatalf("card row %d draws a border: %q", i, plain)
 		}
 		if !strings.HasPrefix(plain, "▌") || !strings.Contains(row, a.p.PanelBg) {
@@ -89,25 +94,37 @@ func TestStackedCardsHaveAGapSoTheyDoNotMergeIntoOneBlock(t *testing.T) {
 	}
 }
 
-// The divider has the same two columns of air on each side as the screen
-// edges, so neither column looks pushed against it.
+// The Telemetry Bay's internal divider keeps breathing space on each side and the
+// section hairline spans cleanly across the content column.
 func TestTheDividerHasTheSameAirAsTheScreenEdges(t *testing.T) {
 	a, state := overviewState()
 	lines := a.tuiLines(state, 118, 40)
-	col := dividerColumn(t, lines)
-	for i, line := range lines {
-		runes := []rune(line)
-		if runes[col] != '│' {
-			continue
-		}
-		if string(runes[col-2:col]) != "  " || string(runes[col+1:col+3]) != "  " {
-			t.Fatalf("row %d crowds the divider: %q", i, line)
+	state.width, state.height = 112, 40
+	a.tuiScreen(state, 112, 40)
+	if state.stackRule <= 0 {
+		t.Fatalf("expected stackRule > 0 on Horizon v7 desktop, got %d", state.stackRule)
+	}
+	foundRule := false
+	for _, h := range state.hits {
+		if h.kind == hitRule {
+			foundRule = true
+			if h.top != state.bodyTop+state.stackRule {
+				t.Fatalf("hitRule top=%d want %d", h.top, state.bodyTop+state.stackRule)
+			}
 		}
 	}
-	state.width, state.height = 120, 40
-	_, _, _, hit, _ := state.wideSplitBounds()
-	if drawn := state.frameColumn(col + 1); hit != drawn {
-		t.Fatalf("the mouse hit zone is frame column %d, the divider is drawn at %d", hit, drawn)
+	if !foundRule {
+		t.Fatal("missing hitRule target on Horizon v7 desktop")
+	}
+	for i := 7; i <= 10; i++ {
+		plain := stripEscapes(lines[i])
+		if col := strings.IndexRune(plain, '│'); col > 0 {
+			runes := []rune(plain[:col])
+			after := []rune(plain[col+len("│"):])
+			if runes[len(runes)-1] != ' ' || after[0] != ' ' {
+				t.Fatalf("row %d crowds the Bay divider: %q", i, plain)
+			}
+		}
 	}
 }
 

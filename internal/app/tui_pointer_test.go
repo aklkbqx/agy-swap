@@ -42,7 +42,7 @@ func (r *pointerRig) draw() []string {
 // at sends a pointer event at a frame line and column.
 func (r *pointerRig) at(action string, line, x int) bool {
 	_, left := tuiFrameBox(r.state.width)
-	return r.a.tuiPointer(r.state, fmt.Sprintf("mouse:%s:%d:%d", action, x+2+left, line+1), r.ptr)
+	return r.a.tuiPointer(r.state, fmt.Sprintf("mouse:%s:%d:%d", action, x+1+left, line+1), r.ptr)
 }
 
 // find is the first target of a kind (and key, when given).
@@ -172,19 +172,24 @@ func TestPaletteRowsRunOnClick(t *testing.T) {
 }
 
 func TestTheDividerLightsUnderThePointerAndDrags(t *testing.T) {
-	r := wideRig()
-	divider := r.find(t, hitDivider, "")
-	line := divider.top + 3
-	r.at("move", line, divider.left+1)
-	if lines := r.draw(); !strings.Contains(lines[line], r.a.p.Gray+"│") {
-		t.Fatalf("the hovered divider is not lit: %q", lines[line])
+	a, state := listApp()
+	a.p.KeyBg, a.p.BarBg, a.p.Track, a.p.Backdrop = "\x1b[48;5;238m", "\x1b[48;5;234m", "\x1b[38;5;238m", "\x1b[38;5;240m"
+	state.accounts = sizesAccounts(24)
+	state.motionEnabled = false
+	state.width, state.height = 112, 34
+	r := newPointerRig(a, state)
+	rule := r.find(t, hitRule, "")
+	r.at("move", rule.top, rule.left+5)
+	if lines := r.draw(); !strings.Contains(lines[rule.top], r.a.p.Gray+"─") {
+		t.Fatalf("the hovered section rule is not lit: %q", lines[rule.top])
 	}
-	before := r.state.splitOffset
-	r.at("down", line, divider.left+1)
-	r.at("drag", line, divider.left+1+6)
-	r.at("up", line, divider.left+1+6)
-	if r.state.splitOffset != before+6 || r.state.dragging {
-		t.Fatalf("drag moved the split %d -> %d (dragging %v), want +6", before, r.state.splitOffset, r.state.dragging)
+	before := r.state.stackOffset
+	r.at("down", rule.top, rule.left+5)
+	r.at("drag", rule.top+3, rule.left+5)
+	r.at("up", rule.top+3, rule.left+5)
+	r.draw()
+	if r.state.stackOffset != before+3 || r.state.dragging {
+		t.Fatalf("drag moved the rule %d -> %d (dragging %v), want +3", before, r.state.stackOffset, r.state.dragging)
 	}
 }
 
@@ -258,37 +263,28 @@ func TestHoverHasTopBottomAndRightPaddingWithoutOverflowingIntoDivider(t *testin
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
 	r := wideRig()
+	r.state.width, r.state.height = 112, 34
 	r.a.p = makePalette(true)
 	r.draw()
-	leftWidth := r.state.bodySplit - 4
-	bodyEnd := r.state.bodyTop + newTUIGeometry(r.state.width-2-tuiRails, r.state.height).bodyRows
+	frameWidth := r.state.width
 	for _, email := range []string{"a@example.invalid", "c@example.invalid"} {
 		hit := r.find(t, hitAccount, email)
 		r.at("move", hit.top, hit.left+3)
 		lines := r.draw()
-		var hovered []int
-		for i := r.state.bodyTop; i < bodyEnd; i++ {
-			if strings.Contains(lines[i], "\x1b[49m") {
-				t.Fatalf("row %d for %s leaked default background \\x1b[49m into body line: %q", i, email, lines[i])
-			}
-			if activeBgAtCol(lines[i], 3) == r.a.p.BarBg {
-				hovered = append(hovered, i)
-				if got := activeBgAtCol(lines[i], 3+leftWidth-1); got != r.a.p.BarBg {
-					t.Fatalf("row %d for %s missing BarBg at right edge of card: got %q", i, email, got)
-				}
-				plain := []rune(stripEscapes(lines[i]))
-				if plain[3+leftWidth-1] != ' ' || plain[3+leftWidth-2] != ' ' {
-					t.Fatalf("row %d for %s missing 2 columns of right padding inside hover box: %q", i, email, string(plain[3:3+leftWidth]))
-				}
-			}
-			for gapCol := 3 + leftWidth; gapCol <= 3+leftWidth+2; gapCol++ {
-				if got := activeBgAtCol(lines[i], gapCol); got != r.a.p.BodyBg {
-					t.Fatalf("row %d col %d for %s overflowed background %q into divider gap (want BodyBg %q)", i, gapCol, email, got, r.a.p.BodyBg)
-				}
-			}
+		row := lines[hit.top]
+		if strings.Contains(row, "\x1b[49m") {
+			t.Fatalf("row %d for %s leaked default background \\x1b[49m: %q", hit.top, email, row)
 		}
-		if len(hovered) != 4 || hovered[3]-hovered[0] != 3 {
-			t.Fatalf("hovered rows for %s = %v, want 4 contiguous rows (top pad, 2 lines, bottom pad)", email, hovered)
+		if got := activeBgAtCol(row, 2); got != r.a.p.BarBg {
+			t.Fatalf("row %d for %s hover bg at col 2 = %q, want BarBg %q", hit.top, email, got, r.a.p.BarBg)
+		}
+		if got := activeBgAtCol(row, frameWidth-3); got != r.a.p.BarBg {
+			t.Fatalf("row %d for %s hover bg at col %d = %q, want BarBg %q", hit.top, email, frameWidth-3, got, r.a.p.BarBg)
+		}
+		for _, marginCol := range []int{0, 1, frameWidth - 2, frameWidth - 1} {
+			if got := activeBgAtCol(row, marginCol); got != r.a.p.BodyBg {
+				t.Fatalf("row %d col %d for %s overflowed hover bg into margin (want BodyBg %q, got %q)", hit.top, marginCol, email, r.a.p.BodyBg, got)
+			}
 		}
 	}
 }

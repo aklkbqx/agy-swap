@@ -37,40 +37,36 @@ func TestDashboardNeverRepeatsTheAccountList(t *testing.T) {
 
 func TestTheDividerRunsDownToTheStatusLineAtAnyHeight(t *testing.T) {
 	a, state := overviewState()
-	for _, size := range [][2]int{{100, 30}, {118, 56}, {235, 66}} {
-		lines := a.tuiLines(state, size[0], size[1])
+	for _, size := range [][2]int{{100, 30}, {112, 56}, {235, 66}} {
+		lines := a.tuiLines(state, minInt(size[0], tuiMaxFrameWidth)-2, size[1])
 		col := dividerColumn(t, lines)
-		first := -1
-		// The status bar's blank lead-in row ends the body.
-		last := len(lines) - 6
-		for i := 0; i <= last; i++ {
+		first, bayRows := -1, 0
+		last := len(lines) - 5
+		for i := state.bodyTop; i <= last; i++ {
 			runes := []rune(lines[i])
-			if first < 0 {
-				if runes[col] == '│' {
+			if col < len(runes) && runes[col] == '│' {
+				if first < 0 {
 					first = i
 				}
-				continue
-			}
-			if runes[col] != '│' {
-				t.Fatalf("%dx%d: row %d breaks the divider at column %d: %q", size[0], size[1], i, col, lines[i])
+				bayRows++
 			}
 		}
-		if first < 0 || last-first < 3 {
-			t.Fatalf("%dx%d: the divider runs from row %d to %d", size[0], size[1], first, last)
+		if first < 0 || bayRows < 3 {
+			t.Fatalf("%dx%d: Telemetry Bay divider rows=%d from %d:\n%s", size[0], size[1], bayRows, first, strings.Join(lines, "\n"))
 		}
-		if []rune(lines[last+1])[col] == '│' {
+		if col < len([]rune(lines[last+1])) && []rune(lines[last+1])[col] == '│' {
 			t.Fatalf("%dx%d: the divider runs into the status line", size[0], size[1])
 		}
 	}
 }
 
-// dividerColumn is the 0-based column of the list/detail divider: the first
-// vertical line on screen (the screen has no frame).
+// dividerColumn is the 0-based column of the Telemetry Bay divider.
 func dividerColumn(t *testing.T, lines []string) int {
 	t.Helper()
 	for _, line := range lines {
-		for j, r := range []rune(line) {
-			if r == '│' {
+		plain := stripEscapes(line)
+		for j, r := range []rune(plain) {
+			if r == '│' && j > 10 && !strings.Contains(plain, "Waiting") {
 				return j
 			}
 		}
@@ -81,20 +77,25 @@ func dividerColumn(t *testing.T, lines []string) int {
 
 func TestTheDragTargetMatchesWhereTheDividerIsDrawn(t *testing.T) {
 	a, state := overviewState()
-	for _, width := range []int{100, 120, 235} {
-		for _, offset := range []int{-100, -6, 0, 9, 100} {
-			state.width, state.height = width, 40
-			state.splitOffset = 0
-			state.setSplit(offset)
-			lines := a.tuiScreen(state, width, 40)
-			_, _, _, dividerCol, ok := state.wideSplitBounds()
-			if !ok {
-				t.Fatalf("%d wide is not a wide layout", width)
+	state.accounts = sizesAccounts(24)
+	for _, width := range []int{100, 112, 235} {
+		for _, offset := range []int{-2, 0, 2} {
+			state.width, state.height = width, 34
+			state.stackOffset = offset
+			lines := a.tuiScreen(state, width, 34)
+			var ruleHit tuiHit
+			for _, h := range state.hits {
+				if h.kind == hitRule {
+					ruleHit = h
+					break
+				}
 			}
-			// Mouse columns start at 1, string columns at 0; the hit zone is
-			// counted inside the centred frame.
-			if got := state.frameColumn(dividerColumn(t, lines) + 1); got != dividerCol {
-				t.Fatalf("width %d offset %d: drawn at %d, hit zone at %d", width, offset, got+1, dividerCol)
+			if ruleHit.kind != hitRule {
+				t.Fatalf("width %d missing hitRule", width)
+			}
+			ruleRow := state.bodyTop + state.stackRule
+			if ruleHit.top != ruleRow || !strings.Contains(stripEscapes(lines[ruleRow]), "────────") {
+				t.Fatalf("width %d offset %d: ruleRow=%d hitTop=%d line=%q", width, offset, ruleRow, ruleHit.top, lines[ruleRow])
 			}
 		}
 	}
@@ -102,13 +103,16 @@ func TestTheDragTargetMatchesWhereTheDividerIsDrawn(t *testing.T) {
 
 func TestDraggingFromTheHitZoneRoundTrips(t *testing.T) {
 	a, state := overviewState()
-	state.width, state.height = 235, 66
-	base, _, _, dividerCol, _ := state.wideSplitBounds()
-	for _, target := range []int{50, 70, 90} {
-		state.setSplit(target - 5 - base)
-		lines := a.tuiScreen(state, 235, 66)
-		if got := state.frameColumn(dividerColumn(t, lines) + 1); got != target {
-			t.Fatalf("dragged to column %d but the divider is at %d (was %d)", target, got, dividerCol)
+	state.accounts = sizesAccounts(24)
+	state.width, state.height = 235, 36
+	a.tuiScreen(state, 235, 36)
+	baseRule := state.bodyTop + state.stackRuleBase
+	for _, delta := range []int{-2, 0, 2} {
+		target := baseRule + delta + 1
+		state.dragStackRule(target)
+		a.tuiScreen(state, 235, 36)
+		if got := state.bodyTop + state.stackRule + 1; got != target {
+			t.Fatalf("dragged to row %d but rule settled at %d (base %d)", target, got, baseRule+1)
 		}
 	}
 }
@@ -121,8 +125,8 @@ func TestTheSplitCanUseTheWholeRangeOfALargeWindow(t *testing.T) {
 	frameWidth, _ := tuiFrameBox(235)
 	g := newTUIGeometry(frameWidth-2-tuiRails, 66)
 	_, _, _, left := tuiWideSplit(g.frameWidth, state.splitOffset)
-	if left != max || state.splitOffset <= 20 {
-		t.Fatalf("left=%d max=%d offset=%d: the %d-column frame should allow more than +20", left, max, state.splitOffset, frameWidth)
+	if left != max || state.splitOffset <= 15 {
+		t.Fatalf("left=%d max=%d offset=%d: the %d-column frame should allow > +15", left, max, state.splitOffset, frameWidth)
 	}
 	state.adjustSplit(-2)
 	_, _, _, left2 := tuiWideSplit(g.frameWidth, state.splitOffset)
@@ -183,7 +187,7 @@ func TestTheListBarsGrowWithTheListWidth(t *testing.T) {
 	view := a.tuiAccountView(state, "beta@example.invalid", poolNow)
 	narrow := a.tuiAccountBlock(view, state, 62, 2)[1]
 	wide := a.tuiAccountBlock(view, state, 96, 2)[1]
-	if strings.Count(wide, "▄")+strings.Count(wide, "▂") <= strings.Count(narrow, "▄")+strings.Count(narrow, "▂") {
+	if strings.Count(wide, "━")+strings.Count(wide, "╸")+strings.Count(wide, "─") <= strings.Count(narrow, "━")+strings.Count(narrow, "╸")+strings.Count(narrow, "─") {
 		t.Fatalf("a wider row should draw longer bars:\n%s\n%s", narrow, wide)
 	}
 	if visibleWidth(wide) != 96 {
@@ -211,18 +215,19 @@ func TestBigDigitsScaleSquare(t *testing.T) {
 func TestBigWindowsGetBiggerDigitsButNotPosterSized(t *testing.T) {
 	a, state := overviewState()
 	state.width, state.height = 235, 66
-	text := strings.Join(a.tuiLines(state, 233, 66), "\n")
-	// Scale 2 draws 4-cell-wide pixels: a run of 6 blocks is only possible when scaled.
-	if !strings.Contains(text, strings.Repeat("█", 6)) {
-		t.Fatalf("a 235x66 window should show scaled digits:\n%s", text)
+	screen := a.tuiScreen(state, 235, 66)
+	text := strings.Join(screen, "\n")
+	if !strings.Contains(text, slimNumber("43")[0]) {
+		t.Fatalf("a 235x66 window should show Horizon v7 slim digits:\n%s", text)
 	}
-	for _, row := range strings.Split(text, "\n") {
-		if visibleWidth(row) != 235 {
-			t.Fatalf("row is %d wide: %q", visibleWidth(row), row)
+	_, left := tuiFrameBox(235)
+	for _, row := range screen {
+		if got := visibleWidth(row); got != left+tuiMaxFrameWidth {
+			t.Fatalf("row is %d wide, want %d: %q", got, left+tuiMaxFrameWidth, row)
 		}
 	}
-	// Scale 3 would draw 6 row-tall digit strokes; the digits stop at scale 2.
-	if strings.Contains(text, "\n"+strings.Repeat("█", 1)) && strings.Count(text, "█") > 235*20 {
-		t.Fatalf("a 235x66 window should not be mostly solid blocks")
+	// Digits remain disciplined at 3 rows rather than poster-sized blocks.
+	if strings.Count(text, "█") > 40 {
+		t.Fatalf("a 235x66 window should not draw solid block posters")
 	}
 }

@@ -116,8 +116,60 @@ func tuiChip(p palette, color, word string) string {
 	return color + "\x1b[7m " + word + " " + p.Reset
 }
 
-// tuiWordmark is the website's wordmark in terminal glyphs: agy, an orange
-// step line, swap.
+// slimDigits draws 3-row box-drawing numerals for Horizon v7 Telemetry Bay cards.
+var slimDigits = map[rune][3]string{
+	'0': {"╭─╮", "│ │", "╰─╯"},
+	'1': {"╶╮ ", " │ ", "╶┴╴"},
+	'2': {"╭─╮", "╭─╯", "╰──"},
+	'3': {"╭─╮", " ─┤", "╰─╯"},
+	'4': {"╷ ╷", "╰─┤", "  ╵"},
+	'5': {"╭─╴", "╰─╮", "──╯"},
+	'6': {"╭─╴", "├─╮", "╰─╯"},
+	'7': {"──╮", "  │", "  ╵"},
+	'8': {"╭─╮", "├─┤", "╰─╯"},
+	'9': {"╭─╮", "╰─┤", "──╯"},
+}
+
+// slimNumber draws clean 3-row box-drawing numerals (without trailing %), matching Horizon v7.
+func slimNumber(text string) []string {
+	lines := make([]strings.Builder, 3)
+	for index, r := range []rune(text) {
+		glyph, ok := slimDigits[r]
+		if !ok {
+			glyph = [3]string{"   ", "   ", "   "}
+		}
+		for row := 0; row < 3; row++ {
+			if index > 0 {
+				lines[row].WriteByte(' ')
+			}
+			lines[row].WriteString(glyph[row])
+		}
+	}
+	return []string{lines[0].String(), lines[1].String(), lines[2].String()}
+}
+
+// tuiArchLogo draws the 6x2 Switchtrack terminal mark for the masthead.
+func tuiArchLogo(p palette) [2]string {
+	if p.Reset == "" {
+		return [2]string{"━━┓──·", "  ┗━━●"}
+	}
+	peak := firstString(p.Peak, p.Blue)
+	muted := p.muted()
+	row0 := peak + "━━" + p.Blue + "┓" + muted + "──·" + p.Reset
+	row1 := "  " + p.Blue + "┗━━" + peak + "●" + p.Reset
+	return [2]string{row0, row1}
+}
+
+// tuiCompactArch draws the 3-cell compact Switchtrack mark for narrow panes.
+func tuiCompactArch(p palette) string {
+	if p.Reset == "" {
+		return "┗━●"
+	}
+	peak := firstString(p.Peak, p.Blue)
+	return p.Blue + "┗━" + peak + "●" + p.Reset
+}
+
+// tuiWordmark draws the Horizon v7 terminal wordmark: agy/swap.
 func tuiWordmark(p palette) string {
-	return p.White + p.Bold + "agy" + p.Reset + p.Orange + "▔▔╲▁▁" + p.Reset + p.White + p.Bold + "swap" + p.Reset
+	return p.White + p.Bold + "agy" + p.Reset + p.Blue + p.Bold + "/" + p.Reset + p.White + p.Bold + "swap" + p.Reset
 }

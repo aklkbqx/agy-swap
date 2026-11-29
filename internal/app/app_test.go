@@ -153,7 +153,7 @@ func TestTokenIdentityMatchesTargetAccount(t *testing.T) {
 }
 
 func TestNormalizedReleaseTag(t *testing.T) {
-	for input, want := range map[string]string{"2.27.0": "v2.27.0", "v2.2.0": "v2.2.0", " 2.2.0 ": "v2.2.0", "": ""} { //nolint:gocritic // the padded key tests trimming
+	for input, want := range map[string]string{"2.28.0": "v2.28.0", "v2.2.0": "v2.2.0", " 2.2.0 ": "v2.2.0", "": ""} { //nolint:gocritic // the padded key tests trimming
 		if got := normalizedReleaseTag(input); got != want {
 			t.Fatalf("%q normalized to %q, want %q", input, got, want)
 		}
@@ -439,8 +439,19 @@ func TestTUITopLineShowsCreditDuringSync(t *testing.T) {
 	for _, refreshing := range []bool{false, true} {
 		state.refreshing = refreshing
 		lines := a.tuiTopLines(state, 118)
-		if !strings.Contains(strings.Join(lines, "\n"), tuiCredit) {
-			t.Fatalf("refreshing=%v top line missing %q: %q", refreshing, tuiCredit, lines)
+		joined := strings.Join(lines, "\n")
+		if !strings.Contains(joined, "agy/swap") {
+			t.Fatalf("refreshing=%v masthead missing wordmark: %q", refreshing, lines)
+		}
+		if refreshing && !strings.Contains(strings.ToLower(joined), "syncing") {
+			t.Fatalf("refreshing=true masthead missing syncing: %q", lines)
+		}
+		if !refreshing && !strings.Contains(joined, "[L:EN]") {
+			t.Fatalf("refreshing=false masthead missing language chip: %q", lines)
+		}
+		statusJoined := strings.Join(a.tuiStatusLines(state, 118), "\n")
+		if !strings.Contains(statusJoined, "aklkbqx") {
+			t.Fatalf("refreshing=%v statusline missing credit %q: %q", refreshing, tuiCredit, statusJoined)
 		}
 	}
 }
@@ -487,7 +498,7 @@ func TestTUIResponsiveRenderersShareColorTokens(t *testing.T) {
 	stacked := strings.Join(a.tuiAccountRows(state, 78, 2), "\n") + "\n" + strings.Join(a.tuiDetailLines(state, 62, 12), "\n")
 	wide := strings.Join(a.tuiAccountRowsFor(state, 56, 4, 2), "\n") + "\n" + strings.Join(a.tuiDetailTableLines(state, 62, 12), "\n")
 	for name, rendered := range map[string]string{"stacked": stacked, "wide": wide} {
-		for token, want := range map[string]string{"orange": p.Orange, "green": p.Green, "blue": p.Blue, "cyan": p.Cyan} {
+		for token, want := range map[string]string{"blue": p.Blue, "green": p.Green, "cyan": p.Cyan} {
 			if want == "" || !strings.Contains(rendered, want) {
 				t.Fatalf("%s renderer missing %s semantic token", name, token)
 			}
@@ -539,7 +550,7 @@ func TestTUICompactTallViewportKeepsSelectedDetail(t *testing.T) {
 	state := newTUIState(accounts, "user@example.com")
 	lines := a.tuiLines(state, 58, 24)
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{"user@example.com", "GEMINI", "CLAUDE/GPT", "Weekly"} {
+	for _, want := range []string{"user@example.com", "C/G 5h", "Gem 5h", "Weekly"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("compact tall viewport missing %q: %q", want, lines)
 		}
@@ -676,7 +687,7 @@ func TestTUIOverlayKeepsFrameGeometry(t *testing.T) {
 func TestTUISuccessToastKeepsFrameGeometryAndExpires(t *testing.T) {
 	accounts := NewAccounts()
 	accounts.Set("user@example.com", quotaAccount("user@example.com", 0.85, 0.45, time.Now().Add(time.Hour)))
-	a := &Application{Version: "2.27.0", p: makePalette(false), color: false}
+	a := &Application{Version: "2.28.0", p: makePalette(false), color: false}
 	state := newTUIState(accounts, "user@example.com")
 	state.showToast("Switched to user@example.com", "success")
 
@@ -1295,7 +1306,7 @@ func TestExtendedSettingsAliasesAndEncryptedBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	a := &Application{Version: "2.27.0", In: strings.NewReader(""), Out: &out, Err: &errOut, paths: paths, store: store, vault: fakeAccountVault{}, p: makePalette(false)}
+	a := &Application{Version: "2.28.0", In: strings.NewReader(""), Out: &out, Err: &errOut, paths: paths, store: store, vault: fakeAccountVault{}, p: makePalette(false)}
 	if code := a.Run(context.Background(), []string{"config", "set", "policy.min_remaining_pct", "25"}); code != 0 {
 		t.Fatalf("config set code=%d err=%s", code, errOut.String())
 	}
@@ -1813,20 +1824,24 @@ func TestPaletteTrueColor(t *testing.T) {
 	t.Setenv("TERM", "xterm-256color")
 
 	p := makePalette(true)
-	// Brand orange #FF891A -> 255, 137, 26
+	// Brand orange #FF891A -> 255, 137, 26 (preserved for CLI warnings/accents)
 	if want := "\x1b[38;2;255;137;26m"; p.Orange != want {
 		t.Errorf("Orange = %q, want %q", p.Orange, want)
 	}
-	// Cyan #38BDF8 -> 56, 189, 248
-	if want := "\x1b[38;2;56;189;248m"; p.Cyan != want {
-		t.Errorf("Cyan = %q, want %q", p.Cyan, want)
+	// Horizon v7 Antigravity Cobalt #5B9BFF -> 91, 155, 255
+	if want := "\x1b[38;2;91;155;255m"; p.Cyan != want || p.Blue != want {
+		t.Errorf("Cyan/Blue = %q/%q, want %q", p.Cyan, p.Blue, want)
 	}
-	// Green #34D399 -> 52, 211, 153
-	if want := "\x1b[38;2;52;211;153m"; p.Green != want {
+	// Horizon v7 Muted Sage #779C89 -> 119, 156, 137
+	if want := "\x1b[38;2;119;156;137m"; p.Green != want {
 		t.Errorf("Green = %q, want %q", p.Green, want)
 	}
-	// Red #F87171 -> 248, 113, 113
-	if want := "\x1b[38;2;248;113;113m"; p.Red != want {
+	// Horizon v7 Desaturated Amber #BFA373 -> 191, 163, 115
+	if want := "\x1b[38;2;191;163;115m"; p.Yellow != want {
+		t.Errorf("Yellow = %q, want %q", p.Yellow, want)
+	}
+	// Horizon v7 Muted Coral #BD7E7A -> 189, 126, 122
+	if want := "\x1b[38;2;189;126;122m"; p.Red != want {
 		t.Errorf("Red = %q, want %q", p.Red, want)
 	}
 }
@@ -1880,13 +1895,13 @@ func TestAccountRowSelection(t *testing.T) {
 }
 
 func TestTUIDisplayVersionDev(t *testing.T) {
-	appDev := &Application{Version: "2.27.0", BuildID: "dev", p: makePalette(false)}
+	appDev := &Application{Version: "2.28.0", BuildID: "dev", p: makePalette(false)}
 	linesDev := appDev.tuiTopLines(newTUIState(NewAccounts(), ""), 80)
 	if !strings.Contains(strings.Join(linesDev, "\n"), "v"+appDev.Version+"-dev") {
 		t.Fatalf("TUI header missing dev tag: %q", linesDev)
 	}
 
-	appRel := &Application{Version: "2.27.0", BuildID: "release-v2.27.0", p: makePalette(false)}
+	appRel := &Application{Version: "2.28.0", BuildID: "release-v2.28.0", p: makePalette(false)}
 	linesRel := appRel.tuiTopLines(newTUIState(NewAccounts(), ""), 80)
 	if !strings.Contains(strings.Join(linesRel, "\n"), "v"+appRel.Version) || strings.Contains(strings.Join(linesRel, "\n"), "v"+appRel.Version+"-") {
 		t.Fatalf("TUI header should not have dev tag for release: %q", linesRel)

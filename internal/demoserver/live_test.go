@@ -89,7 +89,7 @@ func TestLiveNativeTUISwitchAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondSeen := ""
-	for !strings.Contains(secondSeen, "ACTIVE") || !strings.Contains(secondSeen, "Alpha User") {
+	for !strings.Contains(secondSeen, "● active") || !strings.Contains(secondSeen, "Alpha User") {
 		_, data, err := second.Read(ctx)
 		if err != nil {
 			t.Fatalf("isolated visitor: %v, output=%q", err, secondSeen)

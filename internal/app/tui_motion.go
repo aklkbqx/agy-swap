@@ -191,45 +191,81 @@ func tintColumns(line string, bgAt func(col int) string) string {
 	return out.String()
 }
 
-// tuiRefreshSweep draws the light that crosses the header bar while a refresh
-// the user asked for runs: a soft band, brightest in its middle, leaning so
-// lower header rows trail, looping until the answer arrives without tainting
-// body rows in tuiPaintDiff.
+// tuiRefreshSweep draws Horizon v7's Row 3 Orbital Cobalt Shimmer across the
+// masthead's bottom hairline ONLY while an active quota refresh is running.
 func (a *Application) tuiRefreshSweep(state *tuiState, lines []string, width int, now time.Time) []string {
-	fromBg := firstString(a.p.BarBg, a.p.BodyBg)
-	if !state.refreshing || !state.motionEnabled || fromBg == "" || a.p.KeyBg == "" {
+	if !state.refreshing || !state.motionEnabled || a.p.Blue == "" || len(lines) == 0 {
 		return lines
 	}
-	if oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm) {
+	if oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker) {
 		return lines
 	}
-	headerRows := state.bodyTop
-	if headerRows <= 0 {
-		headerRows = minInt(4, len(lines))
-	}
-	headerRows = minInt(headerRows, len(lines))
-	if headerRows == 0 {
+	shimmerRow := state.bodyTop - 1
+	if shimmerRow < 0 || shimmerRow >= len(lines) {
 		return lines
 	}
+	sidePad := 2
+	if width < 64 {
+		sidePad = 1
+	}
+	span := maxInt(1, width-2*sidePad)
 	elapsed := max(0, now.Sub(state.refreshStartedAt))
-	const halfRadius = 3.0
-	span := float64(width) + float64(headerRows)*0.5 + 2*halfRadius
-	head := (float64(elapsed%tuiRefreshSweep)/float64(tuiRefreshSweep))*span - halfRadius
-	for i := 0; i < headerRows; i++ {
-		center := head - float64(i)*0.5
-		peakCol := int(math.Round(center))
-		lines[i] = tintColumns(lines[i], func(col int) string {
-			if col == peakCol {
-				return a.p.KeyBg
-			}
-			dist := math.Abs(float64(col) - center)
-			if dist >= halfRadius {
-				return ""
-			}
-			level := 0.5 * (1 + math.Cos(math.Pi*dist/halfRadius))
-			return lerpColor(fromBg, a.p.KeyBg, level)
-		})
+	const halfRadius = 7.0
+	travel := float64(span) + 2*halfRadius
+	center := (float64(elapsed%tuiRefreshSweep)/float64(tuiRefreshSweep))*travel - halfRadius
+
+	peakFg := firstString(a.p.Peak, firstString(a.p.White, a.p.Blue))
+	shimFg := firstString(a.p.Shimmer, firstString(a.p.Gray, a.p.Track))
+	trackFg := firstString(a.p.Track, a.p.DarkGray)
+
+	var b strings.Builder
+	b.Grow(width + 64)
+	if a.p.BodyBg != "" {
+		b.WriteString(a.p.BodyBg)
 	}
+	b.WriteString(strings.Repeat(" ", sidePad))
+	flushRun := func(band, runLen int) {
+		if runLen <= 0 {
+			return
+		}
+		switch band {
+		case 3:
+			b.WriteString(peakFg + a.p.Bold + strings.Repeat("━", runLen) + a.p.Reset + a.p.BodyBg)
+		case 2:
+			b.WriteString(a.p.Blue + strings.Repeat("━", runLen) + a.p.Reset + a.p.BodyBg)
+		case 1:
+			b.WriteString(shimFg + strings.Repeat("─", runLen) + a.p.Reset + a.p.BodyBg)
+		default:
+			if trackFg != "" {
+				b.WriteString(trackFg + strings.Repeat("─", runLen) + a.p.Reset + a.p.BodyBg)
+			} else {
+				b.WriteString(strings.Repeat("─", runLen))
+			}
+		}
+	}
+	curBand, runLen := -1, 0
+	for c := 0; c < span; c++ {
+		dist := math.Abs(float64(c) - center)
+		band := 0
+		switch {
+		case dist < 1.5:
+			band = 3
+		case dist < 4.0:
+			band = 2
+		case dist < halfRadius:
+			band = 1
+		}
+		if band == curBand {
+			runLen++
+			continue
+		}
+		flushRun(curBand, runLen)
+		curBand, runLen = band, 1
+	}
+	flushRun(curBand, runLen)
+	b.WriteString(strings.Repeat(" ", sidePad))
+	b.WriteString(a.p.Reset)
+	lines[shimmerRow] = b.String()
 	return lines
 }
 

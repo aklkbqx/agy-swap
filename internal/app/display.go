@@ -27,6 +27,25 @@ type palette struct {
 	BarBg, KeyBg string
 	// PanelBg fills a quota card; BodyBg paints the body black.
 	PanelBg, BodyBg string
+	// Horizon v7 extended obsidian surface ramp and subtle accents.
+	StatBg, WellBg                string
+	BorderStrong                  string
+	TextSecondary, TextMuted      string
+	Tick, ArchLeft, Peak, Shimmer string
+}
+
+func (p palette) secondary() string {
+	if p.TextSecondary != "" {
+		return p.TextSecondary
+	}
+	return p.White
+}
+
+func (p palette) muted() string {
+	if p.TextMuted != "" {
+		return p.TextMuted
+	}
+	return p.Gray
 }
 
 func isTrueColorSupported() bool {
@@ -50,51 +69,67 @@ func makePalette(color bool) palette {
 	}
 	if isTrueColorSupported() {
 		return palette{
-			Orange:      "\x1b[38;2;255;137;26m",
-			Green:       "\x1b[38;2;52;211;153m",
-			Blue:        "\x1b[38;2;56;189;248m",
-			Red:         "\x1b[38;2;248;113;113m",
-			Yellow:      "\x1b[38;2;251;191;36m",
-			Cyan:        "\x1b[38;2;56;189;248m",
-			Gray:        "\x1b[38;2;139;148;158m",
-			DarkGray:    "\x1b[38;2;48;54;61m",
-			White:       "\x1b[38;2;240;246;252m",
-			Bold:        "\x1b[1m",
-			Reset:       "\x1b[0m",
-			SelectionBg: "\x1b[48;2;22;27;34m",
-			TrackBg:     "\x1b[38;2;33;38;45m",
-			// One ramp of cool grays over a black body: bars and cards, the
-			// selection tint, then key chips and quiet lines.
-			BodyBg:   "\x1b[48;2;10;12;16m",
-			BarBg:    "\x1b[48;2;28;33;40m",
-			PanelBg:  "\x1b[48;2;28;33;40m",
-			SelectBg: "\x1b[48;2;45;51;59m",
-			KeyBg:    "\x1b[48;2;55;62;71m",
-			Track:    "\x1b[38;2;55;62;71m",
-			Backdrop: "\x1b[38;2;84;93;104m",
+			Orange:        "\x1b[38;2;255;137;26m",
+			Green:         "\x1b[38;2;119;156;137m",
+			Blue:          "\x1b[38;2;91;155;255m",
+			Red:           "\x1b[38;2;189;126;122m",
+			Yellow:        "\x1b[38;2;191;163;115m",
+			Cyan:          "\x1b[38;2;91;155;255m",
+			Gray:          "\x1b[38;2;136;149;176m",
+			DarkGray:      "\x1b[38;2;52;62;87m",
+			White:         "\x1b[38;2;243;246;252m",
+			Bold:          "\x1b[1m",
+			Reset:         "\x1b[0m",
+			SelectionBg:   "\x1b[48;2;25;31;46m",
+			TrackBg:       "\x1b[38;2;35;42;59m",
+			WellBg:        "\x1b[48;2;8;10;15m",
+			StatBg:        "\x1b[48;2;10;13;19m",
+			BodyBg:        "\x1b[48;2;13;16;23m",
+			BarBg:         "\x1b[48;2;19;23;34m",
+			PanelBg:       "\x1b[48;2;19;23;34m",
+			SelectBg:      "\x1b[48;2;25;31;46m",
+			KeyBg:         "\x1b[48;2;35;42;59m",
+			Track:         "\x1b[38;2;35;42;59m",
+			BorderStrong:  "\x1b[38;2;52;62;87m",
+			Backdrop:      "\x1b[38;2;68;78;99m",
+			TextSecondary: "\x1b[38;2;180;191;212m",
+			TextMuted:     "\x1b[38;2;123;136;163m",
+			Tick:          "\x1b[38;2;75;86;110m",
+			ArchLeft:      "\x1b[38;2;66;133;244m",
+			Peak:          "\x1b[38;2;138;180;248m",
+			Shimmer:       "\x1b[38;2;76;93;125m",
 		}
 	}
 	return palette{
-		Orange:      "\x1b[38;5;208m",
-		Green:       "\x1b[38;5;78m",
-		Blue:        "\x1b[38;5;75m",
-		Red:         "\x1b[38;5;203m",
-		Yellow:      "\x1b[38;5;220m",
-		Cyan:        "\x1b[38;5;86m",
-		Gray:        "\x1b[38;5;244m",
-		DarkGray:    "\x1b[38;5;238m",
-		White:       "\x1b[38;5;255m",
-		Bold:        "\x1b[1m",
-		Reset:       "\x1b[0m",
-		SelectionBg: "\x1b[48;5;235m",
-		TrackBg:     "\x1b[38;5;236m",
-		BodyBg:      "\x1b[48;5;232m",
-		BarBg:       "\x1b[48;5;234m",
-		PanelBg:     "\x1b[48;5;234m",
-		SelectBg:    "\x1b[48;5;236m",
-		KeyBg:       "\x1b[48;5;238m",
-		Track:       "\x1b[38;5;238m",
-		Backdrop:    "\x1b[38;5;240m",
+		Orange:        "\x1b[38;5;208m",
+		Green:         "\x1b[38;5;108m",
+		Blue:          "\x1b[38;5;75m",
+		Red:           "\x1b[38;5;174m",
+		Yellow:        "\x1b[38;5;179m",
+		Cyan:          "\x1b[38;5;75m",
+		Gray:          "\x1b[38;5;245m",
+		DarkGray:      "\x1b[38;5;240m",
+		White:         "\x1b[38;5;255m",
+		Bold:          "\x1b[1m",
+		Reset:         "\x1b[0m",
+		SelectionBg:   "\x1b[48;5;235m",
+		TrackBg:       "\x1b[38;5;238m",
+		WellBg:        "\x1b[48;5;232m",
+		StatBg:        "\x1b[48;5;232m",
+		BodyBg:        "\x1b[48;5;232m",
+		BarBg:         "\x1b[48;5;234m",
+		PanelBg:       "\x1b[48;5;234m",
+		SelectBg:      "\x1b[48;5;235m",
+		KeyBg:         "\x1b[48;5;237m",
+		Track:         "\x1b[38;5;238m",
+		BorderStrong:  "\x1b[38;5;240m",
+		Backdrop:      "\x1b[38;5;240m",
+		TextSecondary: "\x1b[38;5;250m",
+		TextMuted:     "\x1b[38;5;243m",
+		Tick:          "\x1b[38;5;239m",
+		ArchLeft:      "\x1b[38;5;33m",
+		Peak:          "\x1b[38;5;111m",
+		Shimmer:       "\x1b[38;5;60m",
 	}
 }
 
@@ -641,6 +676,13 @@ func truncateVisible(s string, width int, p palette) string {
 			break
 		}
 		w := terminalRuneWidth(r)
+		if w == 0 {
+			if used > 0 {
+				b.WriteString(s[:size])
+			}
+			s = s[size:]
+			continue
+		}
 		if used+w > limit {
 			break
 		}

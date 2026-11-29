@@ -53,8 +53,14 @@ func TestTheGraysAreOneRampAboveABlackBody(t *testing.T) {
 		return c
 	}
 	body, bar, panel, sel, key, track := rgb(p.BodyBg), rgb(p.BarBg), rgb(p.PanelBg), rgb(p.SelectBg), rgb(p.KeyBg), rgb(p.Track)
-	if body[0]+body[1]+body[2] > 3*16 {
-		t.Fatalf("the body is not black: %v", body)
+	if body[0]+body[1]+body[2] > 60 {
+		t.Fatalf("the body is not obsidian dark: %v", body)
+	}
+	if p.StatBg == "" || p.WellBg == "" || p.BorderStrong == "" || p.ArchLeft == "" || p.Peak == "" || p.Shimmer == "" {
+		t.Fatalf("Horizon v7 palette fields missing: %+v", p)
+	}
+	if p.Blue != "\x1b[38;2;91;155;255m" || p.BodyBg != "\x1b[48;2;13;16;23m" || p.StatBg != "\x1b[48;2;10;13;19m" {
+		t.Fatalf("Horizon v7 TrueColor hex mismatch: Blue=%q BodyBg=%q StatBg=%q", p.Blue, p.BodyBg, p.StatBg)
 	}
 	if bar != panel {
 		t.Fatalf("bars %v and cards %v are one surface", bar, panel)
@@ -81,16 +87,19 @@ func TestTheBodyIsPaintedBlackEdgeToEdge(t *testing.T) {
 	a, state := barApp()
 	a.p.BodyBg = "\x1b[48;5;232m"
 	lines := a.tuiLines(state, 98, 40)
-	for i := 6; i < len(lines)-6; i++ {
-		inner := lines[i][len(testBarBg+" \x1b[0m") : len(lines[i])-len(testBarBg+" \x1b[0m")]
-		if !strings.HasPrefix(inner, a.p.BodyBg) {
-			t.Fatalf("body row %d does not start black: %q", i, inner)
+	for i := state.bodyTop; i < len(lines)-4; i++ {
+		line := lines[i]
+		if !strings.HasPrefix(line, a.p.BodyBg) && !strings.HasPrefix(line, "\x1b[48;") {
+			t.Fatalf("body row %d does not start black: %q", i, line)
 		}
-		rest := strings.TrimSuffix(inner, "\x1b[0m")
+		if strings.Contains(line, "\x1b[49m") {
+			t.Fatalf("body row %d leaked default bg reset: %q", i, line)
+		}
+		rest := strings.TrimSuffix(line, "\x1b[0m")
 		for j := strings.Index(rest, "\x1b[0m"); j >= 0; j = strings.Index(rest, "\x1b[0m") {
 			rest = rest[j+len("\x1b[0m"):]
-			if !strings.HasPrefix(rest, a.p.BodyBg) {
-				t.Fatalf("body row %d drops back to the terminal colour after a reset: %q", i, inner)
+			if !strings.HasPrefix(rest, "\x1b[48;") {
+				t.Fatalf("body row %d drops back to the terminal colour after a reset: %q", i, line)
 			}
 		}
 	}
@@ -130,7 +139,7 @@ func TestTheActiveAccountIsMarkedInBlueNotTheQuotaGreen(t *testing.T) {
 		t.Fatalf("the active marker uses the quota green: %q", identity)
 	}
 	other := a.tuiAccountBlock(a.tuiAccountView(state, "beta@example.invalid", poolNow), state, 70, 2)
-	if strings.Contains(other[0], "ACTIVE") || strings.Contains(other[0], "\x1b[34m") {
+	if strings.Contains(other[0], "ACTIVE") || strings.Contains(other[0], "\x1b[34m●") {
 		t.Fatalf("inactive identity line = %q", other[0])
 	}
 	if header := a.tuiActiveLine(state, 98); !strings.Contains(header, "\x1b[34m●\x1b[0m") || strings.Contains(header, "\x1b[32m●") {

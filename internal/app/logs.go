@@ -2,10 +2,12 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,10 +45,18 @@ type EvidenceRecord struct {
 	Limit      *LimitRecord `json:"limit,omitempty"`
 }
 
+const logCacheVersion = 2
+
 type logFileCache struct {
-	MtimeNS  int64                                `json:"mtime_ns"`
-	Size     int64                                `json:"size"`
-	Evidence map[string]map[string]EvidenceRecord `json:"evidence"`
+	MtimeNS         int64                                `json:"mtime_ns"`
+	Size            int64                                `json:"size"`
+	ScannedOffset   int64                                `json:"scanned_offset,omitempty"`
+	CurrentEmail    string                               `json:"current_email,omitempty"`
+	CurrentModel    *modelContext                        `json:"current_model,omitempty"`
+	PendingResolved string                               `json:"pending_resolved,omitempty"`
+	Labels          map[string]modelContext              `json:"labels,omitempty"`
+	Pending         map[string]pendingRequest            `json:"pending,omitempty"`
+	Evidence        map[string]map[string]EvidenceRecord `json:"evidence"`
 }
 
 type persistentLogCache struct {
@@ -176,16 +186,16 @@ func (s *LogScanner) loadCache() persistentLogCache {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	stat, statErr := os.Stat(s.paths.LogCache)
-	if statErr == nil && s.memCache.Version == 1 && s.memCache.Files != nil && s.memCacheMtime == stat.ModTime().UnixNano() {
+	if statErr == nil && s.memCache.Version == logCacheVersion && s.memCache.Files != nil && s.memCacheMtime == stat.ModTime().UnixNano() {
 		return clonePersistentLogCache(s.memCache)
 	}
-	result := persistentLogCache{Version: 1, Files: make(map[string]logFileCache)}
+	result := persistentLogCache{Version: logCacheVersion, Files: make(map[string]logFileCache)}
 	data, err := os.ReadFile(s.paths.LogCache)
 	if err != nil {
 		return result
 	}
-	if json.Unmarshal(data, &result) != nil || result.Version != 1 || result.Files == nil {
-		return persistentLogCache{Version: 1, Files: make(map[string]logFileCache)}
+	if json.Unmarshal(data, &result) != nil || result.Version != logCacheVersion || result.Files == nil {
+		return persistentLogCache{Version: logCacheVersion, Files: make(map[string]logFileCache)}
 	}
 	if statErr == nil {
 		s.memCache = clonePersistentLogCache(result)
@@ -206,28 +216,47 @@ func (s *LogScanner) storeCache(next persistentLogCache) {
 	}
 }
 
+func cloneEvidenceMap(src map[string]map[string]EvidenceRecord) map[string]map[string]EvidenceRecord {
+	if len(src) == 0 {
+		return make(map[string]map[string]EvidenceRecord)
+	}
+	out := make(map[string]map[string]EvidenceRecord, len(src))
+	for email, events := range src {
+		out[email] = maps.Clone(events)
+	}
+	return out
+}
+
 func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[string]EvidenceRecord, error) {
 	selected := s.selected()
 	if len(selected) == 0 {
 		return map[string]map[string]LimitRecord{}, map[string]map[string]EvidenceRecord{}, nil
 	}
 	cache := s.loadCache()
-	next := persistentLogCache{Version: 1, Files: make(map[string]logFileCache, len(selected))}
+	next := persistentLogCache{Version: logCacheVersion, Files: make(map[string]logFileCache, len(selected))}
+	liveEvidence := make([]map[string]map[string]EvidenceRecord, 0, len(selected))
 	changed := false
 	for _, candidate := range selected {
 		cached, ok := cache.Files[candidate.path]
 		if ok && cached.MtimeNS == candidate.info.ModTime().UnixNano() && cached.Size == candidate.info.Size() {
 			next.Files[candidate.path] = cached
+			liveEvidence = append(liveEvidence, cached.Evidence)
 			continue
 		}
-		evidence, err := scanLogFile(candidate.path, candidate.info)
+		var prevPtr *logFileCache
+		if ok {
+			prevPtr = &cached
+		}
+		entry, evidence, err := scanLogFileIncremental(candidate.path, candidate.info, prevPtr)
 		if err != nil {
 			if ok {
 				next.Files[candidate.path] = cached
+				liveEvidence = append(liveEvidence, cached.Evidence)
 			}
 			continue
 		}
-		next.Files[candidate.path] = logFileCache{MtimeNS: candidate.info.ModTime().UnixNano(), Size: candidate.info.Size(), Evidence: evidence}
+		next.Files[candidate.path] = entry
+		liveEvidence = append(liveEvidence, evidence)
 		changed = true
 	}
 	if len(cache.Files) != len(next.Files) {
@@ -237,8 +266,8 @@ func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[s
 		s.storeCache(next)
 	}
 	merged := make(map[string]map[string]EvidenceRecord)
-	for _, file := range next.Files {
-		for email, events := range file.Evidence {
+	for _, evidenceByFile := range liveEvidence {
+		for email, events := range evidenceByFile {
 			target := merged[email]
 			if target == nil {
 				target = make(map[string]EvidenceRecord)
@@ -268,12 +297,17 @@ func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[s
 	return limits, merged, nil
 }
 
-type modelContext struct{ Key, Label, Family string }
+type modelContext struct {
+	Key    string `json:"key"`
+	Label  string `json:"label"`
+	Family string `json:"family"`
+}
 type pendingRequest struct {
-	Email            string
-	Model            modelContext
-	SentAt           time.Time
-	Response, Failed bool
+	Email    string       `json:"email"`
+	Model    modelContext `json:"model"`
+	SentAt   time.Time    `json:"sent_at"`
+	Response bool         `json:"response,omitempty"`
+	Failed   bool         `json:"failed,omitempty"`
 }
 
 var (
@@ -405,38 +439,151 @@ func inferExhaustedModelFromLine(line string, fallback modelContext) modelContex
 	return fallback
 }
 
+func bytesContainsASCIIFold(value []byte, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 || len(value) < n {
+		return n == 0
+	}
+	first := lowerNeedle[0]
+	upper := first
+	if first >= 'a' && first <= 'z' {
+		upper = first - ('a' - 'A')
+	}
+	limit := len(value) - n
+	for start := 0; start <= limit; start++ {
+		c := value[start]
+		if c != first && c != upper {
+			continue
+		}
+		matched := true
+		for offset := 1; offset < n; offset++ {
+			b := value[start+offset]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[offset] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func readLogLineRaw(reader *bufio.Reader) (line []byte, endsWithNL bool, err error) {
+	chunk, readErr := reader.ReadSlice('\n')
+	if !errors.Is(readErr, bufio.ErrBufferFull) {
+		return chunk, len(chunk) > 0 && chunk[len(chunk)-1] == '\n', readErr
+	}
+	buf := append([]byte(nil), chunk...)
+	for errors.Is(readErr, bufio.ErrBufferFull) {
+		chunk, readErr = reader.ReadSlice('\n')
+		buf = append(buf, chunk...)
+	}
+	return buf, len(buf) > 0 && buf[len(buf)-1] == '\n', readErr
+}
+
+func snapshotLogCacheEntry(info os.FileInfo, scannedOffset int64, currentEmail string, current modelContext, pendingResolved string, labels map[string]modelContext, pending map[string]*pendingRequest, evidence map[string]map[string]EvidenceRecord) logFileCache {
+	var curPtr *modelContext
+	if current.Key != "" || current.Label != "" || current.Family != "" {
+		c := current
+		curPtr = &c
+	}
+	var pendingCopy map[string]pendingRequest
+	if len(pending) > 0 {
+		pendingCopy = make(map[string]pendingRequest, len(pending))
+		for id, req := range pending {
+			if req != nil {
+				pendingCopy[id] = *req
+			}
+		}
+	}
+	return logFileCache{
+		MtimeNS:         info.ModTime().UnixNano(),
+		Size:            info.Size(),
+		ScannedOffset:   scannedOffset,
+		CurrentEmail:    currentEmail,
+		CurrentModel:    curPtr,
+		PendingResolved: pendingResolved,
+		Labels:          maps.Clone(labels),
+		Pending:         pendingCopy,
+		Evidence:        cloneEvidenceMap(evidence),
+	}
+}
+
 func scanLogFile(path string, info os.FileInfo) (map[string]map[string]EvidenceRecord, error) {
+	_, evidence, err := scanLogFileIncremental(path, info, nil)
+	return evidence, err
+}
+
+func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (logFileCache, map[string]map[string]EvidenceRecord, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return logFileCache{}, nil, err
 	}
 	defer func() { _ = file.Close() }()
-	offset := max(int64(0), info.Size()-logScanBytes)
-	currentEmail := ""
-	if offset > 0 {
-		hdr := make([]byte, 32*1024)
-		if n, _ := file.Read(hdr); n > 0 {
-			for _, hline := range strings.Split(string(hdr[:n]), "\n") {
-				if containsASCIIFold(hline, "applyauthresult:") {
-					if match := emailLogPattern.FindStringSubmatch(hline); match != nil {
-						currentEmail = normalizeEmail(match[1])
+
+	size := info.Size()
+	incremental := prev != nil && prev.ScannedOffset > 0 && size >= prev.ScannedOffset && size-prev.ScannedOffset <= logScanBytes
+
+	var (
+		startOffset     int64
+		currentEmail    string
+		current         modelContext
+		pendingResolved string
+		evidence        map[string]map[string]EvidenceRecord
+		labels          map[string]modelContext
+		pending         map[string]*pendingRequest
+	)
+	if incremental {
+		startOffset = prev.ScannedOffset
+		currentEmail = prev.CurrentEmail
+		if prev.CurrentModel != nil {
+			current = *prev.CurrentModel
+		}
+		pendingResolved = prev.PendingResolved
+		evidence = cloneEvidenceMap(prev.Evidence)
+		if len(prev.Labels) > 0 {
+			labels = maps.Clone(prev.Labels)
+		} else {
+			labels = make(map[string]modelContext)
+		}
+		pending = make(map[string]*pendingRequest, len(prev.Pending))
+		for id, req := range prev.Pending {
+			reqCopy := req
+			pending[id] = &reqCopy
+		}
+	} else {
+		startOffset = max(int64(0), size-logScanBytes)
+		if startOffset > 0 {
+			hdr := make([]byte, 32*1024)
+			if n, _ := file.Read(hdr); n > 0 && bytesContainsASCIIFold(hdr[:n], "applyauthresult:") {
+				for _, hline := range strings.Split(string(hdr[:n]), "\n") {
+					if containsASCIIFold(hline, "applyauthresult:") {
+						if match := emailLogPattern.FindStringSubmatch(hline); match != nil {
+							currentEmail = normalizeEmail(match[1])
+						}
 					}
 				}
 			}
 		}
+		evidence = make(map[string]map[string]EvidenceRecord)
+		labels = make(map[string]modelContext)
+		pending = make(map[string]*pendingRequest)
 	}
-	if _, err := file.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
+
+	if _, err := file.Seek(startOffset, io.SeekStart); err != nil {
+		return logFileCache{}, nil, err
 	}
-	reader := bufio.NewReaderSize(io.LimitReader(file, info.Size()-offset), 128*1024)
-	if offset > 0 {
-		_, _ = reader.ReadString('\n')
+	reader := bufio.NewReaderSize(io.LimitReader(file, size-startOffset), 128*1024)
+	if !incremental && startOffset > 0 {
+		partial, _, _ := readLogLineRaw(reader)
+		startOffset += int64(len(partial))
 	}
-	evidence := make(map[string]map[string]EvidenceRecord)
-	labels := make(map[string]modelContext)
-	pending := make(map[string]*pendingRequest)
-	var current modelContext
-	pendingResolved := ""
+
 	record := func(email string, model modelContext, state string, observed time.Time, limit *LimitRecord) {
 		identity := modelIdentity(model.Label)
 		if evidence[email] == nil {
@@ -449,110 +596,135 @@ func scanLogFile(path string, info os.FileInfo) (map[string]map[string]EvidenceR
 		}
 		evidence[email][identity] = EvidenceRecord{State: state, ObservedAt: isoTime(observed), Model: model.Label, Family: model.Family, Key: model.Key, Limit: limit}
 	}
+
+	pos := startOffset
+	scannedOffset := startOffset
+	var persisted *logFileCache
+
 	for {
-		line, readErr := reader.ReadString('\n')
-		if len(line) > 0 {
-			hasEmail := containsASCIIFold(line, "applyauthresult:")
-			hasResolved := containsASCIIFold(line, "resolving model")
-			hasLabel := containsASCIIFold(line, "label") && strings.Contains(line, "=")
-			hasSend := containsASCIIFold(line, "sending user message to conversation")
-			hasResponse := strings.Contains(line, "streamGenerateContent") && strings.Contains(line, "ResponseID:")
-			hasError := (containsASCIIFold(line, "resource_exhausted") || containsASCIIFold(line, "resourceexhausted")) && containsASCIIFold(line, "resets")
-			hasComplete := containsASCIIFold(line, "stream completed for")
-			hasExit := containsASCIIFold(line, "stream goroutine exited for")
-			if hasEmail {
-				if match := emailLogPattern.FindStringSubmatch(line); match != nil {
-					currentEmail = normalizeEmail(match[1])
-					current = modelContext{}
-					pendingResolved = ""
-				}
+		rawLine, endsWithNL, readErr := readLogLineRaw(reader)
+		if len(rawLine) > 0 {
+			if !endsWithNL && persisted == nil {
+				// Save checkpoint state up to the last complete newline so an
+				// incomplete trailing line flushed mid-write is re-parsed next scan.
+				snap := snapshotLogCacheEntry(info, scannedOffset, currentEmail, current, pendingResolved, labels, pending, evidence)
+				persisted = &snap
 			}
-			if hasResolved {
-				if resolved, ok := detectModel(resolvedPattern, line); ok {
-					pendingResolved = resolved.Key
-					if known, found := labels[resolved.Key]; found {
-						current = known
-					} else {
-						current = resolved
+			hasEmail := bytesContainsASCIIFold(rawLine, "applyauthresult:")
+			hasResolved := bytesContainsASCIIFold(rawLine, "resolving model")
+			hasLabel := bytes.IndexByte(rawLine, '=') >= 0 && bytesContainsASCIIFold(rawLine, "label")
+			hasSend := bytesContainsASCIIFold(rawLine, "sending user message to conversation")
+			hasResponse := bytes.Contains(rawLine, []byte("streamGenerateContent")) && bytes.Contains(rawLine, []byte("ResponseID:"))
+			hasError := bytesContainsASCIIFold(rawLine, "resets") && (bytesContainsASCIIFold(rawLine, "resource_exhausted") || bytesContainsASCIIFold(rawLine, "resourceexhausted"))
+			hasComplete := bytesContainsASCIIFold(rawLine, "stream completed for")
+			hasExit := bytesContainsASCIIFold(rawLine, "stream goroutine exited for")
+			if hasEmail || hasResolved || hasLabel || hasSend || hasResponse || hasError || hasComplete || hasExit {
+				line := string(rawLine)
+				if hasEmail {
+					if match := emailLogPattern.FindStringSubmatch(line); match != nil {
+						currentEmail = normalizeEmail(match[1])
+						current = modelContext{}
+						pendingResolved = ""
 					}
 				}
-			}
-			if hasLabel {
-				if labeled, ok := detectModel(labelPattern, line); ok {
-					key := labeled.Key
-					if pendingResolved != "" && current.Family == labeled.Family {
-						key = pendingResolved
-					}
-					labeled.Key = key
-					current = labeled
-					labels[key] = labeled
-					pendingResolved = ""
-				}
-			}
-			if hasSend && currentEmail != "" && current.Family != "" {
-				if match := sendLogPattern.FindStringSubmatch(line); match != nil {
-					if sent, ok := parseLogTimestamp(line, info.ModTime()); ok {
-						pending[match[1]] = &pendingRequest{Email: currentEmail, Model: current, SentAt: sent}
-					}
-				}
-			}
-			var latest *pendingRequest
-			if len(pending) == 1 && (hasResponse || hasError) {
-				latest = latestPending(pending)
-			}
-			if latest != nil && hasResponse {
-				latest.Response = true
-			}
-			if hasError {
-				match := errorLogPattern.FindStringSubmatch(line)
-				if match == nil {
-					match = resetsInPattern.FindStringSubmatch(line)
-				}
-				if match != nil {
-					if latest != nil {
-						latest.Failed = true
-					}
-					email, model := currentEmail, current
-					if latest != nil {
-						email, model = latest.Email, latest.Model
-					}
-					model = inferExhaustedModelFromLine(line, model)
-					duration, okDuration := parseDuration(match[1])
-					observed, okTime := parseLogTimestamp(line, info.ModTime())
-					if email != "" && model.Family != "" && okDuration && duration > 0 && okTime {
-						reset := observed.Add(duration)
-						now := time.Now()
-						if reset.After(now) && reset.Sub(now) <= maxLimitDuration {
-							limit := &LimitRecord{Model: model.Label, Family: model.Family, ResetAt: isoTime(reset), ObservedAt: isoTime(observed), Source: "log", SourceFile: filepath.Base(path)}
-							record(email, model, "limited", observed, limit)
+				if hasResolved {
+					if resolved, ok := detectModel(resolvedPattern, line); ok {
+						pendingResolved = resolved.Key
+						if known, found := labels[resolved.Key]; found {
+							current = known
+						} else {
+							current = resolved
 						}
 					}
 				}
-			}
-			if hasComplete {
-				if match := completeLogPattern.FindStringSubmatch(line); match != nil {
-					request := pending[match[1]]
-					delete(pending, match[1])
-					completed, ok := parseLogTimestamp(line, info.ModTime())
-					if request != nil && request.Response && !request.Failed && ok {
-						record(request.Email, request.Model, "available", completed, nil)
+				if hasLabel {
+					if labeled, ok := detectModel(labelPattern, line); ok {
+						key := labeled.Key
+						if pendingResolved != "" && current.Family == labeled.Family {
+							key = pendingResolved
+						}
+						labeled.Key = key
+						current = labeled
+						labels[key] = labeled
+						pendingResolved = ""
+					}
+				}
+				if hasSend && currentEmail != "" && current.Family != "" {
+					if match := sendLogPattern.FindStringSubmatch(line); match != nil {
+						if sent, ok := parseLogTimestamp(line, info.ModTime()); ok {
+							pending[match[1]] = &pendingRequest{Email: currentEmail, Model: current, SentAt: sent}
+						}
+					}
+				}
+				var latest *pendingRequest
+				if len(pending) == 1 && (hasResponse || hasError) {
+					latest = latestPending(pending)
+				}
+				if latest != nil && hasResponse {
+					latest.Response = true
+				}
+				if hasError {
+					match := errorLogPattern.FindStringSubmatch(line)
+					if match == nil {
+						match = resetsInPattern.FindStringSubmatch(line)
+					}
+					if match != nil {
+						if latest != nil {
+							latest.Failed = true
+						}
+						email, model := currentEmail, current
+						if latest != nil {
+							email, model = latest.Email, latest.Model
+						}
+						model = inferExhaustedModelFromLine(line, model)
+						duration, okDuration := parseDuration(match[1])
+						observed, okTime := parseLogTimestamp(line, info.ModTime())
+						if email != "" && model.Family != "" && okDuration && duration > 0 && okTime {
+							reset := observed.Add(duration)
+							now := time.Now()
+							if reset.After(now) && reset.Sub(now) <= maxLimitDuration {
+								limit := &LimitRecord{Model: model.Label, Family: model.Family, ResetAt: isoTime(reset), ObservedAt: isoTime(observed), Source: "log", SourceFile: filepath.Base(path)}
+								record(email, model, "limited", observed, limit)
+							}
+						}
+					}
+				}
+				if hasComplete {
+					if match := completeLogPattern.FindStringSubmatch(line); match != nil {
+						request := pending[match[1]]
+						delete(pending, match[1])
+						completed, ok := parseLogTimestamp(line, info.ModTime())
+						if request != nil && request.Response && !request.Failed && ok {
+							record(request.Email, request.Model, "available", completed, nil)
+						}
+					}
+				}
+				if hasExit {
+					if match := streamExitLogPattern.FindStringSubmatch(line); match != nil {
+						delete(pending, match[1])
 					}
 				}
 			}
-			if hasExit {
-				if match := streamExitLogPattern.FindStringSubmatch(line); match != nil {
-					delete(pending, match[1])
-				}
+			pos += int64(len(rawLine))
+			if endsWithNL {
+				scannedOffset = pos
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
-			return evidence, readErr
+			if persisted != nil {
+				return *persisted, evidence, readErr
+			}
+			return snapshotLogCacheEntry(info, scannedOffset, currentEmail, current, pendingResolved, labels, pending, evidence), evidence, readErr
 		}
 	}
-	return evidence, nil
+	if persisted != nil {
+		return *persisted, evidence, nil
+	}
+	entry := snapshotLogCacheEntry(info, scannedOffset, currentEmail, current, pendingResolved, labels, pending, evidence)
+	return entry, entry.Evidence, nil
 }
 
 func latestPending(pending map[string]*pendingRequest) *pendingRequest {

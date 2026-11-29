@@ -16,10 +16,11 @@ func (a *Application) tuiEmptyListRows(state *tuiState, width, height int) []str
 	return []string{a.p.Gray + "No matching accounts" + a.p.Reset + " · press / to clear search"}
 }
 
-// tuiPoolBody is the dashboard body for every terminal size: the layout plan
-// decides the arrangement and how much detail the gauges carry.
+// tuiPoolBody draws Horizon v7's dashboard body for every terminal size:
+// a vertical Desktop Console (Active Relay + Dual-Pool Telemetry Bay + Tabular Ledger)
+// for >= 72 cols, and a Compact Pane (< 72 cols, matching 50x24 & 28x12).
 func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
-	g := newTUIGeometry(width, height+8)
+	g := newTUIGeometry(width, height+6)
 	g.bodyRows = maxInt(1, height)
 	state.bodySplit = 0
 	state.stackRule, state.stackRuleBase = -1, -1
@@ -27,11 +28,280 @@ func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
 	if state.accounts == nil || state.accounts.Len() == 0 {
 		return a.tuiEmptyBody(g)
 	}
-	plan := tuiLayoutPlanFor(g.frameWidth+tuiRails, g.frameHeight)
-	if plan.arrangement == arrWide {
-		return a.tuiPoolWideBody(state, g, plan)
+	plan := tuiLayoutPlanFor(g.frameWidth, g.frameHeight)
+	if g.frameWidth >= 72 && g.bodyRows >= 12 {
+		return a.tuiHorizonDesktopBody(state, g, plan)
 	}
-	return a.tuiPoolColumnBody(state, g, plan)
+	return a.tuiHorizonCompactBody(state, g, plan)
+}
+
+func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width int) string {
+	p := a.p
+	muted := p.muted()
+	railW := 10
+	if width < 92 {
+		railW = 6
+	}
+	showEmail := width >= 96
+	poolCellW := 4 + 1 + railW
+	tierW := 5
+	resetW := 8
+	stateW := 12
+	if width < 86 {
+		stateW = 10
+		resetW = 7
+	}
+	emailW := 0
+	if showEmail {
+		emailW = 19
+	}
+	fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
+	if showEmail {
+		fixedW += emailW + 1
+	}
+	nameW := maxInt(10, width-fixedW)
+	accountSpan := nameW
+	if showEmail {
+		accountSpan += 1 + emailW
+	}
+	stTitle := tuiT(lang, "col_state")
+	padState := strings.Repeat(" ", maxInt(0, stateW-visibleWidth(stTitle))) + stTitle
+	row := "    " +
+		fitVisible(muted+tuiT(lang, "col_account")+p.Reset, accountSpan, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, tierW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_cg")+p.Reset, poolCellW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_gemini")+p.Reset, poolCellW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_reset")+p.Reset, resetW, p) + "  " +
+		muted + padState + p.Reset
+	return fitVisible(row, width, p)
+}
+
+func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	now := a.renderTime()
+	emails := state.visibleEmails()
+	selectedEmail, account, ok := state.selectedAccount()
+	if !ok {
+		return nil
+	}
+	idx := 1
+	for i, em := range emails {
+		if strings.EqualFold(em, selectedEmail) {
+			idx = i + 1
+			break
+		}
+	}
+	view := a.tuiAccountView(state, selectedEmail, now)
+	tierFull := tuiText(getString(getMap(getMap(account["quota_snapshot"])["tier"]), "name"))
+	if tierFull == "" {
+		tierFull = accountTierBadge(account)
+	}
+	metaLeft := fmt.Sprintf("%02d / %02d · %s · %s · %s",
+		idx, len(emails), tuiT(lang, "active_session"), tierFull, tuiT(lang, "vault_sealed"))
+	metaRight := p.Green + "● " + tuiT(lang, "live") + " · " + tuiT(lang, "synced") + p.Reset
+	if age, hasAge := quotaAge(account, now); hasAge && age > tuiStaleQuotaAge {
+		metaRight = p.Yellow + "updated " + formatDuration(age.Seconds()) + " ago" + p.Reset
+	}
+
+	nameLeft := p.White + p.Bold + view.name + p.Reset + "  " + p.Gray + view.email + p.Reset
+	// Find best alternate candidate for Auto-swap relay preview.
+	bestName, bestPct := "", -1.0
+	for _, em := range emails {
+		if strings.EqualFold(em, selectedEmail) {
+			continue
+		}
+		candView := a.tuiAccountView(state, em, now)
+		if candView.needsAttention || candView.verify != nil || len(candView.pools) == 0 {
+			continue
+		}
+		minFrac := 1.0
+		for _, pv := range candView.pools {
+			if pv.limiting.fraction < minFrac {
+				minFrac = pv.limiting.fraction
+			}
+		}
+		if minFrac > bestPct {
+			bestPct = minFrac
+			bestName = candView.name
+		}
+	}
+	relayRight := muted + tuiT(lang, "relay_standby") + p.Reset
+	if bestName != "" {
+		relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, state.settings.AutoSwap.SwitchOutPct)) + p.Reset +
+			p.secondary() + "○ " + bestName + " (" + poolPercent(bestPct) + ")" + p.Reset
+	}
+	return []string{
+		rowSpread(p.Gray+metaLeft+p.Reset, metaRight, width, p),
+		rowSpread(nameLeft, relayRight, width, p),
+	}
+}
+
+// tuiHorizonDesktopBody renders Horizon v7's vertical Obsidian Console (72..112 cols).
+func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tuiLayoutPlan) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	var lines []string
+
+	// Top air + Active Session & Relay Strip
+	airy := g.bodyRows >= 20
+	if airy {
+		lines = append(lines, frameRow("", g, p))
+	}
+	if g.bodyRows >= 15 {
+		for _, r := range a.tuiHorizonRelayStrip(state, g.contentWidth) {
+			lines = append(lines, frameRow(r, g, p))
+		}
+		if airy {
+			lines = append(lines, frameRow("", g, p))
+		}
+	}
+
+	// Calculate Telemetry Bay budget vs Account Ledger budget (stackOffset adjusts proportionally)
+	fullBayBudget := 8
+	if g.bodyRows < 22 {
+		fullBayBudget = 4
+	}
+	baseBudget := fullBayBudget
+	if p.PanelBg == "" {
+		baseBudget += 2
+	}
+	baseBayRows := a.tuiHorizonDesktopBay(state, g.contentWidth, baseBudget)
+	baseLen := len(baseBayRows)
+	airAfter := 0
+	if airy {
+		airAfter = 2
+	}
+	baseRuleOffset := 0
+	if airy {
+		baseRuleOffset = 1
+	}
+	totalLedger := 0
+	if state != nil {
+		ready, attention := state.partitionedEmails()
+		totalLedger = len(ready) + len(attention)
+		if len(ready) > 0 && len(attention) > 0 {
+			totalLedger += 2
+		}
+	}
+	baseAvailLedger := maxInt(1, g.bodyRows-(len(lines)+baseLen+airAfter+1+2))
+	minBay := minInt(baseLen, 3)
+	if p.PanelBg == "" {
+		minBay = minInt(baseLen, 4)
+	}
+	maxBay := maxInt(baseLen, minInt(baseLen+4, g.bodyRows-len(lines)-airAfter-4))
+	bayRows := baseBayRows
+	if state != nil && state.stackOffset != 0 {
+		if fullBayBudget >= 8 && totalLedger <= baseAvailLedger {
+			state.stackOffset = 0
+		} else {
+			targetLen := maxInt(minBay, minInt(maxBay, baseLen+state.stackOffset))
+			if targetLen != baseLen {
+				bayRows = a.tuiHorizonDesktopBay(state, g.contentWidth, targetLen)
+				if len(bayRows) < targetLen && len(bayRows) > 0 {
+					padBox := tuiWrapPanelSurface(p, []string{""}, g.contentWidth, "")
+					padRow := padBox[0]
+					if p.PanelBg == "" && len(padBox) > 1 {
+						padRow = padBox[1]
+					}
+					for len(bayRows) < targetLen {
+						last := bayRows[len(bayRows)-1]
+						bayRows = append(bayRows[:len(bayRows)-1], padRow, last)
+					}
+				}
+			}
+			state.stackOffset = len(bayRows) - baseLen
+		}
+	}
+	if state != nil {
+		state.stackRuleBase = len(lines) + baseLen + baseRuleOffset
+	}
+	for _, r := range bayRows {
+		lines = append(lines, frameRow(r, g, p))
+	}
+	if airy {
+		lines = append(lines, frameRow("", g, p))
+	}
+
+	// Draggable section hairline between Telemetry Bay and Account Ledger
+	if state != nil {
+		state.stackRule = len(lines)
+		state.addHit(tuiHit{kind: hitRule, top: state.bodyTop + len(lines), bottom: state.bodyTop + len(lines) + 1, left: 0, right: g.frameWidth})
+	}
+	lines = append(lines, a.tuiRuleRow(g, firstString(a.tuiGripColor(state, hitRule), p.Track)))
+	if airy {
+		lines = append(lines, frameRow("", g, p))
+	}
+
+	// Account Ledger Header & Column Titles
+	countLabel := fmt.Sprintf("%s · %d %s", tuiT(lang, "col_accounts"), len(state.visibleEmails()), tuiT(lang, "col_saved"))
+	lines = append(lines, frameRow(rowSpread(p.Gray+p.Bold+countLabel+p.Reset, muted+tuiT(lang, "filter_hint")+p.Reset, g.contentWidth, p), g, p))
+	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth), g, p))
+
+	availLedger := maxInt(1, g.bodyRows-len(lines))
+	listRows, hits := a.tuiHorizonTabularRowsHits(state, g.contentWidth, availLedger, true)
+	state.listHits = hits
+	state.listFirstRow = len(lines)
+	state.addAccountHits(hits, state.bodyTop+state.listFirstRow, g.sidePad, g.sidePad+g.contentWidth)
+	state.addScrollHits("list", state.bodyTop+state.listFirstRow, state.bodyTop+state.listFirstRow+len(listRows), 0, g.frameWidth, g.sidePad+g.contentWidth-1)
+	for _, r := range listRows {
+		lines = append(lines, frameRow(r, g, p))
+	}
+	return fitBodyLines(lines, g, p)
+}
+
+// tuiHorizonCompactBody renders Screen 4 (50x24 & 28x12 compact mobile/tmux pane).
+func (a *Application) tuiHorizonCompactBody(state *tuiState, g tuiGeometry, _ tuiLayoutPlan) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	muted := p.muted()
+	var lines []string
+
+	if email, account, ok := state.selectedAccount(); ok && g.bodyRows >= 8 {
+		view := a.tuiAccountView(state, email, a.renderTime())
+		tier := accountTierBadge(account)
+		rightTag := p.Blue + tier + " · " + tuiT(lang, "status_active") + p.Reset
+		if !view.active {
+			rightTag = view.status.colorOf(a) + view.status.localized(lang) + p.Reset
+		}
+		header := rowSpread(p.Blue+"● "+p.Reset+p.White+p.Bold+view.name+p.Reset, rightTag, g.contentWidth, p)
+		lines = append(lines, frameRow(header, g, p))
+	}
+
+	bayBudget := 4
+	if g.bodyRows < 12 {
+		bayBudget = 2
+	}
+	for _, r := range a.tuiHorizonCompactBay(state, g.contentWidth, bayBudget) {
+		lines = append(lines, frameRow(r, g, p))
+	}
+	if len(lines) < g.bodyRows-2 {
+		lines = append(lines, a.tuiRuleRow(g, p.Track))
+	}
+
+	hdrLeft := p.Gray + p.Bold + fmt.Sprintf("%s · %d", tuiT(lang, "col_accounts"), len(state.visibleEmails())) + p.Reset
+	hdrRight := ""
+	if g.contentWidth >= 34 {
+		hdrRight = muted + tuiT(lang, "col_reserve") + p.Reset
+	}
+	lines = append(lines, frameRow(rowSpread(hdrLeft, hdrRight, g.contentWidth, p), g, p))
+
+	avail := maxInt(1, g.bodyRows-len(lines))
+	listRows, hits := a.tuiHorizonCompactRowsHits(state, g.contentWidth, avail, true)
+	state.listHits = hits
+	state.listFirstRow = len(lines)
+	state.addAccountHits(hits, state.bodyTop+state.listFirstRow, g.sidePad, g.sidePad+g.contentWidth)
+	state.addScrollHits("list", state.bodyTop+state.listFirstRow, state.bodyTop+state.listFirstRow+len(listRows), 0, g.frameWidth, g.sidePad+g.contentWidth-1)
+	for _, r := range listRows {
+		lines = append(lines, frameRow(r, g, p))
+	}
+	return fitBodyLines(lines, g, p)
+}
+
+func (s tuiAccountStatus) colorOf(a *Application) string {
+	return a.tuiStatusColor(s)
 }
 
 // tuiFitPlan keeps the richest digit mode whose detail fits the rows on offer,
@@ -166,137 +436,6 @@ func (a *Application) tuiPoolWideBody(state *tuiState, g tuiGeometry, plan tuiLa
 	// The divider runs down to the status rule however short the content is.
 	for len(lines) < g.bodyRows {
 		lines = append(lines, panelRowWithDivider("", "", g, a.p, dividerColor))
-	}
-	return fitBodyLines(lines, g, a.p)
-}
-
-// tuiStackAirRows is the body height from which the stacked dashboard keeps
-// a blank row under the list title and either side of the rule.
-const tuiStackAirRows = 14
-
-func (a *Application) tuiPoolColumnBody(state *tuiState, g tuiGeometry, plan tuiLayoutPlan) []string {
-	lines := []string{frameRow("", g, a.p)}
-	if g.bodyRows > 1 {
-		lines = append(lines, frameRow(a.tuiListTitle(state), g, a.p))
-	}
-	avail := g.bodyRows - len(lines)
-	if avail <= 0 {
-		return fitBodyLines(lines, g, a.p)
-	}
-	list := a.tuiAccountRowsMeasure(state, g.contentWidth, 1000, plan.listLines, false)
-	_, _, hasSelected := state.selectedAccount()
-	// The three rows of air (under the title, either side of the rule) come
-	// before big digits, but never at the cost of a pool: they are taken only
-	// when the gauges, in whatever form fits, still show every pool whole.
-	air := g.bodyRows >= tuiStackAirRows
-	if air && hasSelected {
-		minList := minInt(len(list), plan.listLines*2)
-		_, airyDetail := a.tuiFitPlanWithDetail(state, g.contentWidth, maxInt(1, avail-4-minList), plan)
-		air = len(airyDetail) <= avail-4-minInt(len(list), plan.listLines*3)
-	}
-	if air {
-		lines = append(lines, frameRow("", g, a.p))
-		avail--
-	}
-	ruleRows := 1
-	if air {
-		ruleRows = 3 // a blank row, the rule, a blank row
-	}
-	if len(list) == 0 {
-		list = a.tuiEmptyListRows(state, g.contentWidth, avail)
-	}
-	var detail []string
-	if hasSelected {
-		minList := minInt(len(list), plan.listLines*2)
-		_, detail = a.tuiFitPlanWithDetail(state, g.contentWidth, maxInt(1, avail-ruleRows-minList), plan)
-	}
-	listBudget, detailBudget := len(list), 0
-	if len(detail) > 0 {
-		// A rule separates the list from the detail.
-		room := avail - ruleRows
-		minList := minInt(len(list), plan.listLines*3)
-		detailBudget = minInt(len(detail), maxInt(0, room-minList))
-		listBudget = maxInt(1, room-detailBudget)
-		if detailBudget == 0 {
-			listBudget = avail
-		} else {
-			// The rule sits under the list as it would be drawn, and the
-			// user's offset moves it from there, as far as it changes what is
-			// shown: up until the gauges show whole (but never under one
-			// account), down until the whole list shows (but never over the
-			// last three gauge rows). What does not fit scrolls.
-			natural := listBudget
-			if shown := a.tuiAccountRowsMeasure(state, g.contentWidth, listBudget, plan.listLines, true); len(shown) > 0 {
-				natural = minInt(listBudget, len(shown))
-			}
-			whole := len(list)
-			lo := minInt(natural, maxInt(maxInt(1, plan.listLines), room-len(detail)))
-			hi := maxInt(natural, minInt(whole, room-minInt(len(detail), 3)))
-			listBudget = maxInt(lo, minInt(hi, natural+state.stackOffset))
-			state.stackOffset = listBudget - natural
-			detailBudget = room - listBudget
-			state.stackRuleBase = len(lines) + natural + ruleRows/2
-			// A smaller detail picks the richest form that still fits, and
-			// scrolls when even that is too tall.
-			fitted, fittedDetail := a.tuiFitPlanWithDetail(state, g.contentWidth, detailBudget, plan)
-			if detailBudget < len(detail) {
-				detail = fittedDetail
-			}
-			detail = a.tuiScrollDetail(state, detail, detailBudget, g.contentWidth, func(width int) []string {
-				return a.tuiGaugeDetail(state, width, 0, fitted)
-			})
-		}
-	}
-	hoverUnselected := plan.listLines == 2 && a.p.BarBg != "" && state != nil && state.hover.kind == hitAccount && state.hover.key != "" && !strings.EqualFold(state.hover.key, state.selectedEmail)
-	if shown, hits := a.tuiAccountRowsHits(state, g.contentWidth, listBudget, plan.listLines, true); len(shown) > 0 {
-		list = shown
-		state.listHits, state.listFirstRow = hits, len(lines)
-		state.addAccountHits(hits, state.bodyTop+len(lines), 2, 2+g.contentWidth)
-		if hoverUnselected && air && strings.EqualFold(hits[0], state.hover.key) {
-			lines[len(lines)-1] = frameRow(a.tuiHoverRow("", g.contentWidth), g, a.p)
-		}
-	}
-	listEnd := len(lines) + listBudget
-	state.addScrollHits("list", state.bodyTop+len(lines), state.bodyTop+minInt(listEnd, len(lines)+len(list)), 0, g.frameWidth, 1+g.contentWidth)
-	for i, row := range list {
-		if i >= listBudget || len(lines) >= g.bodyRows {
-			break
-		}
-		lines = append(lines, frameRow(row, g, a.p))
-	}
-	hoverBottomNext := hoverUnselected && len(state.listHits) > 0 && strings.EqualFold(state.listHits[len(state.listHits)-1], state.hover.key)
-	if detailBudget > 0 && len(lines) < g.bodyRows {
-		for len(lines) < listEnd {
-			row := ""
-			if hoverBottomNext {
-				row, hoverBottomNext = a.tuiHoverRow("", g.contentWidth), false
-			}
-			lines = append(lines, frameRow(row, g, a.p)) // the list ends above a lowered rule
-		}
-		if air {
-			row := ""
-			if hoverBottomNext {
-				row = a.tuiHoverRow("", g.contentWidth)
-			}
-			lines = append(lines, frameRow(row, g, a.p))
-		}
-		state.stackRule = len(lines)
-		state.addHit(tuiHit{kind: hitRule, top: state.bodyTop + len(lines), bottom: state.bodyTop + len(lines) + 1, left: 0, right: g.frameWidth})
-		rule := a.tuiSeparator(g)
-		if lit := a.tuiGripColor(state, hitRule); lit != "" {
-			rule = strings.Replace(rule, a.p.Track, lit, 1)
-		}
-		lines = append(lines, rule)
-		if air {
-			lines = append(lines, frameRow("", g, a.p))
-		}
-		state.addScrollHits("detail", state.bodyTop+len(lines), state.bodyTop+len(lines)+detailBudget, 0, g.frameWidth, 1+g.contentWidth)
-		for i, row := range detail {
-			if i >= detailBudget || len(lines) >= g.bodyRows {
-				break
-			}
-			lines = append(lines, frameRow(row, g, a.p))
-		}
 	}
 	return fitBodyLines(lines, g, a.p)
 }

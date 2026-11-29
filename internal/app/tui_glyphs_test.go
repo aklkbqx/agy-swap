@@ -76,15 +76,57 @@ func TestChipIsFilledWithColorAndBracketedWithout(t *testing.T) {
 	}
 }
 
-func TestWordmarkIsTwelveColumnsAndReadsAgySwap(t *testing.T) {
+func TestWordmarkIsEightColumnsAndReadsAgySlashSwap(t *testing.T) {
 	plain := tuiWordmark(palette{})
-	if plain != "agy▔▔╲▁▁swap" || visibleWidth(plain) != 12 {
+	if plain != "agy/swap" || visibleWidth(plain) != 8 {
 		t.Fatalf("wordmark = %q (width %d)", plain, visibleWidth(plain))
 	}
 	colored := makePalette(true)
 	if colored.Reset != "" {
-		if got := tuiWordmark(colored); visibleWidth(got) != 12 || !strings.Contains(got, colored.Orange) {
+		if got := tuiWordmark(colored); visibleWidth(got) != 8 || !strings.Contains(got, colored.Blue) {
 			t.Fatalf("colored wordmark = %q", got)
 		}
+	}
+}
+
+func TestSlimNumberAndArchLogoMatchHorizonV7Spec(t *testing.T) {
+	rows := slimNumber("49")
+	if len(rows) != 3 {
+		t.Fatalf("slimNumber rows = %d, want 3", len(rows))
+	}
+	want49 := []string{"╷ ╷ ╭─╮", "╰─┤ ╰─┤", "  ╵ ──╯"}
+	for i := range want49 {
+		if rows[i] != want49[i] {
+			t.Fatalf("slimNumber(\"49\")[%d] = %q, want %q", i, rows[i], want49[i])
+		}
+	}
+	for _, s := range []string{"0", "9", "49", "100"} {
+		out := slimNumber(s)
+		if len(out) != 3 {
+			t.Fatalf("slimNumber(%q) len = %d", s, len(out))
+		}
+		for _, r := range out {
+			if visibleWidth(r) != visibleWidth(out[0]) {
+				t.Fatalf("slimNumber(%q) ragged width: %q", s, out)
+			}
+		}
+	}
+	arch := tuiArchLogo(palette{})
+	if visibleWidth(arch[0]) != 6 || visibleWidth(arch[1]) != 6 {
+		t.Fatalf("arch widths = %d, %d; want 6, 6", visibleWidth(arch[0]), visibleWidth(arch[1]))
+	}
+	if arch[0] != "━━┓──·" || arch[1] != "  ┗━━●" {
+		t.Fatalf("arch = %q", arch)
+	}
+	if got := tuiCompactArch(palette{}); got != "┗━●" || visibleWidth(got) != 3 {
+		t.Fatalf("compact arch = %q", got)
+	}
+	colored := makePalette(true)
+	coloredArch := tuiArchLogo(colored)
+	if visibleWidth(coloredArch[0]) != 6 || visibleWidth(coloredArch[1]) != 6 {
+		t.Fatalf("colored arch widths = %d, %d; want 6, 6", visibleWidth(coloredArch[0]), visibleWidth(coloredArch[1]))
+	}
+	if got := tuiCompactArch(colored); visibleWidth(got) != 3 {
+		t.Fatalf("colored compact arch width = %d; want 3", visibleWidth(got))
 	}
 }

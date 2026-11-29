@@ -262,13 +262,13 @@ func TestThePressedKeyLightsItsChip(t *testing.T) {
 	a, state := motionColorApp()
 	a.renderClock = func() time.Time { return poolNow.Add(tuiMotionFlash / 2) }
 	state.keyFlash, state.keyFlashAt = "enter", poolNow
-	lit := a.tuiFooterLines(state, 98)[1]
-	// Orange in the test palette is \x1b[31m, so the lit chip uses \x1b[41m.
-	if !strings.Contains(lit, "\x1b[41m") || strings.Contains(lit, a.p.KeyBg+"\x1b[1m\x1b[37m Enter ") {
+	lit := a.tuiFooterLines(state, 98)[0]
+	// Blue in the test palette is \x1b[34m, so the lit Cobalt chip uses \x1b[44m.
+	if !strings.Contains(lit, "\x1b[44m") || strings.Contains(lit, a.p.KeyBg+"\x1b[1m\x1b[34m Enter ") {
 		t.Fatalf("the Enter chip is not lit: %q", lit)
 	}
 	a.renderClock = func() time.Time { return poolNow.Add(tuiMotionFlash * 2) }
-	if row := a.tuiFooterLines(state, 98)[1]; strings.Contains(row, "\x1b[41m") {
+	if row := a.tuiFooterLines(state, 98)[0]; strings.Contains(row, "\x1b[44m") {
 		t.Fatalf("the chip stays lit: %q", row)
 	}
 }
@@ -277,12 +277,12 @@ func TestTheDividerLightsWhileDragged(t *testing.T) {
 	a, state := motionColorApp()
 	state.dragging = true
 	lines := a.tuiLines(state, 118, 30)
-	if !strings.Contains(strings.Join(lines, ""), a.p.Orange+"│") {
-		t.Fatal("the divider is not lit while dragged")
+	if !strings.Contains(strings.Join(lines, ""), a.p.Orange+"─") {
+		t.Fatal("the section rule is not lit while dragged")
 	}
 	state.dragging = false
-	if strings.Contains(strings.Join(a.tuiLines(state, 118, 30), ""), a.p.Orange+"│") {
-		t.Fatal("the divider stays lit")
+	if strings.Contains(strings.Join(a.tuiLines(state, 118, 30), ""), a.p.Orange+"─") {
+		t.Fatal("the section rule stays lit")
 	}
 }
 
@@ -345,18 +345,33 @@ func TestAManualRefreshSweepsALightAcrossTheScreen(t *testing.T) {
 	a.p.BarBg = "\x1b[48;2;28;33;40m"
 	a.p.BodyBg = "\x1b[48;2;10;12;16m"
 	a.p.KeyBg = "\x1b[48;2;55;62;71m"
-	// band is the left-most column drawn on the brightest shade in the header bar.
+	a.p.Peak = "\x1b[38;2;168;200;255m"
+	// band is the left-most column drawn in the bright Cobalt shimmer peak on the Row 3 hairline.
 	band := func(lines []string) int {
-		first := -1
-		headerEnd := minInt(maxInt(1, state.bodyTop), len(lines))
-		for _, line := range lines[:headerEnd] {
-			for col, bg := range cellBackgrounds(line) {
-				if bg == "\x1b[48;2;55;62;71m" && (first < 0 || col < first) {
-					first = col
+		row := maxInt(0, minInt(len(lines)-1, state.bodyTop-1))
+		line := lines[row]
+		col := 0
+		lit := false
+		for len(line) > 0 {
+			if size := ansiPrefixLen(line); size > 0 {
+				code := line[:size]
+				switch code {
+				case "\x1b[0m", "\x1b[39m":
+					lit = false
+				case a.p.Blue, a.p.Peak:
+					lit = true
 				}
+				line = line[size:]
+				continue
 			}
+			r, size := utf8.DecodeRuneInString(line)
+			if lit && r == '━' {
+				return col
+			}
+			col += terminalRuneWidth(r)
+			line = line[size:]
 		}
-		return first
+		return -1
 	}
 	frame := func(d time.Duration) []string {
 		a.renderClock = func() time.Time { return poolNow.Add(d) }
@@ -369,10 +384,10 @@ func TestAManualRefreshSweepsALightAcrossTheScreen(t *testing.T) {
 	earlyFrame, laterFrame := frame(tuiRefreshSweep/4), frame(tuiRefreshSweep/2)
 	early, later := band(earlyFrame), band(laterFrame)
 	if early < 0 || later <= early {
-		t.Fatalf("the light should move right across the header: %d then %d", early, later)
+		t.Fatalf("the light should move right across the Row 3 hairline: %d then %d", early, later)
 	}
 	// Body rows stay untouched across consecutive refresh frames so tuiPaintDiff
-	// only repaints the header bar instead of flooding the PTY with every row.
+	// only repaints the header hairline instead of flooding the PTY with every row.
 	state.active = ""
 	f1 := frame(tuiRefreshSweep / 4)
 	f2 := frame(tuiRefreshSweep/4 + tuiFrameInterval)
@@ -391,7 +406,13 @@ func TestAManualRefreshSweepsALightAcrossTheScreen(t *testing.T) {
 }
 
 func TestTheActiveDotBreathesWhileIdle(t *testing.T) {
+	t.Setenv("AGY_SWAP_AMBIENT", "")
 	a, state := truecolorApp()
+	a.tuiLines(state, 98, 30)
+	if state.ambient {
+		t.Fatal("Horizon v7 default must stay 0fps idle without AGY_SWAP_AMBIENT=1")
+	}
+	t.Setenv("AGY_SWAP_AMBIENT", "1")
 	colours := map[string]bool{}
 	for d := time.Duration(0); d < tuiBreathPeriod; d += tuiBreathPeriod / 6 {
 		a.renderClock = func() time.Time { return poolNow.Add(d) }
@@ -401,7 +422,7 @@ func TestTheActiveDotBreathesWhileIdle(t *testing.T) {
 		colours[strings.TrimSuffix(mark, "●"+a.p.Reset)] = true
 	}
 	if len(colours) < 3 {
-		t.Fatalf("the dot does not breathe: %v", colours)
+		t.Fatalf("the dot does not breathe when opted in: %v", colours)
 	}
 	if !state.ambient {
 		t.Fatal("breathing needs frames")
@@ -430,12 +451,21 @@ func TestTheDialogButtonSlidesBetweenChoices(t *testing.T) {
 	}
 	buttons(0)
 	state.dialogKey("right")
-	mid := stripEscapes(buttons(tuiMotionSlide / 4))
-	if strings.Contains(mid, "[ Switch ]") || strings.Contains(mid, "[ Cancel ]") {
-		t.Fatalf("mid-slide a chip already sits on a button: %q", mid)
+	midLine := buttons(tuiMotionSlide / 4)
+	endLine := buttons(tuiMotionSlide * 2)
+	pillBg := tuiAsBackground(a.p.Blue)
+	cancelByte := strings.Index(stripEscapes(endLine), "Cancel")
+	if cancelByte < 0 {
+		t.Fatalf("missing Cancel button: %q", endLine)
 	}
-	if end := stripEscapes(buttons(tuiMotionSlide * 2)); !strings.Contains(end, "[ Cancel ]") {
-		t.Fatalf("settled row = %q", end)
+	cancelCol := utf8.RuneCountInString(stripEscapes(endLine)[:cancelByte])
+	midBgs := cellBackgrounds(midLine)
+	endBgs := cellBackgrounds(endLine)
+	if midBgs[cancelCol] == pillBg {
+		t.Fatalf("mid-slide pill already sits on Cancel: %q", midLine)
+	}
+	if endBgs[cancelCol] != pillBg {
+		t.Fatalf("settled row Cancel bg = %q, want Cobalt pill %q: %q", endBgs[cancelCol], pillBg, endLine)
 	}
 }
 

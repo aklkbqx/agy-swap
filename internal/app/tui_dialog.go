@@ -144,12 +144,26 @@ func (a *Application) tuiDialogLinesAt(d *tuiDialog, chosen float64) []string {
 		return append(lines, "", a.tuiSlidingButtons(d, chosen), " ")
 	}
 	buttons := make([]string, 0, len(d.Buttons))
+	colorButtons := a.p.Reset != "" && a.p.SelectBg != "" && a.p.Blue != ""
 	for i, button := range d.Buttons {
 		if i != d.Index {
-			buttons = append(buttons, a.p.Gray+"  "+button.Label+"  "+a.p.Reset)
+			if colorButtons {
+				buttons = append(buttons, a.p.SelectBg+a.p.secondary()+"  "+button.Label+"  "+a.p.Reset)
+			} else {
+				buttons = append(buttons, a.p.Gray+"  "+button.Label+"  "+a.p.Reset)
+			}
 			continue
 		}
-		color := a.p.Orange
+		if colorButtons {
+			color := a.p.Blue
+			if button.Danger {
+				color = a.p.Red
+			}
+			fg := tuiAsForeground(firstString(a.p.WellBg, firstString(a.p.BodyBg, "\x1b[48;5;232m")))
+			buttons = append(buttons, tuiAsBackground(color)+fg+a.p.Bold+"  "+button.Label+"  "+a.p.Reset)
+			continue
+		}
+		color := firstString(a.p.Blue, a.p.Orange)
 		if button.Danger {
 			color = a.p.Red
 		}
@@ -175,7 +189,7 @@ func (a *Application) tuiSlidingButtons(d *tuiDialog, chosen float64) string {
 	frac := chosen - float64(lo)
 	from := float64(starts[lo]) + float64(starts[hi]-starts[lo])*frac
 	to := from + float64(widths[lo]) + float64(widths[hi]-widths[lo])*frac
-	baseBg := a.p.BodyBg
+	baseBg := firstString(a.p.PanelBg, a.p.BodyBg)
 	truecolor := baseBg != "" && lerpColor(baseBg, a.p.SelectBg, 0.5) != a.p.SelectBg
 	return tintColumns(strings.Join(parts, "  "), func(c int) string {
 		if truecolor {

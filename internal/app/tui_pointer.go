@@ -42,6 +42,10 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 		if hit.kind != hitPalette {
 			hit, onTarget = tuiHit{}, false
 		}
+	case tuiLangPicker:
+		if hit.kind != hitLang {
+			hit, onTarget = tuiHit{}, false
+		}
 	case tuiForm, tuiSearch:
 		// Under text input modals, never leak footer chip clicks as keystrokes.
 		hit, onTarget = tuiHit{}, false
@@ -59,7 +63,9 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 	case "drag":
 		switch {
 		case *ptr.dragging:
-			if baseLeft, _, _, _, wide := state.wideSplitBounds(); wide {
+			if state.stacked() {
+				state.dragStackRule(row)
+			} else if baseLeft, _, _, _, wide := state.wideSplitBounds(); wide {
 				state.setSplit(x + 1 - 5 - baseLeft)
 			} else {
 				state.dragStackRule(row)
@@ -84,8 +90,8 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 	double := now.Sub(*ptr.lastTime) < 350*time.Millisecond && absInt(col-*ptr.lastCol) <= 2 && absInt(row-*ptr.lastRow) <= 1
 	*ptr.lastTime, *ptr.lastCol, *ptr.lastRow = now, col, row
 	if !onTarget {
-		// A click beside a dialog or the palette closes it, as Esc does.
-		if state.mode == tuiDialogOpen || state.mode == tuiPalette {
+		// A click beside a dialog, palette, or language switcher closes it, as Esc does.
+		if state.mode == tuiDialogOpen || state.mode == tuiPalette || state.mode == tuiLangPicker {
 			ptr.press("esc")
 		}
 		return false
@@ -109,9 +115,11 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 		}
 		// A click selects an account; a second click on it switches.
 		if strings.EqualFold(hit.key, state.selectedEmail) && double {
+			state.markSelectionTouched()
 			ptr.confirmSwitch()
 		} else {
 			state.selectedEmail = hit.key
+			state.markSelectionTouched()
 		}
 	case hitScrollbar:
 		sc := state.scrollState(hit.key)
@@ -139,6 +147,30 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 			ptr.press("enter")
 		}
 		return false
+	case hitLang:
+		if state.mode == tuiLangPicker {
+			state.selectLangAt(hit.index)
+			ptr.press("enter")
+		}
+		return false
+	case hitTab:
+		if state.mode == tuiBrowse {
+			switch hit.key {
+			case "dashboard":
+				ptr.press("g")
+			case "profiles":
+				ptr.press("p")
+			case "history":
+				ptr.press("h")
+			case "settings":
+				ptr.press("s")
+			case "doctor":
+				ptr.press("o")
+			case "backup":
+				ptr.press("b")
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -158,6 +190,9 @@ func (a *Application) tuiHover(state *tuiState, hit tuiHit, onTarget bool, ptr *
 		state.dialog.Index, changed = hit.index, true
 	case hit.kind == hitPalette && state.mode == tuiPalette && state.paletteIndex != hit.index:
 		state.paletteIndex, changed = hit.index, true
+	case hit.kind == hitLang && state.mode == tuiLangPicker && state.langIndex != hit.index:
+		state.selectLangAt(hit.index)
+		changed = true
 	}
 	if hit.kind != state.hover.kind || hit.key != state.hover.key || hit.index != state.hover.index {
 		state.hover, changed = hit, true

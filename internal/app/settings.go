@@ -116,7 +116,9 @@ type UIConfig struct {
 	SplitOffset int `json:"split_offset,omitempty"`
 	// StackOffset is how many rows the stacked dashboard's list grows (or
 	// shrinks, when negative) from its default height.
-	StackOffset int `json:"stack_offset,omitempty"`
+	StackOffset int    `json:"stack_offset,omitempty"`
+	Language    string `json:"language,omitempty"`
+	Motion      string `json:"motion,omitempty"`
 }
 
 func defaultIDEReloadMode() string {
@@ -137,7 +139,7 @@ func defaultSettings() AppSettings {
 		Notifications: NotificationConfig{Threshold: 20, CooldownSeconds: 1800},
 		History:       HistoryConfig{Enabled: true, RetentionDays: 30, MaxBytes: maxHistoryBytes},
 		Targets:       map[string]TargetConfig{},
-		UI:            UIConfig{},
+		UI:            UIConfig{Language: "en"},
 		Quota: QuotaConfig{
 			PollMode:              "safe",
 			ActiveMinGapSeconds:   60,
@@ -223,6 +225,13 @@ func normalizeSettings(s AppSettings) (AppSettings, error) {
 	}
 	if s.UI.StackOffset < -40 || s.UI.StackOffset > 40 {
 		s.UI.StackOffset = 0
+	}
+	s.UI.Language = normalizeTUILanguage(s.UI.Language)
+	switch strings.ToLower(strings.TrimSpace(s.UI.Motion)) {
+	case "subtle", "off":
+		s.UI.Motion = strings.ToLower(strings.TrimSpace(s.UI.Motion))
+	default:
+		s.UI.Motion = ""
 	}
 	if s.History.RetentionDays < 1 || s.History.RetentionDays > 3650 {
 		return AppSettings{}, errors.New("history retention_days must be between 1 and 3650")

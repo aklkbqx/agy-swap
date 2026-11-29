@@ -9,6 +9,18 @@ import (
 	"time"
 )
 
+func (a *Application) applyQuotaSettings(settings AppSettings) {
+	if a == nil || a.quota == nil {
+		return
+	}
+	if settings.Quota.MaxConcurrency >= 1 {
+		a.quota.maxConcurrency = settings.Quota.MaxConcurrency
+	}
+	if settings.Quota.ProjectMemoTTLHours >= 1 {
+		a.quota.projectMemoTTL = time.Duration(settings.Quota.ProjectMemoTTLHours) * time.Hour
+	}
+}
+
 func (a *Application) cmdList(ctx context.Context, args cliArgs) int {
 	accounts, err := a.store.Load(true)
 	if err != nil {
@@ -19,6 +31,9 @@ func (a *Application) cmdList(ctx context.Context, args cliArgs) int {
 		return 0
 	}
 	if args.refresh {
+		if settings, loadErr := a.loadSettings(); loadErr == nil {
+			a.applyQuotaSettings(settings)
+		}
 		for email, failure := range a.quota.Refresh(ctx, accounts, true, nil) {
 			fmt.Fprintf(a.Err, "Quota refresh failed for %s: %s\n", email, failure)
 		}
@@ -519,6 +534,9 @@ func (a *Application) cmdLimits(ctx context.Context, args cliArgs) int {
 	}
 	var failures map[string]string
 	if accounts.Len() > 0 {
+		if settings, loadErr := a.loadSettings(); loadErr == nil {
+			a.applyQuotaSettings(settings)
+		}
 		failures = a.quota.Refresh(ctx, accounts, args.refresh, nil)
 	}
 	code := a.renderAccountList(ctx, accounts, args)

@@ -61,9 +61,15 @@ func syncAutoSwapMarker(configDir string, enabled bool) {
 		return
 	}
 	if enabled {
+		if info, err := os.Stat(marker); err == nil && !info.IsDir() && info.Size() > 0 {
+			return
+		}
 		if ensurePrivateDir(filepath.Dir(marker)) == nil {
 			_ = atomicWrite(marker, []byte("1\n"), 0o600)
 		}
+		return
+	}
+	if _, err := os.Stat(marker); errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	_ = os.Remove(marker)

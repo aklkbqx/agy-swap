@@ -1,12 +1,16 @@
 # Changelog
 
-## Unreleased
+## 2.28.0
 
 ### Changes
 
+- Redesign the interactive terminal dashboard into a vertical Obsidian console capped at 112 columns: pair an active session relay strip and multi-pool telemetry bay featuring slim numerals and continuous line meters above a single-line tabular account ledger, with a compact layout for narrower panes and full ASCII fallbacks.
+- Add a live five-language interface switcher (`L` for English, Thai, Japanese, Korean, and Simplified Chinese) stored in settings (`ui.language`) alongside `M` motion control (`ui.motion`), keeping idle terminals at zero frames per second by default and animating only the header rule during manual quota refreshes.
+- Expand the Doctor view into a two-column health and interface reference screen and include language and motion actions directly inside the Ctrl-K command palette.
 - Upgrade supervised CLI handoff briefs (`clean-summary`): read `transcript_full.jsonl` when present, match each terminal's conversation ID from its own supervised log file first, allocate the configurable `auto_swap.handoff_max_bytes` budget (default 16 KB, up to 64 KB) across latest user requests, live step checklists, active plans, post-checkpoint edits and commands, checkpoint digests, and workspace git diffs, stage recent user uploads and plan artifacts privately with `0600` permissions and redaction, ignore startup experiment-polling noise, and resume active work directly on relaunch (#115).
 - Speed up supervised auto-swap transitions and surface live status: poll supervised process logs every 100 ms, escalate child termination 350 ms after store-flush and stream-stop markers appear (with a 2 s hard cap), prepare handoff briefs in parallel with candidate selection, skip blocking session reconciliation on immediate swaps, extend configurable cooldown waiting up to `auto_swap.max_wait_seconds` (default 2 hours), show Antigravity-styled operator transition output with live countdowns (`NO_COLOR` and `AGY_SWAP_REDUCED_MOTION` compatible), and add `agy-swap auto-swap sessions` plus enriched `auto-swap status` (#115).
 - Improve multi-terminal reliability and log hygiene: stop lagging terminals from tripping the rapid-429 circuit breaker against a newly switched account, exclude the exhausted source account during fallback selection, record `LastSwapAt` upon swap completion, pass `agy conversations` through the managed wrapper with automatic wrapper upgrades, and prune or skip expired dead `cli-swap-*.log` files (#115).
+- Website update: synchronize release metadata and terminal story frames for v2.28.0.
 
 ## 2.27.0
 

@@ -43,32 +43,40 @@ type tuiLayoutPlan struct {
 	scale, gap, thick int
 }
 
-// tuiHeaderAirMinHeight is the window height from which the header gets a
-// blank row between the logo and the active account line. From 32 rows the
-// body still has the 22 rows the richest layout asks for; shorter windows
-// keep that row for the list.
+// tuiHeaderAirMinHeight is the window height from which tall breathing rows
+// are added at the top of the masthead and bottom of the footer.
 const tuiHeaderAirMinHeight = 32
 
-// tuiChromeRows is what the header and footer bars take: the header's padding,
-// logo and active line, the body's leading blank row, and the footer's
-// padding, status line and keys.
-const tuiChromeRows = 9
-
-// tuiPlanChromeRows is the chrome the layout plan is measured against. Plans
-// stay tied to the window height they always had; when the padded bars leave a
-// row less, tuiFitPlan gives up detail instead of overflowing.
+// tuiPlanChromeRows matches the standard 8-row chrome budget for layout plan sizing.
 const tuiPlanChromeRows = 8
 
-func tuiHeaderAir(height int) bool { return height >= tuiHeaderAirMinHeight }
-
-// tuiBodyRowsFor is the rows left for the body once the header, status line,
-// footer and rules are taken out. It matches newTUIGeometry.
-func tuiBodyRowsFor(height int) int {
-	chrome := tuiChromeRows
-	if tuiHeaderAir(height) {
-		chrome++
+// tuiMastheadRows is the number of rows the masthead + its bottom hairline use.
+func tuiMastheadRows(frameWidth, frameHeight int) int {
+	if frameWidth < 48 || frameHeight < 16 {
+		return 2 // 1 compact content row + 1 hairline
 	}
-	return maxInt(1, height-chrome)
+	if frameHeight >= tuiHeaderAirMinHeight {
+		return 4 // 1 top pad + 2 masthead rows + 1 hairline
+	}
+	return 3 // 2 masthead rows + 1 hairline
+}
+
+// tuiFooterTotalRows is the number of rows the footer rule + status + keycaps use.
+func tuiFooterTotalRows(frameHeight int) int {
+	if frameHeight >= tuiHeaderAirMinHeight {
+		return 4 // 1 hairline + 1 statusline + 1 keycaps + 1 bottom pad
+	}
+	return 3 // 1 hairline + 1 statusline + 1 keycaps
+}
+
+// tuiBodyRowsForWidth is the rows left for the body once the masthead and footer are subtracted.
+func tuiBodyRowsForWidth(frameWidth, frameHeight int) int {
+	return maxInt(1, frameHeight-tuiMastheadRows(frameWidth, frameHeight)-tuiFooterTotalRows(frameHeight))
+}
+
+// tuiBodyRowsFor is the rows left for the body for standard wide screens.
+func tuiBodyRowsFor(height int) int {
+	return tuiBodyRowsForWidth(tuiMaxFrameWidth, height)
 }
 
 func tuiLayoutPlanFor(width, height int) tuiLayoutPlan {

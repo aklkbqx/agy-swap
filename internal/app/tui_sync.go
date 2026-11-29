@@ -141,6 +141,51 @@ func (w *tuiActivity) markRead(now time.Time) {
 	w.read = now
 }
 
+// startupRefreshNeededFor reports whether email needs an initial passive
+// refresh when opening the TUI under safe polling.
+func (s *tuiState) startupRefreshNeededFor(email string, now time.Time) bool {
+	if s == nil || s.accounts == nil || email == "" {
+		return false
+	}
+	account, ok := s.accounts.ByEmail[email]
+	if !ok {
+		return false
+	}
+	if getString(account, "token_data") == "" && getString(account, "secret_ref") == "" {
+		return false
+	}
+	if _, ineligible := accountEligibility(account); ineligible {
+		return false
+	}
+	age, hasSnap := quotaAge(account, now)
+	if !hasSnap {
+		return true
+	}
+	if strings.EqualFold(email, s.active) {
+		return age >= quotaCache-quotaDueSlack
+	}
+	return !quotaDueAtForMode(account, false, time.Time{}, time.Time{}, "safe").After(now)
+}
+
+// startupRefreshEmails selects accounts due on TUI launch. Non-safe modes
+// return nil (full stale-cache pass); safe mode returns an explicit slice
+// excluding healthy idle accounts so opening the TUI does not poll them.
+func (s *tuiState) startupRefreshEmails(now time.Time, mode string) []string {
+	if mode != "safe" {
+		return nil
+	}
+	due := make([]string, 0, 2)
+	if s == nil || s.accounts == nil {
+		return due
+	}
+	for _, email := range s.accounts.Order {
+		if s.startupRefreshNeededFor(email, now) {
+			due = append(due, email)
+		}
+	}
+	return due
+}
+
 // dueEmails are the accounts whose quota should be read now (live mode default
 // for backward compatibility with direct unit tests).
 func (s *tuiState) dueEmails(now time.Time, tried map[string]time.Time, backoff func(email string) time.Time, activity bool) []string {

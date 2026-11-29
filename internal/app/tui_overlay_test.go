@@ -77,7 +77,7 @@ func TestOverlayVisibleKeepsSurroundingColumns(t *testing.T) {
 func TestTheHeaderIsABarWithoutCorners(t *testing.T) {
 	app := &Application{p: makePalette(false)}
 	lines := app.tuiHeaderLines("AGY SWAP", "v2.9.1", 80)
-	if strings.ContainsAny(lines[0], "╭╮") || visibleWidth(lines[0]) != 82 || !strings.Contains(lines[1], "agy") {
+	if strings.ContainsAny(lines[0], "╭╮") || visibleWidth(lines[0]) != 82 || !strings.Contains(lines[0], "agy") {
 		t.Errorf("header = %q", lines)
 	}
 }

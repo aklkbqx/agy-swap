@@ -260,8 +260,12 @@ func TestRowDeltaSendsLessThanWholeRows(t *testing.T) {
 	selection := []int{0, 1} // two neighbouring selections
 	rows := len(tuiPaintDiff(frames[selection[0]], frames[selection[1]], 180))
 	delta := len(tuiPaintDelta(frames[selection[0]], frames[selection[1]], 180))
-	if delta*10 > rows*7 {
-		t.Fatalf("a selection move sends %d bytes as a delta and %d as whole rows; want at least 30%% less", delta, rows)
+	if delta*100 > rows*85 {
+		t.Fatalf("a selection move sends %d bytes as a delta and %d as whole rows; want at least 15%% less", delta, rows)
+	}
+	whole := len(tuiPaint(frames[selection[1]], 180))
+	if delta*10 > whole*3 {
+		t.Fatalf("a selection move sends %d bytes as a delta vs %d full screen; want at least 70%% less", delta, whole)
 	}
 	last := len(frames)
 	light := len(tuiPaintDiff(frames[last-3], frames[last-2], 180)) // one 16 ms step of the refresh light

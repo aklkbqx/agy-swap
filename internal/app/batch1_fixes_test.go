@@ -154,7 +154,7 @@ func TestTUIPoolWideBodyScrollsDetailPaneWhenOverflowing(t *testing.T) {
 	accounts.Set(email, acc)
 	state := newTUIState(accounts, "")
 	state.selectedEmail = email
-	g := newTUIGeometry(100, 15) // wide split layout, tight height (bodyRows=6) so 3-pool detail overflows
+	g := newTUIGeometry(100, 12) // wide split layout, tight height (bodyRows=7) so 3-pool detail overflows
 	plan := tuiLayoutPlanFor(g.frameWidth+tuiRails, g.frameHeight)
 
 	topLines := a.tuiPoolWideBody(state, g, plan)

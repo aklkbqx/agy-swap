@@ -32,11 +32,11 @@ func TestPoolPanelWithFiveRowDigitsMatchesTheDesign(t *testing.T) {
 		"% of the weekly limit left",
 		"",
 		spread("Weekly", "9%"),
-		renderMeter(meterHalf, 0.09, 34, "", "", ""),
+		renderMeter(meterLine, 0.09, 34, "", "", ""),
 		"resets in 2d 6h 0m",
 		"",
 		spread("5-hour", "40%"),
-		renderMeter(meterHalf, 0.4, 34, "", "", ""),
+		renderMeter(meterLine, 0.4, 34, "", "", ""),
 		"resets in 2h 5m",
 		"",
 		"still usable",
@@ -105,11 +105,11 @@ func TestInlinePoolLinesPutTheDigitsBesideTheBars(t *testing.T) {
 
 func TestTheInlineDigitsShowAtTheCommonWindowSizes(t *testing.T) {
 	a, state := overviewState()
-	digits := bigNumber("43", 3)[0]
+	digits := slimNumber("43")[0]
 	for _, size := range [][2]int{{100, 30}, {100, 28}, {120, 30}} {
 		text := strings.Join(a.tuiLines(state, size[0]-2, size[1]), "\n")
 		if !strings.Contains(text, digits) {
-			t.Fatalf("%dx%d: no digits beside the bars:\n%s", size[0], size[1], text)
+			t.Fatalf("%dx%d: no slim digits beside the bars:\n%s", size[0], size[1], text)
 		}
 	}
 }

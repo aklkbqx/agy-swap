@@ -18,18 +18,13 @@ func TestAModalDimsEverythingBehindItButItsOwnBoxAndTheKeyHints(t *testing.T) {
 	state.active = "alpha@example.invalid"
 	state.beginSwitchConfirm()
 	lines := a.tuiLines(state, 98, 30)
-	footer := lines[len(lines)-3:]
+	footer := lines[len(lines)-2:]
 	if !strings.Contains(strings.Join(footer, ""), "Choose") || strings.Contains(strings.Join(footer, ""), testBackdrop) {
 		t.Fatalf("the key hints must stay readable: %q", footer)
 	}
-	// Dialog rows carry the dialog's blue frame; every other row is backdrop.
+	// Dialog rows carry the dialog's blue frame; every other dimmed row is backdrop.
 	dimmed, boxed := 0, 0
-	for _, line := range lines[1 : len(lines)-5] {
-		// Behind a modal the side rails are plain blank columns.
-		if !strings.HasPrefix(line, " ") || !strings.HasSuffix(line, " ") {
-			t.Fatalf("a rail behind the modal keeps its colour: %q", line)
-		}
-		line = line[1 : len(line)-1]
+	for _, line := range lines[:len(lines)-3] {
 		if strings.Contains(line, "\x1b[34m") {
 			boxed++
 			before, _, _ := strings.Cut(line, "\x1b[34m")

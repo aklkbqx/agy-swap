@@ -336,6 +336,11 @@ func rememberTokenExpiry(account Account, token string) {
 	} else {
 		delete(account, "refresh_hash")
 	}
+	if access := tokenAccessToken(token); access != "" {
+		account["access_hash"] = hashToken(access)
+	} else {
+		delete(account, "access_hash")
+	}
 	inner := tokenObject(decodeToken(token))
 	if inner == nil {
 		delete(account, "access_expires_at")
@@ -452,8 +457,8 @@ func deleteReplacedSecretsWithVault(ctx context.Context, vault AccountVault, ref
 }
 
 func captureSecretFields(account Account) map[string]any {
-	saved := make(map[string]any, 5)
-	for _, key := range []string{"secret_ref", "token_hash", "refresh_hash", "token_data", "access_expires_at"} {
+	saved := make(map[string]any, 6)
+	for _, key := range []string{"secret_ref", "token_hash", "refresh_hash", "access_hash", "token_data", "access_expires_at"} {
 		if value, ok := account[key]; ok {
 			saved[key] = value
 		}
@@ -462,7 +467,7 @@ func captureSecretFields(account Account) map[string]any {
 }
 
 func restoreSecretFields(account Account, saved map[string]any) {
-	for _, key := range []string{"secret_ref", "token_hash", "refresh_hash", "token_data", "access_expires_at"} {
+	for _, key := range []string{"secret_ref", "token_hash", "refresh_hash", "access_hash", "token_data", "access_expires_at"} {
 		if value, ok := saved[key]; ok {
 			account[key] = value
 			continue

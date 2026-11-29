@@ -14,9 +14,8 @@ const (
 	meterLine                     // a heavy line over a light rail
 )
 
-// The dashboard draws half-height bars: full-height blocks touch from row to
-// row in a terminal and read as a wall, half-height ones keep a visible rail.
-var tuiMeterStyle = meterHalf
+// Horizon v7 draws thin continuous line rails (`━╸─`) with TrueColor tip blending.
+var tuiMeterStyle = meterLine
 
 // renderMeter draws fraction (0..1) in width cells in the chosen style. Blocks
 // keep the eighth-step precision of renderFractionalBar; the thinner styles

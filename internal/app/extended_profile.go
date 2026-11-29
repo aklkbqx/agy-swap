@@ -162,6 +162,18 @@ func setConfigValue(settings *AppSettings, key, value string) error {
 			return err
 		}
 		settings.UI.SplitOffset = parsed
+	case "ui.language", "language":
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if !oneOf(trimmed, "en", "th", "ja", "ko", "zh") {
+			return errors.New("ui.language must be en, th, ja, ko, or zh")
+		}
+		settings.UI.Language = trimmed
+	case "ui.motion", "motion":
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if !oneOf(trimmed, "subtle", "off") {
+			return errors.New("ui.motion must be subtle or off")
+		}
+		settings.UI.Motion = trimmed
 	case "quota.poll_mode":
 		if !oneOf(value, "safe", "balanced", "live") {
 			return errors.New("quota.poll_mode must be safe, balanced, or live")
