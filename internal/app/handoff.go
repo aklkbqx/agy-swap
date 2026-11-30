@@ -1423,13 +1423,17 @@ func buildHandoffRelaunchArgs(origArgs []string, handoffMode, handoffFile, convI
 
 // buildHandoffRelaunchArgsForState builds the relaunch arguments with an explicit
 // continuation or readiness directive based on whether activeWork was interrupted.
-func buildHandoffRelaunchArgsForState(origArgs []string, handoffMode, handoffFile, convID string, activeWork bool) []string {
+// lead says why the previous session ended; empty means a quota swap.
+func buildHandoffRelaunchArgsForState(origArgs []string, handoffMode, handoffFile, convID string, activeWork bool, lead string) []string {
+	if strings.TrimSpace(lead) == "" {
+		lead = "Session auto-swapped due to quota."
+	}
 	prompt := ""
 	if strings.TrimSpace(handoffFile) != "" {
 		if activeWork {
-			prompt = fmt.Sprintf("Session auto-swapped due to quota. Read %s immediately and continue the in-progress task without re-asking or redoing completed steps.", handoffFile)
+			prompt = fmt.Sprintf("%s Read %s immediately and continue the in-progress task without re-asking or redoing completed steps.", lead, handoffFile)
 		} else {
-			prompt = fmt.Sprintf("Session auto-swapped due to quota. Read %s to load context; if a user request is unanswered, answer it, otherwise confirm readiness in one line and wait.", handoffFile)
+			prompt = fmt.Sprintf("%s Read %s to load context; if a user request is unanswered, answer it, otherwise confirm readiness in one line and wait.", lead, handoffFile)
 		}
 	}
 	return buildHandoffRelaunchArgsWithPrompt(origArgs, handoffMode, handoffFile, convID, prompt)
@@ -1462,27 +1466,6 @@ func isQuotaExhaustedOutputLine(line string) bool {
 		"quota exceeded",
 		"rate limit exceeded",
 		"exhausted your capacity",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// isAuthExpiredOutputLine detects permanent auth/token failure signals in `agy`
-// output/logs while ignoring transient upstream or network errors.
-func isAuthExpiredOutputLine(line string) bool {
-	lower := strings.ToLower(strings.TrimSpace(line))
-	if lower == "" || isTransientUpstreamLine(lower) {
-		return false
-	}
-	for _, marker := range []string{
-		"http 401",
-		"unauthenticated",
-		"invalid_grant",
-		"token expired",
-		"expired=true",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

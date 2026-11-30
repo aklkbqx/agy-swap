@@ -41,6 +41,60 @@ func (a *Application) cmdList(ctx context.Context, args cliArgs) int {
 	return a.renderAccountList(ctx, accounts, args)
 }
 
+func (a *Application) cliTierGroupHeader(group accountTierGroup, count int) string {
+	ruleFg := firstString(a.p.Track, a.p.Gray)
+	labelFg := a.p.muted()
+	if group.Paid {
+		labelFg = a.p.Bold + a.p.secondary()
+	}
+	label := fmt.Sprintf("%s (%d)", group.CLILabel, count)
+	prefix := ruleFg + "── " + a.p.Reset + labelFg + label + a.p.Reset + " " + ruleFg
+	dashCount := maxInt(3, 65-visibleWidth(prefix))
+	return prefix + strings.Repeat("─", dashCount) + a.p.Reset
+}
+
+func (a *Application) renderAccountListEntry(account Account, slot int, email, active string, args cliArgs, now time.Time) {
+	isActive := strings.EqualFold(active, email)
+	marker := a.p.Gray + "○" + a.p.Reset
+	activeLabel := ""
+	if isActive {
+		marker = a.p.Green + "●" + a.p.Reset
+		activeLabel = " " + a.p.Green + "(Active)" + a.p.Reset
+	}
+	fmt.Fprintf(a.Out, " %s [%d] %s %s%s%s %s<%s>%s%s\n", marker, slot, avatar(getString(account, "name"), email, a.color), a.p.Bold, getString(account, "name"), a.p.Reset, a.p.Gray, email, a.p.Reset, activeLabel)
+	fmt.Fprintf(a.Out, "       ↳ Status: %s\n", accountStatus(account, a.p, now))
+	_, verify := accountEligibility(account)
+	if !verify && len(quotaGroups(account)) > 0 {
+		for _, rg := range quotaGroups(account) {
+			group := getMap(rg)
+			fmt.Fprintf(a.Out, "       ↳ %s\n", getString(group, "name"))
+			for _, rb := range getSlice(group["buckets"]) {
+				bucket := getMap(rb)
+				fmt.Fprintf(a.Out, "          %-6s: %s\n", quotaBucketLabel(bucket), formatQuotaBar(bucket, a.p, now, 12))
+			}
+		}
+	} else if !verify {
+		for _, limit := range activeLimits(account, now) {
+			if bar := formatCooldownBar(limit.Limit, a.p, now, 12); bar != "" {
+				fmt.Fprintf(a.Out, "       ↳ %s: %s · resets in %s\n", getString(limit.Limit, "model"), bar, formatDuration(limit.Remaining.Seconds()))
+			}
+		}
+	}
+	if args.verbose {
+		if age, ok := quotaAge(account, now); ok {
+			fmt.Fprintf(a.Out, "       ↳ Google quota synced %s ago\n", formatDuration(age.Seconds()))
+		}
+		for _, limit := range activeLimits(account, now) {
+			observed, _ := parseUTC(getString(limit.Limit, "observed_at"))
+			source := "manual"
+			if getString(limit.Limit, "source") != "manual" {
+				source = "local log " + firstString(limit.Limit["source_file"], "(unknown file)")
+			}
+			fmt.Fprintf(a.Out, "       ↳ %s: observed %s · source %s\n", getString(limit.Limit, "model"), observed.Format("2006-01-02 15:04:05 UTC"), source)
+		}
+	}
+}
+
 func (a *Application) renderAccountList(ctx context.Context, accounts *Accounts, args cliArgs) int {
 	if accounts.Len() == 0 {
 		fmt.Fprintf(a.Out, "%sNo accounts added yet. Run 'agy-swap add' to save a Google account.%s\n", a.p.Gray, a.p.Reset)
@@ -50,8 +104,9 @@ func (a *Application) renderAccountList(ctx context.Context, accounts *Accounts,
 	active := a.activeEmail(ctx, accounts, current)
 	now := a.renderTime()
 	fmt.Fprintf(a.Out, "\n%sMANAGED ACCOUNTS%s\n%s%s%s\n", a.p.Bold, a.p.Reset, a.p.Gray, strings.Repeat("─", 65), a.p.Reset)
+	emails := orderedAccountEmails(accounts)
 	hasQuota, hasLimits := false, false
-	for _, email := range accounts.Order {
+	for _, email := range emails {
 		account := accounts.ByEmail[email]
 		hasQuota = hasQuota || len(quotaGroups(account)) > 0
 		hasLimits = hasLimits || len(activeLimits(account, now)) > 0
@@ -61,46 +116,16 @@ func (a *Application) renderAccountList(ctx context.Context, accounts *Accounts,
 	} else if hasLimits {
 		fmt.Fprintf(a.Out, "%sGoogle usage unavailable; cooldown bars below come from recent local errors.%s\n", a.p.Gray, a.p.Reset)
 	}
-	for i, email := range accounts.Order {
-		account := accounts.ByEmail[email]
-		isActive := strings.EqualFold(active, email)
-		marker := a.p.Gray + "○" + a.p.Reset
-		activeLabel := ""
-		if isActive {
-			marker = a.p.Green + "●" + a.p.Reset
-			activeLabel = " " + a.p.Green + "(Active)" + a.p.Reset
+	sections := groupAccountEmailsByTier(accounts, emails)
+	showGroups := shouldShowTierGroupHeaders(sections)
+	slot := 0
+	for _, sec := range sections {
+		if showGroups {
+			fmt.Fprintf(a.Out, "%s\n", a.cliTierGroupHeader(sec.Group, len(sec.Emails)))
 		}
-		fmt.Fprintf(a.Out, " %s [%d] %s %s%s%s %s<%s>%s%s\n", marker, i+1, avatar(getString(account, "name"), email, a.color), a.p.Bold, getString(account, "name"), a.p.Reset, a.p.Gray, email, a.p.Reset, activeLabel)
-		fmt.Fprintf(a.Out, "       ↳ Status: %s\n", accountStatus(account, a.p, now))
-		_, verify := accountEligibility(account)
-		if !verify && len(quotaGroups(account)) > 0 {
-			for _, rg := range quotaGroups(account) {
-				group := getMap(rg)
-				fmt.Fprintf(a.Out, "       ↳ %s\n", getString(group, "name"))
-				for _, rb := range getSlice(group["buckets"]) {
-					bucket := getMap(rb)
-					fmt.Fprintf(a.Out, "          %-6s: %s\n", quotaBucketLabel(bucket), formatQuotaBar(bucket, a.p, now, 12))
-				}
-			}
-		} else if !verify {
-			for _, limit := range activeLimits(account, now) {
-				if bar := formatCooldownBar(limit.Limit, a.p, now, 12); bar != "" {
-					fmt.Fprintf(a.Out, "       ↳ %s: %s · resets in %s\n", getString(limit.Limit, "model"), bar, formatDuration(limit.Remaining.Seconds()))
-				}
-			}
-		}
-		if args.verbose {
-			if age, ok := quotaAge(account, now); ok {
-				fmt.Fprintf(a.Out, "       ↳ Google quota synced %s ago\n", formatDuration(age.Seconds()))
-			}
-			for _, limit := range activeLimits(account, now) {
-				observed, _ := parseUTC(getString(limit.Limit, "observed_at"))
-				source := "manual"
-				if getString(limit.Limit, "source") != "manual" {
-					source = "local log " + firstString(limit.Limit["source_file"], "(unknown file)")
-				}
-				fmt.Fprintf(a.Out, "       ↳ %s: observed %s · source %s\n", getString(limit.Limit, "model"), observed.Format("2006-01-02 15:04:05 UTC"), source)
-			}
+		for _, email := range sec.Emails {
+			slot++
+			a.renderAccountListEntry(accounts.ByEmail[email], slot, email, active, args, now)
 		}
 	}
 	fmt.Fprintf(a.Out, "%s%s%s\n\n", a.p.Gray, strings.Repeat("─", 65), a.p.Reset)
@@ -236,8 +261,9 @@ func resolveTarget(target string, accounts *Accounts) (string, error) {
 		return "", nil
 	}
 	if number, err := strconv.Atoi(target); err == nil {
-		if number >= 1 && number <= accounts.Len() {
-			return accounts.Order[number-1], nil
+		emails := orderedAccountEmails(accounts)
+		if number >= 1 && number <= len(emails) {
+			return emails[number-1], nil
 		}
 		return "", nil
 	}

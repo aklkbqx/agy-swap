@@ -172,23 +172,35 @@ func (c *tuiController) toggleTier() {
 		c.state.message, c.state.messageType = "Account changed outside TUI; refresh and try again", "error"
 		return
 	}
+	var msg string
 	if getMap(account["quota_snapshot"]) != nil {
-		c.state.message, c.state.messageType = "Tier is synced from Google", "info"
-		return
-	}
-	plan := "Pro"
-	if getString(account, "tier_source") == "manual" && getString(account, "plan") == "Pro" {
-		plan = "Free"
-	} else if getString(account, "tier_source") == "manual" && getString(account, "plan") == "Free" {
-		plan = ""
-	}
-	if plan == "" {
-		delete(account, "plan")
-		delete(account, "tier")
-		delete(account, "tier_source")
-		delete(account, "is_pro")
+		nextOverride, statusMsg, changed := cyclePaidOverride(account)
+		if !changed {
+			c.state.message, c.state.messageType = statusMsg, "info"
+			return
+		}
+		if nextOverride == "" {
+			delete(account, "paid_override")
+		} else {
+			account["paid_override"] = nextOverride
+		}
+		msg = statusMsg
 	} else {
-		account["plan"], account["tier"], account["tier_source"], account["is_pro"] = plan, plan, "manual", plan == "Pro"
+		plan := "Pro"
+		if getString(account, "tier_source") == "manual" && getString(account, "plan") == "Pro" {
+			plan = "Free"
+		} else if getString(account, "tier_source") == "manual" && getString(account, "plan") == "Free" {
+			plan = ""
+		}
+		if plan == "" {
+			delete(account, "plan")
+			delete(account, "tier")
+			delete(account, "tier_source")
+			delete(account, "is_pro")
+		} else {
+			account["plan"], account["tier"], account["tier_source"], account["is_pro"] = plan, plan, "manual", plan == "Pro"
+		}
+		msg = "Set tier for " + email + " to " + firstString(plan, "Unknown")
 	}
 	if saveErr := c.app.store.Save(fresh); saveErr != nil {
 		c.state.message, c.state.messageType = saveErr.Error(), "error"
@@ -198,7 +210,7 @@ func (c *tuiController) toggleTier() {
 		c.accountsChanged()
 	}
 	c.state.setAccountsKeepingVaultCache(fresh)
-	c.state.message, c.state.messageType = "Set tier for "+email+" to "+firstString(plan, "Unknown"), "success"
+	c.state.message, c.state.messageType = msg, "success"
 	c.state.beginAnimation("success", 360*time.Millisecond)
 }
 
@@ -464,424 +476,4 @@ func (c *tuiController) runAction(id string) {
 		c.state.quitRequested = true
 		c.finish()
 	}
-}
-
-func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool {
-	state := c.state
-	a := c.app
-	outFile := c.outFile
-
-	state.keyFlash, state.keyFlashAt = key, time.Now()
-	if state.mode == tuiSearch {
-		c.searchKey(rawKey)
-		a.renderTUI(state, outFile)
-		return false
-	}
-	if state.mode == tuiDialogOpen {
-		subject := ""
-		if state.dialog != nil {
-			subject = state.dialog.Subject
-		}
-		kind, action, done := state.dialogKey(key)
-		switch {
-		case !done || kind == "help":
-		case action != "confirm":
-			state.message, state.messageType = "Canceled", "info"
-		default:
-			switch kind {
-			case "profile-remove":
-				if name := subject; name != "" {
-					settings, loadErr := a.loadSettings()
-					if loadErr != nil {
-						state.message, state.messageType = loadErr.Error(), "error"
-					} else {
-						delete(settings.Profiles, name)
-						pruned := settings.Bindings[:0]
-						for _, binding := range settings.Bindings {
-							if binding.Profile != name {
-								pruned = append(pruned, binding)
-							}
-						}
-						settings.Bindings = pruned
-						if saveErr := a.store.SaveSettings(settings); saveErr != nil {
-							state.message, state.messageType = saveErr.Error(), "error"
-						} else {
-							state.message, state.messageType = "Removed profile "+name, "success"
-							a.beginTUIView(state, tuiViewProfiles)
-						}
-					}
-				}
-			case "history-clear":
-				if err := a.clearHistory(); err != nil {
-					state.message, state.messageType = err.Error(), "error"
-				} else {
-					state.history = nil
-					state.historyIndex = 0
-					state.message, state.messageType = "History cleared", "success"
-				}
-			case "settings-reset":
-				if saveErr := a.store.SaveSettings(defaultSettings()); saveErr != nil {
-					state.message, state.messageType = saveErr.Error(), "error"
-				} else {
-					state.splitOffset, state.stackOffset = 0, 0
-					state.message, state.messageType = "Settings reset", "success"
-					a.beginTUIView(state, tuiViewSettings)
-				}
-			case "update":
-				if runtime.GOOS == "windows" {
-					if code := c.suspend(func() int { return a.cmdUpdate(c.ctx(), cliArgs{}) }); code == 0 {
-						state.quitRequested = true
-						c.finish()
-						return true
-					}
-				} else {
-					c.runSuspendedOutput(func() int { return a.cmdUpdate(c.ctx(), cliArgs{}) })
-				}
-			case "logout":
-				c.runSuspendedOutput(func() int { return a.cmdLogout(c.ctx()) })
-			case "switch":
-				c.performSwitch()
-			case "delete":
-				c.performDelete(subject)
-			}
-		}
-		a.renderTUI(state, outFile)
-		armFrame()
-		return false
-	}
-	if state.mode == tuiPalette {
-		switch key {
-		case "esc", "ctrl-c":
-			state.mode = tuiBrowse
-		case "up", "k":
-			state.movePalette(-1)
-		case "down", "j":
-			state.movePalette(1)
-		case "page-up":
-			state.movePalette(-5)
-		case "page-down":
-			state.movePalette(5)
-		case "backspace":
-			if len(state.paletteQuery) > 0 {
-				state.paletteQuery = removeLastRune(state.paletteQuery)
-				state.paletteIndex = 0
-			}
-		case "enter":
-			if action, ok := state.selectedPaletteAction(); ok {
-				state.mode = tuiBrowse
-				c.runAction(action.ID)
-				if state.quitRequested {
-					return true
-				}
-			}
-		default:
-			if printableKey(key) {
-				state.paletteQuery += key
-				state.paletteIndex = 0
-			}
-		}
-		a.renderTUI(state, outFile)
-		return false
-	}
-	if state.mode == tuiLangPicker {
-		switch key {
-		case "esc", "ctrl-c":
-			state.cancelLangPicker()
-		case "up", "k":
-			state.moveLang(-1)
-		case "down", "j":
-			state.moveLang(1)
-		case "enter":
-			c.commitTUILanguage()
-		default:
-			if len(key) == 1 && key[0] >= '1' && key[0] <= '5' {
-				state.selectLangAt(int(key[0] - '1'))
-			}
-		}
-		a.renderTUI(state, outFile)
-		armFrame()
-		return false
-	}
-	if state.mode == tuiForm {
-		submit, cancel := state.formKey(rawKey)
-		if cancel {
-			previous := tuiViewDashboard
-			if state.form != nil {
-				previous = state.form.PreviousView
-			}
-			state.form, state.mode = nil, tuiBrowse
-			state.message, state.messageType = "Edit canceled", "info"
-			state.view = previous
-		} else if submit {
-			c.submitForm()
-		}
-		a.renderTUI(state, outFile)
-		armFrame()
-		return false
-	}
-
-	// Uppercase 'L' and 'M' trigger Display Language & Motion controls without
-	// colliding with lowercase 'l' (Logout) or 'm' (Vault Migrate).
-	switch rawKey {
-	case "L":
-		state.keyFlash = "L"
-		state.beginLangPicker()
-		a.renderTUI(state, outFile)
-		armFrame()
-		return false
-	case "M":
-		state.keyFlash = "M"
-		c.toggleTUIMotion()
-		a.renderTUI(state, outFile)
-		armFrame()
-		return false
-	}
-
-	switch key {
-	case "q", "ctrl-c", "ctrl-d":
-		c.finish()
-		return true
-	case "esc":
-		if state.view != tuiViewDashboard {
-			c.setView(tuiViewDashboard)
-			break
-		}
-		c.finish()
-		return true
-	case "ctrl-k", ":":
-		state.beginPalette()
-	case "?":
-		c.openHelp()
-	case "/":
-		state.beginSearch()
-	case "up", "k":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(-1)
-		case tuiViewHistory:
-			state.moveHistory(-1)
-		case tuiViewDashboard:
-			state.move(-1)
-		}
-	case "down", "j":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(1)
-		case tuiViewHistory:
-			state.moveHistory(1)
-		case tuiViewDashboard:
-			state.move(1)
-		}
-	case "page-up":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(-5)
-		case tuiViewHistory:
-			state.moveHistory(-5)
-		default:
-			state.move(-maxInt(1, len(state.visibleEmails())/2))
-		}
-	case "page-down":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(5)
-		case tuiViewHistory:
-			state.moveHistory(5)
-		default:
-			state.move(maxInt(1, len(state.visibleEmails())/2))
-		}
-	case "home":
-		switch state.view {
-		case tuiViewProfiles:
-			state.profileIndex = 0
-		case tuiViewHistory:
-			state.historyIndex = 0
-		default:
-			state.moveToBoundary(false)
-		}
-	case "end":
-		switch state.view {
-		case tuiViewProfiles:
-			state.profileIndex = maxInt(0, len(state.profileNames)-1)
-		case tuiViewHistory:
-			state.historyIndex = maxInt(0, len(state.history)-1)
-		default:
-			state.moveToBoundary(true)
-		}
-	case "r":
-		switch state.view {
-		case tuiViewDoctor:
-			c.startDoctor(false)
-		case tuiViewDashboard:
-			state.message, state.messageType = "Refreshing quota…", "info"
-			c.startRefresh(true, false)
-		}
-	case "a":
-		if state.view == tuiViewSettings {
-			a.beginTUIForm(state, "alias")
-		} else {
-			c.runAddAccount()
-		}
-	case "d", "delete", "backspace":
-		if state.view == tuiViewProfiles && len(state.profileNames) > 0 {
-			c.openConfirm("profile-remove", c.selectedProfile())
-		} else if state.view == tuiViewDashboard && state.mode == tuiBrowse {
-			if email, account, ok := state.selectedAccount(); ok {
-				state.openDialog(confirmDialog("delete", email, tuiText(firstString(account["name"], email))))
-			}
-		}
-	case "t":
-		if state.view == tuiViewSettings {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "target")
-			}
-		} else {
-			c.toggleTier()
-		}
-	case "n":
-		if state.view == tuiViewDashboard {
-			c.runSuspendedOutput(func() int { return a.cmdNext(c.ctx(), cliArgs{}) })
-		}
-	case "l":
-		if state.view == tuiViewDashboard {
-			c.openConfirm("logout", "")
-		}
-	case "enter":
-		switch state.view {
-		case tuiViewDashboard:
-			c.confirmSwitch()
-		case tuiViewProfiles:
-			if len(state.profileNames) > 0 {
-				a.beginTUIForm(state, "profile-edit")
-			}
-		case tuiViewSettings:
-			a.beginTUIForm(state, "settings")
-		case tuiViewDoctor:
-			c.startDoctor(false)
-		}
-	case "p":
-		c.setView(tuiViewProfiles)
-	case "g":
-		c.setView(tuiViewDashboard)
-	case "h":
-		c.setView(tuiViewHistory)
-	case "s":
-		c.setView(tuiViewSettings)
-	case "o":
-		c.setView(tuiViewDoctor)
-		c.startDoctor(false)
-	case "b":
-		if state.view == tuiViewDashboard {
-			c.setView(tuiViewBackup)
-		} else {
-			c.setView(tuiViewDashboard)
-		}
-	case "f":
-		if state.view == tuiViewSettings {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "binding")
-			}
-		}
-	case "w":
-		if state.view == tuiViewDashboard {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.tuiVerifySelected(c.ctx(), state)
-			}
-		}
-	case "v":
-		if state.view == tuiViewBackup {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "backup-verify")
-			}
-		}
-	case "x":
-		if state.view == tuiViewBackup {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "backup-export")
-			}
-		} else if state.view == tuiViewHistory && len(state.history) > 0 {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "history-export")
-			}
-		}
-	case "i":
-		if state.view == tuiViewBackup {
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "backup-import")
-			}
-		}
-	case "e":
-		switch state.view {
-		case tuiViewBackup:
-			if a.demo {
-				c.demoNotice()
-			} else {
-				a.beginTUIForm(state, "backup-export-encrypted")
-			}
-		case tuiViewSettings:
-			a.beginTUIForm(state, "settings")
-		case tuiViewProfiles:
-			if len(state.profileNames) > 0 {
-				a.beginTUIForm(state, "profile-edit")
-			}
-		case tuiViewDashboard:
-			a.beginTUIForm(state, "tags")
-		}
-	case "c":
-		if state.view == tuiViewProfiles {
-			a.beginTUIForm(state, "profile-create")
-		} else if state.view == tuiViewHistory && len(state.history) > 0 {
-			c.openConfirm("history-clear", "")
-		}
-	case "m":
-		c.runSuspendedOutput(func() int { return a.cmdAccount(c.ctx(), extendedOptions{Force: true}, []string{"migrate"}) })
-	case "u":
-		if a.demo {
-			c.demoNotice()
-		} else {
-			c.openConfirm("update", "")
-		}
-	case "]", ">", "+", "alt-right", "alt-f":
-		state.adjustSplit(2)
-		state.message, state.messageType = state.splitMessage(), "info"
-	case "}", "ctrl-right":
-		state.adjustSplit(6)
-		state.message, state.messageType = state.splitMessage(), "info"
-	case "[", "<", "-", "alt-left", "alt-b":
-		state.adjustSplit(-2)
-		state.message, state.messageType = state.splitMessage(), "info"
-	case "{", "ctrl-left":
-		state.adjustSplit(-6)
-		state.message, state.messageType = state.splitMessage(), "info"
-	case "=":
-		state.resetSplit()
-		state.message, state.messageType = "Split reset to default", "info"
-	default:
-		if state.view == tuiViewDashboard && len(key) == 1 && key[0] >= '1' && key[0] <= '9' {
-			index := int(key[0] - '1')
-			emails := state.visibleEmails()
-			if index < len(emails) {
-				state.selectedEmail = emails[index]
-				state.markSelectionTouched()
-				state.beginAnimation("focus", 140*time.Millisecond)
-			}
-		}
-	}
-	a.renderTUI(state, outFile)
-	armFrame()
-	return state.quitRequested
 }

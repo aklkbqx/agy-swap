@@ -208,7 +208,7 @@ func TestHandoffV2ExtractConversationIDFromProcessLog(t *testing.T) {
 
 func TestHandoffV2RelaunchArgsForResumeState(t *testing.T) {
 	orig := []string{"--model", "gemini-4-neon-xhigh", "--effort", "xhigh", "--mode", "auto", "--dangerously-skip-permissions", "-c", "--conversation", "uuid-1", "-i", "old"}
-	activeArgs := buildHandoffRelaunchArgsForState(orig, "clean-summary", "/tmp/h.md", "uuid-1", true)
+	activeArgs := buildHandoffRelaunchArgsForState(orig, "clean-summary", "/tmp/h.md", "uuid-1", true, "")
 	joinedActive := strings.Join(activeArgs, " ")
 	for _, want := range []string{"--model gemini-4-neon-xhigh", "--effort xhigh", "--mode auto", "--dangerously-skip-permissions", "-i ", "/tmp/h.md", "in-progress task"} {
 		if !strings.Contains(joinedActive, want) {
@@ -221,7 +221,7 @@ func TestHandoffV2RelaunchArgsForResumeState(t *testing.T) {
 		}
 	}
 
-	idleArgs := buildHandoffRelaunchArgsForState([]string{"--model", "gemini-4-neon-xhigh"}, "clean-summary", "/tmp/h.md", "uuid-1", false)
+	idleArgs := buildHandoffRelaunchArgsForState([]string{"--model", "gemini-4-neon-xhigh"}, "clean-summary", "/tmp/h.md", "uuid-1", false, "")
 	joinedIdle := strings.Join(idleArgs, " ")
 	if strings.Contains(joinedIdle, "--dangerously-skip-permissions") {
 		t.Fatalf("relaunch must never inject --dangerously-skip-permissions: %v", idleArgs)

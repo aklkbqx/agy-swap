@@ -41,8 +41,11 @@ var (
 )
 
 type runChildOutcome struct {
-	Trigger string // "", "quota", "auth"
-	Family  string
+	Trigger string        // string(Class); "" when the child exited on its own
+	Class   agyErrorClass // why the session was stopped for recovery
+	Family  string        // quota family of the error or of the running model
+	Model   string        // model key named by the error, if any
+	Label   string        // session model label when the error hit
 	WaitErr error
 }
 
@@ -179,37 +182,14 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	if err != nil {
 		return a.extendedError("run now", opts, err)
 	}
-	command, err := resolveRunTarget(settings, opts.Target)
+	command, path, err := a.resolveRunExecutable(settings, opts.Target)
 	if err != nil {
 		return a.extendedError("run now", opts, err)
 	}
-	path, err := exec.LookPath(command)
-	if err != nil && (command == "agy" || command == "agy.exe" || opts.Target == "" || opts.Target == "agy") {
-		if resolved := a.resolveAgyExecutable(); resolved != "" {
-			path, err = resolved, nil
-		}
-	}
-	if err != nil {
-		return a.extendedError("run now", opts, fmt.Errorf("%s is not available: %w (run 'agy-swap install-agy' to install Antigravity CLI)", command, err))
-	}
-	if err := a.prepareRunAccount(ctx, opts.Account, settings); err != nil {
-		if errors.Is(err, context.Canceled) && !opts.JSON {
-			fmt.Fprintln(a.Out, "Cancelled.")
-			return 1
-		}
-		return a.extendedError("run now", opts, err)
-	}
-	if opts.Account == "" {
-		if err := a.prepareBoundRun(ctx, settings, opts.Profile); err != nil {
-			if errors.Is(err, context.Canceled) && !opts.JSON {
-				fmt.Fprintln(a.Out, "Cancelled.")
-				return 1
-			}
-			return a.extendedError("run now", opts, err)
-		}
+	if code, ok := a.prepareRunAccounts(ctx, opts, settings); !ok {
+		return code
 	}
 
-	autoSwapActive := opts.AutoSwap || settings.AutoSwap.Enabled
 	handoffMode := opts.Handoff
 	if handoffMode == "" {
 		handoffMode = settings.AutoSwap.HandoffMode
@@ -217,14 +197,25 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	if handoffMode == "" {
 		handoffMode = "clean-summary"
 	}
+	cwd, _ := os.Getwd()
+	s := &runNowSession{
+		opts:           opts,
+		settings:       settings,
+		command:        command,
+		execPath:       path,
+		handoffMode:    handoffMode,
+		cwd:            cwd,
+		autoSwapActive: opts.AutoSwap || settings.AutoSwap.Enabled,
+		interactiveTTY: a.stdinTTY && a.stdoutTTY,
+		isAgyTarget:    opts.Target == "" || opts.Target == "agy" || command == "agy" || command == "agy.exe",
+		ui:             newAutoSwapTransitionUI(a.Err, a.color),
+	}
 
 	// For supervised agy runs, unwrap any agy-swap session-guard shell wrapper so
 	// we spawn the real binary directly with AGY_SWAP_SKIP_SYNC=1 and
 	// AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, never injecting --dangerously-skip-permissions.
-	isAgyTarget := opts.Target == "" || opts.Target == "agy" || command == "agy" || command == "agy.exe"
-	execPath := path
-	if autoSwapActive && isAgyTarget {
-		execPath = unwrapManagedAgyBinary(a.paths.Home, path)
+	if s.autoSwapActive && s.isAgyTarget {
+		s.execPath = unwrapManagedAgyBinary(a.paths.Home, path)
 	}
 
 	// Let the foreground child own SIGINT directly while forwarding cancellation
@@ -239,189 +230,10 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	signal.Notify(sigintGuard, os.Interrupt)
 	defer signal.Stop(sigintGuard)
 
-	currentArgs := append([]string(nil), opts.RunArgs...)
-	interactiveTTY := a.stdinTTY && a.stdoutTTY
-	cwd, _ := os.Getwd()
-	if autoSwapActive && interactiveTTY && isAgyTarget && strings.TrimSpace(a.paths.Home) != "" {
-		logDir := filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "log")
-		pruneOldCLISwapLogs(logDir, 20, 24*time.Hour)
+	if s.autoSwapActive && s.interactiveTTY && s.isAgyTarget && strings.TrimSpace(a.paths.Home) != "" {
+		pruneOldCLISwapLogs(filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "log"), 20, 24*time.Hour)
 	}
-	ui := newAutoSwapTransitionUI(a.Err, a.color)
-
-	for attempt := 0; ; attempt++ {
-		launchTime := autoSwapNow()
-		var sessionEmail string
-		if autoSwapActive {
-			if accsBefore, loadErr := a.store.Load(false); loadErr == nil {
-				sessionEmail = a.activeEmail(ctx, accsBefore, a.credentials.Current(ctx))
-			}
-		}
-
-		childArgs := append([]string(nil), currentArgs...)
-		sessionLogPath := ""
-		createdSessionLog := false
-		if autoSwapActive && interactiveTTY && isAgyTarget {
-			if explicitLog, hasExplicit := hasLogFileFlag(childArgs); hasExplicit && explicitLog != "" {
-				sessionLogPath = explicitLog
-			} else if isRealAgyBinary(execPath) && strings.TrimSpace(a.paths.Home) != "" {
-				logDir := filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "log")
-				if os.MkdirAll(logDir, 0o700) == nil {
-					sessionLogPath = filepath.Join(logDir, fmt.Sprintf("cli-swap-%d-%d-%d.log", os.Getpid(), attempt, launchTime.UnixNano()))
-					childArgs = append([]string{"--log-file", sessionLogPath}, childArgs...)
-					createdSessionLog = true
-				}
-			}
-		}
-
-		childOutcome := a.runManagedChild(ctx, execPath, childArgs, autoSwapActive, launchTime, sessionEmail, sessionLogPath)
-		if createdSessionLog && sessionLogPath != "" {
-			if info, statErr := os.Stat(sessionLogPath); statErr == nil && info.Size() == 0 {
-				_ = os.Remove(sessionLogPath)
-			}
-		}
-
-		if !autoSwapActive || childOutcome.Trigger == "" || ctx.Err() != nil {
-			a.reconcileActiveSession(context.Background())
-			return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
-		}
-
-		swapStart := time.Now()
-		ui.Start(childOutcome.Trigger, childOutcome.Family)
-
-		convID := extractConversationIDFromLog(sessionLogPath)
-		if convID == "" {
-			convID = extractConversationArg(currentArgs)
-		}
-		if convID == "" {
-			convID = findLatestConversationID(a.paths.Home, cwd)
-		}
-
-		type briefMsg struct {
-			res handoffBriefResult
-			err error
-		}
-		var briefCh chan briefMsg
-		if handoffMode != "resume" {
-			briefCh = make(chan briefMsg, 1)
-			handoffBudget := settings.AutoSwap.HandoffMaxBytes
-			if handoffBudget <= 0 {
-				handoffBudget = defaultHandoffMaxBytes
-			}
-			go func(homeDir, cid, workDir string, maxB int) {
-				res, bErr := buildCleanHandoffBrief(homeDir, cid, workDir, maxB)
-				briefCh <- briefMsg{res: res, err: bErr}
-			}(a.paths.Home, convID, cwd, handoffBudget)
-		}
-
-		accounts, loadErr := a.store.Load(true)
-		if loadErr != nil {
-			a.reconcileActiveSession(context.Background())
-			return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
-		}
-		if sessionEmail == "" {
-			sessionEmail = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
-		}
-
-		// Handle expired OAuth/session errors by attempting an in-place refresh first.
-		refreshedSameAccount := false
-		if childOutcome.Trigger == "auth" && sessionEmail != "" && a.quota != nil {
-			failures := a.quota.RefreshEmails(ctx, accounts, []string{sessionEmail})
-			if failures[sessionEmail] == "" {
-				if reloaded, rErr := a.store.Load(false); rErr == nil {
-					if acc := reloaded.ByEmail[sessionEmail]; acc != nil {
-						if tok, tErr := a.accountToken(ctx, acc); tErr == nil && tok != "" && a.applyAccountWithMode(ctx, tok, sessionEmail, "manual") {
-							refreshedSameAccount = true
-						}
-					}
-				}
-			}
-		}
-
-		var targetEmail string
-		var adopted bool
-		targetFamily := firstString(opts.Family, childOutcome.Family)
-		maxWait := settings.AutoSwap.MaxWaitSeconds
-		if maxWait <= 0 {
-			maxWait = 7200
-		}
-
-		if refreshedSameAccount {
-			targetEmail = sessionEmail
-		} else {
-			outcome := a.resolveOrAttemptAutoSwap(ctx, sessionEmail, opts.Profile, targetFamily, autoSwapNow())
-			for !outcome.Swapped && outcome.WaitSeconds > 0 && outcome.WaitSeconds <= maxWait &&
-				(outcome.Status == "dwell_wait" || outcome.Status == "hourly_budget_exceeded" || outcome.Status == "no_candidate") {
-				waitDur := time.Duration(outcome.WaitSeconds) * time.Second
-				remaining := waitDur
-				adoptedEarly := false
-				for remaining > 0 {
-					ui.UpdateWait(remaining, outcome.Status)
-					slice := min(remaining, 5*time.Second)
-					autoSwapWaitSleep(ctx, slice)
-					if ctx.Err() != nil {
-						ui.ClearWait()
-						a.reconcileActiveSession(context.Background())
-						return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
-					}
-					remaining -= slice
-					if accsCheck, errCheck := a.store.Load(false); errCheck == nil {
-						diskNow := a.activeEmail(ctx, accsCheck, a.credentials.Current(ctx))
-						if sessionEmail != "" && diskNow != "" && !strings.EqualFold(diskNow, sessionEmail) {
-							adoptedEarly = true
-							break
-						}
-					}
-				}
-				outcome = a.resolveOrAttemptAutoSwap(ctx, sessionEmail, opts.Profile, targetFamily, autoSwapNow())
-				if adoptedEarly && outcome.Swapped {
-					break
-				}
-			}
-			ui.ClearWait()
-			if !outcome.Swapped {
-				ui.Skipped(outcome.Status, outcome.Reason)
-				a.reconcileActiveSession(context.Background())
-				return a.finishRunExit(ctx, command, opts, childOutcome.WaitErr)
-			}
-			targetEmail = outcome.TargetEmail
-			adopted = outcome.Adopted
-		}
-
-		var handoffFile string
-		var briefRes handoffBriefResult
-		if handoffMode == "resume" {
-			fmt.Fprintln(a.Err, "agy-swap: warning: --handoff=resume reuses conversation trajectory across accounts.")
-		} else if briefCh != nil {
-			bMsg := <-briefCh
-			if bMsg.err == nil {
-				briefRes = bMsg.res
-				if written, writeErr := writeHandoffBrief(a.paths.Home, cwd, briefRes.Markdown); writeErr == nil {
-					handoffFile = written
-				}
-			}
-		}
-
-		var tierLabel string
-		var remPct float64
-		var remKnown bool
-		if refreshedAccs, rErr := a.store.Load(false); rErr == nil {
-			if targetAcc := refreshedAccs.ByEmail[targetEmail]; targetAcc != nil {
-				tierLabel = accountTierDisplayLabel(targetAcc)
-				remPct, remKnown = accountFamilyRemainingPct(targetAcc, targetFamily)
-			}
-		}
-
-		switchMode := "switched"
-		switch {
-		case refreshedSameAccount:
-			switchMode = "refreshed"
-		case adopted:
-			switchMode = "adopted"
-		}
-		ui.Switched(switchMode, targetEmail, tierLabel, remPct, remKnown, time.Since(swapStart), briefRes, handoffMode)
-
-		currentArgs = buildHandoffRelaunchArgsForState(opts.RunArgs, handoffMode, handoffFile, convID, briefRes.ActiveWork)
-	}
+	return a.superviseRunNow(ctx, s)
 }
 
 func (a *Application) finishRunExit(ctx context.Context, command string, opts extendedOptions, waitErr error) int {
@@ -448,17 +260,16 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	defer handle.close()
 
 	var triggerMu sync.Mutex
-	var triggerKind, triggerFamily string
-	setTrigger := func(kind, family string) bool {
+	var trigger runChildOutcome
+	setTrigger := func(info agyErrorInfo, label, family string) bool {
 		triggerMu.Lock()
 		defer triggerMu.Unlock()
-		if triggerKind == "" {
-			triggerKind = kind
-			triggerFamily = family
+		if trigger.Class == agyErrClassNone {
+			trigger = runChildOutcome{Class: info.Class, Trigger: string(info.Class), Family: family, Model: info.Model, Label: label}
 			return true
 		}
-		if triggerFamily == "" && family != "" {
-			triggerFamily = family
+		if trigger.Family == "" && family != "" {
+			trigger.Family = family
 		}
 		return false
 	}
@@ -488,18 +299,15 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 	}
 	handle.attachStarted(cmd)
 
+	retried := newRetriedErrorGate()
 	teeScan := func(r io.ReadCloser, dst io.Writer) {
 		defer wg.Done()
 		scanner := bufio.NewScanner(r)
 		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
-			if !strings.Contains(line, "llm_monitor.go") && !strings.Contains(line, "runner.go") {
-				if isQuotaExhaustedOutputLine(line) {
-					setTrigger("quota", inferExhaustedFamilyFromLine(line))
-				} else if isAuthExpiredOutputLine(line) {
-					setTrigger("auth", "")
-				}
+			if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || retried.admit(time.Now())) {
+				setTrigger(info, "", info.Family)
 			}
 			_, _ = io.WriteString(dst, line+"\n")
 		}
@@ -544,7 +352,7 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 					return
 				case <-ticker.C:
 					if hit, fam := detectFreshQuotaExhaustion(scanner, sessionEmail, launchTime); hit {
-						setTrigger("quota", fam)
+						setTrigger(agyErrorInfo{Class: agyErrClassQuota, Action: agyErrorActions[agyErrClassQuota]}, "", fam)
 						handle.signalGraceful(cmd)
 						a.escalateChildDrain(ctx, logStop, cmd, handle, "", 0)
 						return
@@ -565,9 +373,10 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 		<-logDone
 	}
 	triggerMu.Lock()
-	kind, fam := triggerKind, triggerFamily
+	outcome := trigger
 	triggerMu.Unlock()
-	return runChildOutcome{Trigger: kind, Family: fam, WaitErr: waitErr}
+	outcome.WaitErr = waitErr
+	return outcome
 }
 
 func readLogChunkFrom(logPath string, offset int64, maxBytes int64) ([]byte, int64) {
@@ -658,7 +467,7 @@ func (a *Application) watchChildLogFile(
 	handle *managedChildHandle,
 	logPath string,
 	launchTime time.Time,
-	setTrigger func(kind, family string) bool,
+	setTrigger func(info agyErrorInfo, label, family string) bool,
 ) {
 	ticker := time.NewTicker(autoSwapPollInterval)
 	defer ticker.Stop()
@@ -666,7 +475,8 @@ func (a *Application) watchChildLogFile(
 	var offset int64
 	var partial string
 	seenAuthLoaded := false
-	currentLabelFamily := ""
+	currentLabel, currentLabelFamily := "", ""
+	retried := newRetriedErrorGate()
 
 	sleepSettle := func() {
 		timer := time.NewTimer(autoSwapSettleDelay)
@@ -704,31 +514,22 @@ func (a *Application) watchChildLogFile(
 				}
 				if containsASCIIFold(line, "label") && strings.Contains(line, "=") {
 					if m, ok := detectModel(labelPattern, line); ok {
-						currentLabelFamily = m.Family
+						currentLabel, currentLabelFamily = m.Label, m.Family
 					}
 				} else if containsASCIIFold(line, "resolving model") {
 					if m, ok := detectModel(resolvedPattern, line); ok {
-						currentLabelFamily = m.Family
+						currentLabel, currentLabelFamily = firstString(m.Label, currentLabel), m.Family
 					}
 				}
-				if !isRealAgyLogErrorLine(line) {
+				info, ended := supervisorTriggerForLine(line, seenAuthLoaded || time.Since(launchTime) > 5*time.Second)
+				if info.Class == agyErrClassNone || (!ended && !retried.admit(time.Now())) {
 					continue
 				}
-				if isQuotaExhaustedOutputLine(line) {
-					fam := firstString(inferExhaustedFamilyFromLine(line), currentLabelFamily)
-					setTrigger("quota", fam)
-					sleepSettle()
-					handle.signalGraceful(cmd)
-					a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
-					return
-				}
-				if (seenAuthLoaded || time.Since(launchTime) > 5*time.Second) && isAuthExpiredOutputLine(line) {
-					setTrigger("auth", "")
-					sleepSettle()
-					handle.signalGraceful(cmd)
-					a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
-					return
-				}
+				setTrigger(info, currentLabel, firstString(info.Family, currentLabelFamily))
+				sleepSettle()
+				handle.signalGraceful(cmd)
+				a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
+				return
 			}
 		}
 	}

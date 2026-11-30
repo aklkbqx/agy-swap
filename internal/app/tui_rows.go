@@ -403,24 +403,19 @@ func pick2(condition bool, yes, no int) int {
 	return no
 }
 
-func accountTierBadge(account Account) string {
-	if tier := tuiText(getString(getMap(getMap(account["quota_snapshot"])["tier"]), "name")); tier != "" && tier != "T" {
-		lower := strings.ToLower(tier)
-		switch {
-		case strings.Contains(lower, "ultra"):
-			return "Ultra"
-		case strings.Contains(lower, "pro"):
-			return "Pro"
-		case strings.Contains(lower, "free"):
-			return "Free"
-		default:
-			return truncateVisible(tier, 5, palette{})
+func tuiTierCell(p palette, acc Account, tierW int, selected bool) string {
+	info := resolveAccountTier(acc)
+	badge := accountTierBadgeForWidth(acc, tierW)
+	fg := p.muted()
+	if info.Paid {
+		fg = p.secondary()
+		if selected {
+			fg = firstString(p.White, p.secondary())
 		}
+	} else if selected {
+		fg = p.Gray
 	}
-	if plan := tuiText(getString(account, "plan")); plan != "" {
-		return truncateVisible(plan, 5, palette{})
-	}
-	return "—"
+	return fitVisible(fg+badge+p.Reset, tierW, p)
 }
 
 func findPool(pools []poolView, id string) (poolView, bool) {
@@ -455,165 +450,193 @@ func (a *Application) applyLedgerRowSurface(row string, width int, selected, hov
 	return bg + body + p.Reset
 }
 
+type tuiLedgerRowMetrics struct {
+	rowW, railW, poolCellW, tierW, resetW, stateW, emailW, nameW int
+	showEmail                                                    bool
+}
+
+func tuiLedgerRowMetricsFor(rowW int) tuiLedgerRowMetrics {
+	railW := 10
+	if rowW < 92 {
+		railW = 6
+	}
+	showEmail := rowW >= 96
+	poolCellW := 4 + 1 + railW
+	tierW, resetW, stateW := 6, 8, 12
+	if rowW >= 84 {
+		tierW = 8
+	}
+	if rowW < 86 {
+		stateW, resetW = 10, 7
+	}
+	emailW := 0
+	if showEmail {
+		emailW = 19
+	}
+	fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
+	if showEmail {
+		fixedW += emailW + 1
+	}
+	return tuiLedgerRowMetrics{
+		rowW:      rowW,
+		railW:     railW,
+		poolCellW: poolCellW,
+		tierW:     tierW,
+		resetW:    resetW,
+		stateW:    stateW,
+		emailW:    emailW,
+		nameW:     maxInt(10, rowW-fixedW),
+		showEmail: showEmail,
+	}
+}
+
+func tuiLedgerPoolCell(p palette, view tuiAccountView, id string, railW, poolCellW int, limitedMuted bool, boldIf string) string {
+	muted := p.muted()
+	if view.status == statusVerify || view.status == statusNoToken || view.status == statusAttention {
+		return fitVisible(muted+"  —  "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
+	}
+	pv, ok := findPool(view.pools, id)
+	if !ok {
+		return fitVisible(muted+"  —  "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
+	}
+	tone := tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
+	if limitedMuted {
+		tone = muted
+	}
+	pct := fmt.Sprintf("%4s", poolPercent(pv.limiting.fraction))
+	bar := renderMeter(meterLine, pv.limiting.fraction, railW, tone, p.Track, p.Reset)
+	return fitVisible(tone+boldIf+pct+p.Reset+" "+bar, poolCellW, p)
+}
+
+func tuiLedgerResetText(view tuiAccountView, lang string, now time.Time) string {
+	switch {
+	case view.verify != nil && lang == "th":
+		return "รอยืนยัน"
+	case view.verify != nil:
+		return "action"
+	case view.status == statusNoToken:
+		return "no tok"
+	}
+	if d := accountBackIn(view.pools); d > 0 {
+		return formatDuration(d.Seconds())
+	}
+	var soonest time.Duration
+	for _, pv := range view.pools {
+		if pv.limiting.resetAt.IsZero() {
+			continue
+		}
+		if rem := pv.limiting.resetAt.Sub(now); rem > 0 && (soonest == 0 || rem < soonest) {
+			soonest = rem
+		}
+	}
+	if soonest > 0 {
+		return formatDuration(soonest.Seconds())
+	}
+	return "—"
+}
+
+func (a *Application) tuiHorizonLedgerRow(state *tuiState, m tuiLedgerRowMetrics, email, lang string, now time.Time) string {
+	p := a.p
+	muted := p.muted()
+	view := a.tuiAccountView(state, email, now)
+	acc := state.accounts.ByEmail[email]
+	limitedMuted := view.status == statusLimited
+	nameFg := p.White
+	if limitedMuted {
+		nameFg = muted
+	}
+	boldIf := ""
+	if view.selected || view.active {
+		boldIf = p.Bold
+	}
+	nameStr := fitVisible(nameFg+boldIf+view.name+p.Reset, m.nameW, p)
+	emailCell := ""
+	if m.showEmail {
+		emailCell = " " + fitVisible(muted+tuiText(view.email)+p.Reset, m.emailW, p)
+	}
+	tierStr := tuiTierCell(p, acc, m.tierW, view.selected)
+	gemCell := tuiLedgerPoolCell(p, view, "gemini", m.railW, m.poolCellW, limitedMuted, boldIf)
+	cgCell := tuiLedgerPoolCell(p, view, "third_party", m.railW, m.poolCellW, limitedMuted, boldIf)
+
+	resetFg := p.Gray
+	if limitedMuted || view.verify != nil {
+		resetFg = muted
+	}
+	resetCell := fitVisible(resetFg+tuiLedgerResetText(view, lang, now)+p.Reset, m.resetW, p)
+
+	stText := view.status.localized(lang)
+	stFg := a.tuiStatusColor(view.status)
+	switch {
+	case view.active && view.status == statusReady:
+		stText, stFg = "● "+tuiT(lang, "status_active"), p.Blue
+	case view.status == statusVerify && view.verify != nil && view.verify.URL != "":
+		stText = tuiT(lang, "status_verify") + " [w]"
+	case view.status == statusVerify:
+		stText = "run agy"
+	case view.status == statusNoToken:
+		stText = tuiT(lang, "status_no_token")
+	}
+	stCell := stFg + boldIf + stText + p.Reset
+	padState := strings.Repeat(" ", maxInt(0, m.stateW-visibleWidth(stCell))) + stCell
+	raw := "  " + tuiStatusGlyph(view, p) + " " + nameStr + emailCell + "  " + tierStr + "  " + gemCell + "  " + cgCell + "  " + resetCell + "  " + padState
+	hovered := state.hover.kind == hitAccount && strings.EqualFold(state.hover.key, email)
+	return a.applyLedgerRowSurface(raw, m.rowW, view.selected, hovered)
+}
+
+func tuiScrollFocusTop(hits []string, selIdx, maxRows int) int {
+	if selIdx > 0 && maxRows >= 2 && selIdx <= len(hits) && hits[selIdx-1] == "" {
+		return selIdx - 1
+	}
+	return selIdx
+}
+
+func (a *Application) tuiHorizonAllTabularRows(state *tuiState, rowW int, lang string, now time.Time) ([]string, []string) {
+	m := tuiLedgerRowMetricsFor(rowW)
+	ready, attention := state.partitionedEmails()
+	var allRows, allHits []string
+	sections := groupAccountEmailsByTier(state.accounts, ready)
+	if shouldShowTierGroupHeaders(sections) {
+		for _, sec := range sections {
+			allRows = append(allRows, a.tuiTierGroupDividerRow(sec.Group, len(sec.Emails), rowW))
+			allHits = append(allHits, "")
+			for _, email := range sec.Emails {
+				allRows = append(allRows, a.tuiHorizonLedgerRow(state, m, email, lang, now))
+				allHits = append(allHits, email)
+			}
+		}
+	} else {
+		for _, email := range ready {
+			allRows = append(allRows, a.tuiHorizonLedgerRow(state, m, email, lang, now))
+			allHits = append(allHits, email)
+		}
+	}
+	if len(attention) > 0 {
+		if len(ready) > 0 {
+			allRows = append(allRows, strings.Repeat(" ", rowW))
+			allHits = append(allHits, "")
+			allRows = append(allRows, a.tuiSectionDividerRow(tuiT(lang, "attention_required"), len(attention), true, rowW))
+			allHits = append(allHits, "")
+		}
+		for _, email := range attention {
+			allRows = append(allRows, a.tuiHorizonLedgerRow(state, m, email, lang, now))
+			allHits = append(allHits, email)
+		}
+	}
+	return allRows, allHits
+}
+
 // tuiHorizonTabularRowsHits renders Horizon v7's single-line tabular account ledger
-// (`▎`, glyph, name, email, tier, C/G rail, Gemini rail, reset duration, localized state).
+// (`▎`, glyph, name, email, tier, Gemini rail, C/G rail, reset duration, localized state).
 func (a *Application) tuiHorizonTabularRowsHits(state *tuiState, width, maxRows int, commit bool) (rows, hits []string) {
 	width = maxInt(1, width)
 	if maxRows <= 0 || state == nil || len(state.visibleEmails()) == 0 {
 		return nil, nil
 	}
 	lang := tuiStateLang(state)
-	p := a.p
-	muted := p.muted()
 	now := a.renderTime()
-	ready, attention := state.partitionedEmails()
-
-	buildAll := func(rowW int) ([]string, []string) {
-		var allRows, allHits []string
-		railW := 10
-		if rowW < 92 {
-			railW = 6
-		}
-		showEmail := rowW >= 96
-		poolCellW := 4 + 1 + railW // " 49% " + 10-col rail = 15
-		tierW := 5
-		resetW := 8
-		stateW := 12
-		if rowW < 86 {
-			stateW = 10
-			resetW = 7
-		}
-		emailW := 0
-		if showEmail {
-			emailW = 19
-		}
-		fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
-		if showEmail {
-			fixedW += emailW + 1
-		}
-		nameW := maxInt(10, rowW-fixedW)
-
-		renderAccountRow := func(email string) string {
-			view := a.tuiAccountView(state, email, now)
-			acc := state.accounts.ByEmail[email]
-			limitedMuted := view.status == statusLimited
-			glyph := tuiStatusGlyph(view, p)
-			nameFg := p.White
-			if limitedMuted {
-				nameFg = muted
-			}
-			boldIf := ""
-			if view.selected || view.active {
-				boldIf = p.Bold
-			}
-			nameStr := fitVisible(nameFg+boldIf+view.name+p.Reset, nameW, p)
-			emailCell := ""
-			if showEmail {
-				emailCell = " " + fitVisible(muted+tuiText(view.email)+p.Reset, emailW, p)
-			}
-			tierStr := fitVisible(muted+accountTierBadge(acc)+p.Reset, tierW, p)
-			if view.selected {
-				tierStr = fitVisible(p.secondary()+accountTierBadge(acc)+p.Reset, tierW, p)
-			}
-
-			drawPoolCell := func(id string) string {
-				if view.status == statusVerify || view.status == statusNoToken || view.status == statusAttention {
-					return fitVisible(muted+"  —  "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
-				}
-				pv, ok := findPool(view.pools, id)
-				if !ok {
-					return fitVisible(muted+"  —  "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
-				}
-				tone := tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
-				if limitedMuted {
-					tone = muted
-				}
-				pct := fmt.Sprintf("%4s", poolPercent(pv.limiting.fraction))
-				bar := renderMeter(meterLine, pv.limiting.fraction, railW, tone, p.Track, p.Reset)
-				return fitVisible(tone+boldIf+pct+p.Reset+" "+bar, poolCellW, p)
-			}
-
-			cgCell := drawPoolCell("third_party")
-			gemCell := drawPoolCell("gemini")
-
-			// Reset duration column
-			resetText := "—"
-			if view.verify != nil {
-				if lang == "th" {
-					resetText = "รอยืนยัน"
-				} else {
-					resetText = "action"
-				}
-			} else if view.status == statusNoToken {
-				resetText = "no tok"
-			} else if d := accountBackIn(view.pools); d > 0 {
-				resetText = formatDuration(d.Seconds())
-			} else if len(view.pools) > 0 {
-				var soonest time.Duration
-				for _, pv := range view.pools {
-					if !pv.limiting.resetAt.IsZero() {
-						rem := pv.limiting.resetAt.Sub(now)
-						if rem > 0 && (soonest == 0 || rem < soonest) {
-							soonest = rem
-						}
-					}
-				}
-				if soonest > 0 {
-					resetText = formatDuration(soonest.Seconds())
-				}
-			}
-			resetFg := p.Gray
-			if limitedMuted || view.verify != nil {
-				resetFg = muted
-			}
-			resetCell := fitVisible(resetFg+resetText+p.Reset, resetW, p)
-
-			// State label right-aligned
-			stText := view.status.localized(lang)
-			stFg := a.tuiStatusColor(view.status)
-			switch {
-			case view.active && view.status == statusReady:
-				stText = "● " + tuiT(lang, "status_active")
-				stFg = p.Blue
-			case view.status == statusVerify:
-				if view.verify != nil && view.verify.URL != "" {
-					stText = tuiT(lang, "status_verify") + " [w]"
-				} else {
-					stText = "run agy"
-				}
-			case view.status == statusNoToken:
-				stText = tuiT(lang, "status_no_token")
-			}
-			stCell := stFg + boldIf + stText + p.Reset
-			padState := strings.Repeat(" ", maxInt(0, stateW-visibleWidth(stCell))) + stCell
-
-			raw := "  " + glyph + " " + nameStr + emailCell + "  " + tierStr + "  " + cgCell + "  " + gemCell + "  " + resetCell + "  " + padState
-			hovered := state.hover.kind == hitAccount && strings.EqualFold(state.hover.key, email)
-			return a.applyLedgerRowSurface(raw, rowW, view.selected, hovered)
-		}
-
-		for _, email := range ready {
-			allRows = append(allRows, renderAccountRow(email))
-			allHits = append(allHits, email)
-		}
-		if len(attention) > 0 {
-			if len(ready) > 0 {
-				allRows = append(allRows, strings.Repeat(" ", rowW))
-				allHits = append(allHits, "")
-				allRows = append(allRows, a.tuiSectionDividerRow(tuiT(lang, "attention_required"), len(attention), true, rowW))
-				allHits = append(allHits, "")
-			}
-			for _, email := range attention {
-				allRows = append(allRows, renderAccountRow(email))
-				allHits = append(allHits, email)
-			}
-		}
-		return allRows, allHits
-	}
-
-	rows, hits = buildAll(width)
+	rows, hits = a.tuiHorizonAllTabularRows(state, width, lang, now)
 	if len(rows) > maxRows && width > 12 {
-		rows, hits = buildAll(width - 2)
+		rows, hits = a.tuiHorizonAllTabularRows(state, width-2, lang, now)
 	}
 	selIdx := -1
 	for i, email := range hits {
@@ -622,7 +645,8 @@ func (a *Application) tuiHorizonTabularRowsHits(state *tuiState, width, maxRows 
 			break
 		}
 	}
-	offset := state.scrollTo("list", state.selectedEmail, selIdx, selIdx+1, len(rows), maxRows, commit)
+	focusTop := tuiScrollFocusTop(hits, selIdx, maxRows)
+	offset := state.scrollTo("list", state.selectedEmail, focusTop, selIdx+1, len(rows), maxRows, commit)
 	if len(rows) <= maxRows {
 		return rows, hits
 	}
@@ -633,6 +657,92 @@ func (a *Application) tuiHorizonTabularRowsHits(state *tuiState, width, maxRows 
 	return rows[offset:minInt(len(rows), offset+maxRows)], hits
 }
 
+func (a *Application) tuiHorizonCompactRow(state *tuiState, email, lang string, rowW int, now time.Time) string {
+	p := a.p
+	muted := p.muted()
+	view := a.tuiAccountView(state, email, now)
+	glyph := tuiStatusGlyph(view, p)
+	rightTxt := tuiT(lang, "status_pending")
+	rightFg := muted
+	switch {
+	case view.status == statusVerify:
+		rightTxt = strings.ToLower(tuiT(lang, "status_verify"))
+		if view.verify == nil || view.verify.URL == "" {
+			rightTxt = "agy"
+		}
+		rightFg = p.Red
+	case view.status == statusNoToken || view.status == statusAttention:
+		rightTxt = "no tok"
+		rightFg = p.Red
+	case view.status == statusLimited:
+		if d := accountBackIn(view.pools); d > 0 {
+			rightTxt = formatDuration(d.Seconds())
+		} else {
+			rightTxt = "0%"
+		}
+		rightFg = muted
+	case len(view.pools) > 0:
+		pv := view.pools[0]
+		for _, cand := range view.pools {
+			if cand.limiting.fraction < pv.limiting.fraction {
+				pv = cand
+			}
+		}
+		rightTxt = fmt.Sprintf("%3s", poolPercent(pv.limiting.fraction))
+		rightFg = tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
+		if view.active {
+			rightFg = p.Blue
+		}
+	}
+	rightStr := rightFg + rightTxt + p.Reset
+	nameFg := p.White
+	if view.status == statusLimited {
+		nameFg = muted
+	}
+	boldIf := ""
+	if view.selected || view.active {
+		boldIf = p.Bold
+	}
+	nameMax := maxInt(4, rowW-5-visibleWidth(rightStr))
+	left := "  " + glyph + " " + fitVisible(nameFg+boldIf+view.name+p.Reset, nameMax, p)
+	raw := rowSpread(left, rightStr, rowW, p)
+	hovered := state.hover.kind == hitAccount && strings.EqualFold(state.hover.key, email)
+	return a.applyLedgerRowSurface(raw, rowW, view.selected, hovered)
+}
+
+func (a *Application) tuiHorizonAllCompactRows(state *tuiState, rowW int, showGroups bool, lang string, now time.Time) ([]string, []string) {
+	ready, attention := state.partitionedEmails()
+	outRows := make([]string, 0, len(ready)+len(attention)+4)
+	outHits := make([]string, 0, len(ready)+len(attention)+4)
+	sections := groupAccountEmailsByTier(state.accounts, ready)
+	if showGroups && shouldShowTierGroupHeaders(sections) {
+		for _, sec := range sections {
+			outRows = append(outRows, a.tuiTierGroupDividerRow(sec.Group, len(sec.Emails), rowW))
+			outHits = append(outHits, "")
+			for _, email := range sec.Emails {
+				outRows = append(outRows, a.tuiHorizonCompactRow(state, email, lang, rowW, now))
+				outHits = append(outHits, email)
+			}
+		}
+	} else {
+		for _, email := range ready {
+			outRows = append(outRows, a.tuiHorizonCompactRow(state, email, lang, rowW, now))
+			outHits = append(outHits, email)
+		}
+	}
+	if len(attention) > 0 {
+		if showGroups && len(ready) > 0 {
+			outRows = append(outRows, a.tuiSectionDividerRow(tuiT(lang, "attention_required"), len(attention), true, rowW))
+			outHits = append(outHits, "")
+		}
+		for _, email := range attention {
+			outRows = append(outRows, a.tuiHorizonCompactRow(state, email, lang, rowW, now))
+			outHits = append(outHits, email)
+		}
+	}
+	return outRows, outHits
+}
+
 // tuiHorizonCompactRowsHits renders the 1-line compact ledger rows for panes < 72 cols.
 func (a *Application) tuiHorizonCompactRowsHits(state *tuiState, width, maxRows int, commit bool) (rows, hits []string) {
 	width = maxInt(1, width)
@@ -640,80 +750,22 @@ func (a *Application) tuiHorizonCompactRowsHits(state *tuiState, width, maxRows 
 		return nil, nil
 	}
 	lang := tuiStateLang(state)
-	p := a.p
-	muted := p.muted()
 	now := a.renderTime()
-	emails := state.visibleEmails()
+	showGroups := maxRows >= 4
 
-	buildAll := func(rowW int) ([]string, []string) {
-		outRows := make([]string, 0, len(emails))
-		outHits := make([]string, 0, len(emails))
-		for _, email := range emails {
-			view := a.tuiAccountView(state, email, now)
-			glyph := tuiStatusGlyph(view, p)
-			rightTxt := tuiT(lang, "status_pending")
-			rightFg := muted
-			switch {
-			case view.status == statusVerify:
-				rightTxt = strings.ToLower(tuiT(lang, "status_verify"))
-				if view.verify == nil || view.verify.URL == "" {
-					rightTxt = "agy"
-				}
-				rightFg = p.Red
-			case view.status == statusNoToken || view.status == statusAttention:
-				rightTxt = "no tok"
-				rightFg = p.Red
-			case view.status == statusLimited:
-				if d := accountBackIn(view.pools); d > 0 {
-					rightTxt = formatDuration(d.Seconds())
-				} else {
-					rightTxt = "0%"
-				}
-				rightFg = muted
-			case len(view.pools) > 0:
-				pv := view.pools[0]
-				for _, cand := range view.pools {
-					if cand.limiting.fraction < pv.limiting.fraction {
-						pv = cand
-					}
-				}
-				rightTxt = fmt.Sprintf("%3s", poolPercent(pv.limiting.fraction))
-				rightFg = tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
-				if view.active {
-					rightFg = p.Blue
-				}
-			}
-			rightStr := rightFg + rightTxt + p.Reset
-			nameFg := p.White
-			if view.status == statusLimited {
-				nameFg = muted
-			}
-			boldIf := ""
-			if view.selected || view.active {
-				boldIf = p.Bold
-			}
-			nameMax := maxInt(4, rowW-5-visibleWidth(rightStr))
-			left := "  " + glyph + " " + fitVisible(nameFg+boldIf+view.name+p.Reset, nameMax, p)
-			raw := rowSpread(left, rightStr, rowW, p)
-			hovered := state.hover.kind == hitAccount && strings.EqualFold(state.hover.key, email)
-			outRows = append(outRows, a.applyLedgerRowSurface(raw, rowW, view.selected, hovered))
-			outHits = append(outHits, email)
-		}
-		return outRows, outHits
-	}
-
-	rows, hits = buildAll(width)
+	rows, hits = a.tuiHorizonAllCompactRows(state, width, showGroups, lang, now)
 	if len(rows) > maxRows && width > 12 {
-		rows, hits = buildAll(width - 2)
+		rows, hits = a.tuiHorizonAllCompactRows(state, width-2, showGroups, lang, now)
 	}
 	selIdx := -1
 	for i, email := range hits {
-		if strings.EqualFold(email, state.selectedEmail) {
+		if email != "" && strings.EqualFold(email, state.selectedEmail) {
 			selIdx = i
 			break
 		}
 	}
-	offset := state.scrollTo("list", state.selectedEmail, selIdx, selIdx+1, len(rows), maxRows, commit)
+	focusTop := tuiScrollFocusTop(hits, selIdx, maxRows)
+	offset := state.scrollTo("list", state.selectedEmail, focusTop, selIdx+1, len(rows), maxRows, commit)
 	if len(rows) <= maxRows {
 		return rows, hits
 	}

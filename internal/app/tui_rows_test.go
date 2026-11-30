@@ -162,7 +162,7 @@ func TestAccountRowsScrollToKeepTheSelectionInView(t *testing.T) {
 			t.Fatalf("lines=%d: the scroll thumb covers %d of 12 rows:\n%s", listLines, thumb, text)
 		}
 	}
-	state.selectedEmail = "user00@example.invalid"
+	state.selectedEmail = state.visibleEmails()[0]
 	top := strings.Join(a.tuiAccountRowsFor(state, 50, 12, 2), "\n")
 	if !strings.Contains(top, tuiSelectionBar) {
 		t.Fatalf("moving to the first account scrolls back to the top:\n%s", top)
@@ -172,16 +172,17 @@ func TestAccountRowsScrollToKeepTheSelectionInView(t *testing.T) {
 func TestTheWheelScrollsTheListWithoutMovingTheSelection(t *testing.T) {
 	a := rowsApp()
 	state := newTUIState(sizesAccounts(30), "")
-	state.selectedEmail = "user00@example.invalid"
+	emails := state.visibleEmails()
+	state.selectedEmail = emails[0]
 	a.tuiAccountRowsFor(state, 50, 12, 2)
 	if !state.scrollBy("list", 9) {
 		t.Fatal("a list taller than its room must scroll")
 	}
 	text := strings.Join(a.tuiAccountRowsFor(state, 50, 12, 2), "\n")
-	if strings.Contains(text, tuiSelectionBar) || state.selectedEmail != "user00@example.invalid" {
+	if strings.Contains(text, tuiSelectionBar) || state.selectedEmail != emails[0] {
 		t.Fatalf("the wheel did not scroll, or it moved the selection:\n%s", text)
 	}
-	state.selectedEmail = "user01@example.invalid"
+	state.selectedEmail = emails[1]
 	if text := strings.Join(a.tuiAccountRowsFor(state, 50, 12, 2), "\n"); !strings.Contains(text, tuiSelectionBar) {
 		t.Fatalf("a new selection comes back into view:\n%s", text)
 	}

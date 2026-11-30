@@ -2,13 +2,11 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/url"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -59,9 +57,11 @@ const (
 )
 
 type quotaProject struct {
-	project string
-	tier    map[string]any
-	at      time.Time
+	project    string
+	tier       map[string]any
+	tierSource string
+	tierPaid   bool
+	at         time.Time
 }
 
 type quotaBackoffState struct {
@@ -89,14 +89,19 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 	q.mu.Lock()
 	memo, ok := q.projects[email]
 	q.mu.Unlock()
-	if ok && now.Sub(memo.at) < ttl && memo.project != "" && memo.tier != nil {
+	if ok && now.Sub(memo.at) < ttl && memo.project != "" && memo.tier != nil && memo.tierSource != "" {
 		return memo, true
 	}
 	if cached := getMap(account["cloud_project_cache"]); cached != nil {
 		proj := strings.TrimSpace(getString(cached, "project_id"))
 		tier := getMap(cached["tier"])
-		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil && now.Sub(cachedAt) < ttl && proj != "" && tier != nil {
-			m := quotaProject{project: proj, tier: deepCopyMap(tier), at: cachedAt}
+		tierSource := cleanText(getString(cached, "tier_source"))
+		tierPaid, hasPaid := cached["paid"].(bool)
+		if !hasPaid && tier != nil {
+			tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current"
+		}
+		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil && now.Sub(cachedAt) < ttl && proj != "" && tier != nil && tierSource != "" {
+			m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, at: cachedAt}
 			q.mu.Lock()
 			if q.projects == nil {
 				q.projects = map[string]quotaProject{}
@@ -131,9 +136,11 @@ func (q *QuotaService) rememberProject(account Account, email string, memo quota
 	q.mu.Unlock()
 	if account != nil && memo.project != "" && memo.tier != nil {
 		account["cloud_project_cache"] = map[string]any{
-			"project_id": memo.project,
-			"tier":       deepCopyMap(memo.tier),
-			"cached_at":  isoTime(now),
+			"project_id":  memo.project,
+			"tier":        deepCopyMap(memo.tier),
+			"tier_source": memo.tierSource,
+			"paid":        memo.tierPaid,
+			"cached_at":   isoTime(now),
 		}
 	}
 }
@@ -204,70 +211,80 @@ func (q *QuotaService) FetchForAdd(ctx context.Context, account Account) (map[st
 	return q.fetchWithOptions(ctx, account, true)
 }
 
-func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, allowOnboard bool) (map[string]any, error) {
-	if !allowOnboard && q.diagnostics == nil && strings.TrimSpace(q.localHubHome) != "" {
-		if snap, ok := fetchLocalHubQuota(ctx, q.localHubHome, getString(account, "email")); ok {
-			return snap, nil
+func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard bool) (quotaProject, bool, error) {
+	if memo, ok := q.rememberedProject(account, email); ok {
+		return memo, true, nil
+	}
+	info, loadErr := q.http.cloudPostFor(ctx, access, authMethod, "loadCodeAssist", map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}})
+	if q.diagnostics != nil {
+		q.describeLoadCodeAssist(info, loadErr)
+	}
+	if loadErr != nil {
+		return quotaProject{}, false, ineligibleOr(loadErr)
+	}
+	if ineligible := eligibilityFromLoad(info); ineligible != nil {
+		return quotaProject{}, false, ineligible
+	}
+	project := extractCloudProject(info["cloudaicompanionProject"])
+	var onboardedTier map[string]any
+	if project == "" && allowOnboard {
+		var onboardErr error
+		project, onboardedTier, onboardErr = q.onboardProjectFor(ctx, access, authMethod, info)
+		if onboardErr != nil {
+			return quotaProject{}, false, onboardErr
 		}
 	}
-	ctx, closeISO := q.http.withIsolatedAccount(ctx)
-	defer closeISO()
+	if project == "" {
+		return quotaProject{}, false, fmt.Errorf("Google returned no Code Assist project") //nolint:staticcheck // "Google" is a proper noun
+	}
+	tier, source, paid := resolveCodeAssistTier(info, onboardedTier)
+	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid}, false, nil
+}
+
+func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, err error) {
 	tokenData, err := accountToken(ctx, account, q.vault)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	access, refreshed, err := q.http.accessTokenData(ctx, tokenData)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	stored := tokenData
 	if refreshed != tokenData {
 		stored = refreshed
 	}
 	if !tokenMatchesEmail(stored, getString(account, "email")) {
-		return nil, fmt.Errorf("refreshed token identity does not match the account")
+		return "", "", fmt.Errorf("refreshed token identity does not match the account")
 	}
 	if refreshed != tokenData {
 		account["token_data"] = refreshed
 		delete(account, "secret_ref")
 		rememberTokenExpiry(account, refreshed)
 	}
-	authMethod := oauthAuthMethod(decodeToken(stored))
-	email := getString(account, "email")
-	memo, remembered := q.rememberedProject(account, email)
-	project, tier := memo.project, memo.tier
-	if !remembered {
-		info, loadErr := q.http.cloudPostFor(ctx, access, authMethod, "loadCodeAssist", map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}})
-		if q.diagnostics != nil {
-			q.describeLoadCodeAssist(info, loadErr)
-		}
-		if loadErr != nil {
-			return nil, ineligibleOr(loadErr)
-		}
-		if ineligible := eligibilityFromLoad(info); ineligible != nil {
-			return nil, ineligible
-		}
-		project = extractCloudProject(info["cloudaicompanionProject"])
-		var onboardedTier map[string]any
-		if project == "" && allowOnboard {
-			var onboardErr error
-			project, onboardedTier, onboardErr = q.onboardProjectFor(ctx, access, authMethod, info)
-			if onboardErr != nil {
-				return nil, onboardErr
-			}
-		}
-		if project == "" {
-			return nil, fmt.Errorf("Google returned no Code Assist project") //nolint:staticcheck // "Google" is a proper noun
-		}
-		tier = getMap(info["paidTier"])
-		if tier == nil {
-			tier = getMap(info["currentTier"])
-		}
-		if tier == nil {
-			tier = onboardedTier
+	return access, oauthAuthMethod(decodeToken(stored)), nil
+}
+
+func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, allowOnboard bool) (map[string]any, error) {
+	// The local hub has no model list; the snapshot keeps the stored catalog,
+	// which the cloud path refreshes when this account is not the hub's.
+	if !allowOnboard && q.diagnostics == nil && strings.TrimSpace(q.localHubHome) != "" {
+		if snap, ok := fetchLocalHubQuota(ctx, q.localHubHome, getString(account, "email")); ok {
+			return withStoredModelCatalog(snap, account), nil
 		}
 	}
-	summary, err := q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
+	ctx, closeISO := q.http.withIsolatedAccount(ctx)
+	defer closeISO()
+	access, authMethod, err := q.resolveFetchAuth(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	email := getString(account, "email")
+	memo, remembered, err := q.fetchProjectAndTier(ctx, access, authMethod, account, email, allowOnboard)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": memo.project})
 	if err != nil {
 		q.forgetProject(account, email)
 		return nil, markEligibilityPassed(ineligibleOr(err))
@@ -277,7 +294,7 @@ func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, al
 	modelsLoaded := false
 	loadModels := func() (map[string]any, error) {
 		if !modelsLoaded {
-			models, modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": project})
+			models, modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": memo.project})
 			modelsLoaded = true
 		}
 		return models, modelsErr
@@ -285,18 +302,15 @@ func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, al
 	if q.diagnostics != nil {
 		q.describeModelList(loadModels())
 	}
-	tierID := cleanText(getString(tier, "id"))
+	tierID := cleanText(getString(memo.tier, "id"))
 	if tierID == "" {
 		q.forgetProject(account, email)
 		return nil, markEligibilityPassed(fmt.Errorf("Google returned no account tier")) //nolint:staticcheck // "Google" is a proper noun
 	}
 	if !remembered {
-		q.rememberProject(account, email, quotaProject{project: project, tier: tier})
+		q.rememberProject(account, email, memo)
 	}
-	tierName := tierNames[tierID]
-	if tierName == "" {
-		tierName = cleanText(firstString(tier["name"], tierID))
-	}
+	tierName := firstString(tierNames[tierID], cleanText(firstString(memo.tier["name"], tierID)))
 	groups, notes := quotaGroupsFromSummary(summary)
 	if !hasQuotaGroup(groups, "gemini") {
 		// Google's summary can leave Gemini out. The model list still carries
@@ -318,12 +332,33 @@ func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, al
 	// Reset times are Google's; on a machine whose clock is off they are moved
 	// onto this clock, so countdowns and schedules agree with what Google means.
 	shiftQuotaResets(groups, -q.http.clockSkew())
-	snapshot, err := normalizeQuotaSnapshot(map[string]any{"observed_at": isoTime(time.Now()), "tier": map[string]any{"id": tierID, "name": tierName}, "groups": groups}, getString(account, "email"))
+	tierSnap := map[string]any{"id": tierID, "name": tierName, "paid": memo.tierPaid, "source": memo.tierSource}
+	rawSnapshot := map[string]any{"observed_at": isoTime(time.Now()), "tier": tierSnap, "groups": groups}
+	if catalog := q.modelCatalog(account, loadModels); catalog != nil {
+		rawSnapshot["models"] = catalog
+	}
+	snapshot, err := normalizeQuotaSnapshot(rawSnapshot, email)
 	if err != nil {
 		q.forgetProject(account, email)
 		return nil, markEligibilityPassed(err)
 	}
 	return snapshot, nil
+}
+
+// modelCatalog returns the account's model catalog for the new snapshot: the
+// stored one while it is fresh, else one read from the model list. When the
+// model list fails the stored catalog is kept, however old.
+func (q *QuotaService) modelCatalog(account Account, loadModels func() (map[string]any, error)) map[string]any {
+	stored, _, _ := storedModelCatalog(account)
+	if modelCatalogFresh(account, time.Now()) {
+		return stored
+	}
+	if list, err := loadModels(); err == nil {
+		if catalog := modelCatalogFromModels(list, time.Now()); catalog != nil {
+			return catalog
+		}
+	}
+	return stored
 }
 
 func extractCloudProject(raw any) string {
@@ -505,78 +540,6 @@ func geminiGroupFromModels(models map[string]any, now time.Time) map[string]any 
 	}}
 }
 
-// describeQuotaGroup names a group's fields and bucket fields, never values, so
-// a missing model group can be traced to the shape of Google's answer.
-func describeQuotaGroup(group map[string]any) string {
-	buckets := getSlice(group["buckets"])
-	line := fmt.Sprintf("group %q: %d buckets, fields: %s", cleanText(getString(group, "displayName")), len(buckets), sortedKeys(group))
-	fields := map[string]any{}
-	for _, raw := range buckets {
-		for key := range getMap(raw) {
-			fields[key] = true
-		}
-	}
-	if len(fields) > 0 {
-		line += "; bucket fields: " + sortedKeys(fields)
-	}
-	return line
-}
-
-// shapeOf names the fields of a JSON value, never its values, to the given depth.
-func shapeOf(value any, depth int) string {
-	switch typed := value.(type) {
-	case map[string]any:
-		keys := make([]string, 0, len(typed))
-		for key := range typed {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, key := range keys {
-			safeKey := cleanText(key)
-			child := ""
-			if depth > 0 {
-				child = shapeOf(typed[key], depth-1)
-			}
-			if child != "" {
-				parts = append(parts, safeKey+":"+child)
-			} else {
-				parts = append(parts, safeKey)
-			}
-		}
-		return "{" + strings.Join(parts, ", ") + "}"
-	case []any:
-		if len(typed) == 0 || depth <= 0 {
-			return fmt.Sprintf("[%d]", len(typed))
-		}
-		return fmt.Sprintf("[%d]", len(typed)) + shapeOf(typed[0], depth-1)
-	}
-	return ""
-}
-
-func sortedKeys(values map[string]any) string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, cleanText(key))
-	}
-	sort.Strings(keys)
-	return strings.Join(keys, ", ")
-}
-
-// describeModelList asks for the model list and writes only its field names,
-// to see where Google reports quota that the summary does not carry.
-func (q *QuotaService) describeModelList(models map[string]any, err error) {
-	if err != nil {
-		fmt.Fprintf(q.diagnostics, "quota: fetchAvailableModels failed: %v\n", err)
-		return
-	}
-	shape := shapeOf(models, 1)
-	fmt.Fprintf(q.diagnostics, "quota: fetchAvailableModels fields: %s\n", shape)
-	if lines := modelQuotaLines(models); len(lines) > 0 {
-		fmt.Fprint(q.diagnostics, "quota: models\n  "+strings.Join(lines, "\n  ")+"\n")
-	}
-}
-
 // ineligibleOr turns a Google error that says the account must be verified
 // into an *eligibilityError and returns any other error unchanged.
 func ineligibleOr(err error) error {
@@ -587,101 +550,6 @@ func ineligibleOr(err error) error {
 		}
 	}
 	return err
-}
-
-// describeLoadCodeAssist writes the shape of Google's answer, its reason codes
-// and the hosts of any links: never a token, email, project or full link.
-func (q *QuotaService) describeLoadCodeAssist(info map[string]any, err error) {
-	var cloud *cloudError
-	if errors.As(err, &cloud) {
-		var body map[string]any
-		_ = json.Unmarshal(cloud.Body, &body)
-		lines := []string{fmt.Sprintf("loadCodeAssist HTTP %d body fields: %s", cloud.Status, shapeOf(body, 3))}
-		for _, raw := range getSlice(getMap(body["error"])["details"]) {
-			detail := getMap(raw)
-			lines = append(lines, "reason: "+cleanText(getString(detail, "reason")))
-			lines = append(lines, linkHosts(getMap(detail["metadata"]))...)
-		}
-		fmt.Fprint(q.diagnostics, "quota: "+strings.Join(lines, "\n  ")+"\n")
-		return
-	}
-	if err != nil {
-		fmt.Fprintf(q.diagnostics, "quota: loadCodeAssist failed: %v\n", err)
-		return
-	}
-	lines := []string{"loadCodeAssist fields: " + shapeOf(info, 2)}
-	for _, raw := range getSlice(info["ineligibleTiers"]) {
-		tier := getMap(raw)
-		lines = append(lines, "ineligible tier reason: "+cleanText(getString(tier, "reasonCode")))
-		lines = append(lines, linkHosts(tier)...)
-	}
-	fmt.Fprint(q.diagnostics, "quota: "+strings.Join(lines, "\n  ")+"\n")
-}
-
-// linkHosts names each link field with its host only.
-func linkHosts(fields map[string]any) []string {
-	keys := make([]string, 0, len(fields))
-	for key := range fields {
-		lower := strings.ToLower(key)
-		if strings.HasSuffix(lower, "url") || strings.HasSuffix(lower, "uri") {
-			keys = append(keys, key)
-		}
-	}
-	sort.Strings(keys)
-	lines := make([]string, 0, len(keys))
-	for _, key := range keys {
-		host := "(unparsed)"
-		if u, err := url.Parse(getString(fields, key)); err == nil && u.Hostname() != "" {
-			host = cleanText(u.Hostname())
-		}
-		lines = append(lines, cleanText(key)+" host "+host)
-	}
-	return lines
-}
-
-func quotaInfoSummary(info map[string]any) string {
-	parts := make([]string, 0, len(info))
-	for _, key := range strings.Split(sortedKeys(info), ", ") {
-		if number, ok := getFloat(info[key]); ok {
-			parts = append(parts, fmt.Sprintf("%s=%.4g", key, number))
-		} else if text, ok := info[key].(string); ok {
-			parts = append(parts, key+"="+cleanText(text))
-		} else {
-			parts = append(parts, fmt.Sprintf("%s=(%T)", key, info[key]))
-		}
-	}
-	return strings.Join(parts, ", ")
-}
-
-// modelQuotaLines lists each model that carries quotaInfo (field names only)
-// and how the model groups are made up.
-func modelQuotaLines(models map[string]any) []string {
-	lines := make([]string, 0)
-	byID := getMap(models["models"])
-	ids := make([]string, 0, len(byID))
-	for id := range byID {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		if info := getMap(getMap(byID[id])["quotaInfo"]); info != nil {
-			// Quota percentages and reset times are what `list` prints; no identity here.
-			lines = append(lines, fmt.Sprintf("model %s: quotaInfo %s", cleanText(id), quotaInfoSummary(info)))
-		}
-	}
-	for _, rawSort := range getSlice(models["agentModelSorts"]) {
-		sorted := getMap(rawSort)
-		for index, rawGroup := range getSlice(sorted["groups"]) {
-			members := make([]string, 0)
-			for _, id := range getSlice(getMap(rawGroup)["modelIds"]) {
-				if text, ok := id.(string); ok {
-					members = append(members, cleanText(text))
-				}
-			}
-			lines = append(lines, fmt.Sprintf("model group %q %d: %s", cleanText(getString(sorted, "displayName")), index+1, strings.Join(members, ", ")))
-		}
-	}
-	return lines
 }
 
 func quotaAge(account Account, now time.Time) (time.Duration, bool) {
@@ -764,16 +632,30 @@ func (q *QuotaService) refreshWhere(ctx context.Context, accounts *Accounts, for
 	return q.refreshWhereWithOptions(ctx, accounts, force, progress, pick, false)
 }
 
-func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard bool) map[string]string {
-	if q == nil || q.demo {
-		return nil
-	}
-	now := time.Now().UTC()
-	type item struct {
-		email   string
-		account Account
-	}
-	var fetch []item
+type quotaRefreshItem struct {
+	email   string
+	account Account
+}
+
+type quotaRefreshResult struct {
+	item     quotaRefreshItem
+	snapshot map[string]any
+	err      error
+}
+
+type quotaRefreshPatch struct {
+	tokenFields    map[string]any
+	hasTokenUpdate bool
+	eligibility    map[string]any
+	clearElig      bool
+	snapshot       map[string]any
+	hasSnapshot    bool
+	projectCache   map[string]any
+	clearProjCache bool
+}
+
+func (q *QuotaService) selectQuotaRefreshItems(accounts *Accounts, now time.Time, force bool, progress quotaProgress, pick func(string) bool) ([]quotaRefreshItem, int) {
+	var fetch []quotaRefreshItem
 	done := 0
 	for _, email := range accounts.Order {
 		if !pick(email) {
@@ -785,15 +667,10 @@ func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Ac
 			if progress != nil {
 				progress(done, accounts.Len(), copyAccount(account), "cached")
 			}
-		} else {
-			fetch = append(fetch, item{email, copyAccount(account)})
+			continue
 		}
+		fetch = append(fetch, quotaRefreshItem{email: email, account: copyAccount(account)})
 	}
-	errorsByEmail := make(map[string]string)
-	if len(fetch) == 0 {
-		return errorsByEmail
-	}
-	// Prioritize the active account first so its quota updates immediately.
 	if q.activeHint != nil {
 		if active := normalizeEmail(q.activeHint()); active != "" {
 			for i := 1; i < len(fetch); i++ {
@@ -804,18 +681,17 @@ func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Ac
 			}
 		}
 	}
+	return fetch, done
+}
+
+func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRefreshItem, allowOnboard bool) <-chan quotaRefreshResult {
 	workers := q.maxConcurrency
 	if workers <= 0 {
 		workers = 1
 	}
 	workers = minInt(workers, len(fetch))
-	jobs := make(chan item)
-	type result struct {
-		item     item
-		snapshot map[string]any
-		err      error
-	}
-	results := make(chan result, len(fetch))
+	jobs := make(chan quotaRefreshItem)
+	results := make(chan quotaRefreshResult, len(fetch))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -834,7 +710,7 @@ func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Ac
 				}
 				snapshot, err := q.fetchWithOptions(ctx, it.account, allowOnboard)
 				fetched++
-				results <- result{it, snapshot, err}
+				results <- quotaRefreshResult{item: it, snapshot: snapshot, err: err}
 			}
 		}()
 	}
@@ -846,121 +722,136 @@ func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Ac
 		wg.Wait()
 		close(results)
 	}()
-	type refreshPatch struct {
-		tokenFields    map[string]any
-		hasTokenUpdate bool
-		eligibility    map[string]any
-		clearElig      bool
-		snapshot       map[string]any
-		hasSnapshot    bool
-		projectCache   map[string]any
-		clearProjCache bool
+	return results
+}
+
+func (q *QuotaService) applyQuotaRefreshResult(ctx context.Context, accounts *Accounts, item quotaRefreshItem, snapshot map[string]any, fetchErr error, now time.Time) (quotaRefreshPatch, []string, string, bool) {
+	original := accounts.ByEmail[item.email]
+	patch := quotaRefreshPatch{}
+	var replaced []string
+	changed := false
+	if updated := getString(item.account, "token_data"); updated != "" && updated != getString(original, "token_data") {
+		if q.vault != nil {
+			if old, ok := saveAccountSecretWithVault(ctx, q.vault, item.account, updated); ok && old != "" {
+				replaced = append(replaced, old)
+			}
+		} else {
+			item.account["token_hash"] = hashToken(updated)
+			if rh := hashToken(tokenRefreshToken(updated)); rh != "" {
+				item.account["refresh_hash"] = rh
+			}
+			rememberTokenExpiry(item.account, updated)
+		}
+		patch.tokenFields = captureSecretFields(item.account)
+		patch.hasTokenUpdate = true
+		restoreSecretFields(original, patch.tokenFields)
+		changed = true
 	}
-	patches := make(map[string]refreshPatch, len(fetch))
+	if projCache := getMap(item.account["cloud_project_cache"]); projCache != nil {
+		original["cloud_project_cache"] = deepCopyMap(projCache)
+		patch.projectCache = deepCopyMap(projCache)
+		changed = true
+	} else if _, had := original["cloud_project_cache"]; had && fetchErr != nil {
+		delete(original, "cloud_project_cache")
+		patch.clearProjCache = true
+		changed = true
+	}
+	var ineligible *eligibilityError
+	switch {
+	case errors.As(fetchErr, &ineligible):
+		rec := ineligible.record(now)
+		original["eligibility"] = rec
+		patch.eligibility = rec
+		changed = true
+	case shouldClearEligibility(fetchErr):
+		if _, ok := original["eligibility"]; ok {
+			delete(original, "eligibility")
+			changed = true
+		}
+		patch.clearElig = true
+	}
+	q.noteRead(item.email, fetchErr)
+	if fetchErr != nil {
+		return patch, replaced, "failed", changed
+	}
+	original["quota_snapshot"] = snapshot
+	reconcileSnapshotLogLimits(original)
+	patch.snapshot = snapshot
+	patch.hasSnapshot = true
+	return patch, replaced, "synced", true
+}
+
+func (q *QuotaService) persistQuotaRefresh(ctx context.Context, accounts *Accounts, patches map[string]quotaRefreshPatch, replaced []string, errorsByEmail map[string]string) {
+	saveErr := q.store.Save(accounts)
+	if errors.Is(saveErr, errStoreConflict) && accounts.Revision != 0 {
+		if fresh, loadErr := q.store.Load(false); loadErr == nil {
+			for email, patch := range patches {
+				acc, ok := fresh.Get(email)
+				if !ok {
+					continue
+				}
+				if patch.hasTokenUpdate {
+					restoreSecretFields(acc, patch.tokenFields)
+				}
+				if patch.projectCache != nil {
+					acc["cloud_project_cache"] = patch.projectCache
+				} else if patch.clearProjCache {
+					delete(acc, "cloud_project_cache")
+				}
+				if patch.eligibility != nil {
+					acc["eligibility"] = patch.eligibility
+				} else if patch.clearElig {
+					delete(acc, "eligibility")
+				}
+				if patch.hasSnapshot {
+					acc["quota_snapshot"] = patch.snapshot
+					reconcileSnapshotLogLimits(acc)
+				}
+			}
+			saveErr = q.store.Save(fresh)
+			if saveErr == nil {
+				*accounts = *fresh
+			}
+		}
+	}
+	if saveErr != nil {
+		errorsByEmail["store"] = saveErr.Error()
+	} else if q.vault != nil {
+		deleteReplacedSecretsWithVault(ctx, q.vault, replaced)
+	}
+}
+
+func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard bool) map[string]string {
+	if q == nil || q.demo {
+		return nil
+	}
+	now := time.Now().UTC()
+	fetch, done := q.selectQuotaRefreshItems(accounts, now, force, progress, pick)
+	errorsByEmail := make(map[string]string)
+	if len(fetch) == 0 {
+		return errorsByEmail
+	}
+	results := q.runQuotaFetchWorkers(ctx, fetch, allowOnboard)
+	patches := make(map[string]quotaRefreshPatch, len(fetch))
 	changed := false
 	var replaced []string
-	for result := range results {
+	for res := range results {
 		done++
-		state := "synced"
-		original := accounts.ByEmail[result.item.email]
-		patch := refreshPatch{}
-		if updated := getString(result.item.account, "token_data"); updated != "" && updated != getString(original, "token_data") {
-			if q.vault != nil {
-				old, ok := saveAccountSecretWithVault(ctx, q.vault, result.item.account, updated)
-				if ok && old != "" {
-					replaced = append(replaced, old)
-				}
-			} else {
-				result.item.account["token_hash"] = hashToken(updated)
-				if rh := hashToken(tokenRefreshToken(updated)); rh != "" {
-					result.item.account["refresh_hash"] = rh
-				}
-				rememberTokenExpiry(result.item.account, updated)
-			}
-			patch.tokenFields = captureSecretFields(result.item.account)
-			patch.hasTokenUpdate = true
-			restoreSecretFields(original, patch.tokenFields)
-			changed = true
+		patch, rep, state, itemChanged := q.applyQuotaRefreshResult(ctx, accounts, res.item, res.snapshot, res.err, now)
+		if res.err != nil {
+			errorsByEmail[res.item.email] = res.err.Error()
 		}
-		if projCache := getMap(result.item.account["cloud_project_cache"]); projCache != nil {
-			original["cloud_project_cache"] = deepCopyMap(projCache)
-			patch.projectCache = deepCopyMap(projCache)
-			changed = true
-		} else if _, had := original["cloud_project_cache"]; had && result.err != nil {
-			delete(original, "cloud_project_cache")
-			patch.clearProjCache = true
-			changed = true
-		}
-		var ineligible *eligibilityError
-		switch {
-		case errors.As(result.err, &ineligible):
-			rec := ineligible.record(now)
-			original["eligibility"] = rec
-			patch.eligibility = rec
-			changed = true
-		case shouldClearEligibility(result.err):
-			if _, ok := original["eligibility"]; ok {
-				delete(original, "eligibility")
-				changed = true
-			}
-			patch.clearElig = true
-		}
-		q.noteRead(result.item.email, result.err)
-		if result.err != nil {
-			errorsByEmail[result.item.email] = result.err.Error()
-			state = "failed"
-		} else {
-			original["quota_snapshot"] = result.snapshot
-			reconcileSnapshotLogLimits(original)
-			patch.snapshot = result.snapshot
-			patch.hasSnapshot = true
-			changed = true
-		}
+		replaced = append(replaced, rep...)
+		changed = changed || itemChanged
 		if patch.hasTokenUpdate || patch.eligibility != nil || patch.clearElig || patch.hasSnapshot || patch.projectCache != nil || patch.clearProjCache {
-			patches[result.item.email] = patch
+			patches[res.item.email] = patch
 		}
 		if progress != nil && ctx.Err() == nil {
-			progress(done, accounts.Len(), copyAccount(original), state)
+			progress(done, accounts.Len(), copyAccount(accounts.ByEmail[res.item.email]), state)
 		}
 	}
 	if changed && ctx.Err() == nil {
-		saveErr := q.store.Save(accounts)
-		if errors.Is(saveErr, errStoreConflict) && accounts.Revision != 0 {
-			if fresh, loadErr := q.store.Load(false); loadErr == nil {
-				for email, patch := range patches {
-					acc, ok := fresh.Get(email)
-					if !ok {
-						continue
-					}
-					if patch.hasTokenUpdate {
-						restoreSecretFields(acc, patch.tokenFields)
-					}
-					if patch.projectCache != nil {
-						acc["cloud_project_cache"] = patch.projectCache
-					} else if patch.clearProjCache {
-						delete(acc, "cloud_project_cache")
-					}
-					if patch.eligibility != nil {
-						acc["eligibility"] = patch.eligibility
-					} else if patch.clearElig {
-						delete(acc, "eligibility")
-					}
-					if patch.hasSnapshot {
-						acc["quota_snapshot"] = patch.snapshot
-						reconcileSnapshotLogLimits(acc)
-					}
-				}
-				saveErr = q.store.Save(fresh)
-				if saveErr == nil {
-					*accounts = *fresh
-				}
-			}
-		}
-		if saveErr != nil {
-			errorsByEmail["store"] = saveErr.Error()
-		} else if q.vault != nil {
-			deleteReplacedSecretsWithVault(ctx, q.vault, replaced)
-		}
+		q.persistQuotaRefresh(ctx, accounts, patches, replaced, errorsByEmail)
 	}
 	return errorsByEmail
 }

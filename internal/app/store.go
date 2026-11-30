@@ -223,6 +223,21 @@ func normalizeQuotaLimits(account Account, email string) error {
 	return nil
 }
 
+func normalizeSnapshotTier(tier map[string]any) (map[string]any, bool) {
+	tierID, tierName := cleanText(getString(tier, "id")), cleanText(getString(tier, "name"))
+	if tierID == "" || tierName == "" {
+		return nil, false
+	}
+	out := map[string]any{"id": tierID, "name": tierName}
+	if paid, hasPaid := tier["paid"].(bool); hasPaid {
+		out["paid"] = paid
+	}
+	if source := cleanText(getString(tier, "source")); oneOf(source, "paid", "current", "hub") {
+		out["source"] = source
+	}
+	return out, true
+}
+
 func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 	snapshot, ok := raw.(map[string]any)
 	if !ok {
@@ -232,9 +247,8 @@ func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid quota snapshot timestamp for %s", email)
 	}
-	tier := getMap(snapshot["tier"])
-	tierID, tierName := cleanText(getString(tier, "id")), cleanText(getString(tier, "name"))
-	if tierID == "" || tierName == "" {
+	tier, ok := normalizeSnapshotTier(getMap(snapshot["tier"]))
+	if !ok {
 		return nil, fmt.Errorf("invalid quota tier for %s", email)
 	}
 	rawGroups := getSlice(snapshot["groups"])
@@ -263,7 +277,11 @@ func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 		}
 		groups = append(groups, map[string]any{"id": groupID, "name": name, "buckets": buckets})
 	}
-	return map[string]any{"observed_at": isoTime(observed), "tier": map[string]any{"id": tierID, "name": tierName}, "groups": groups}, nil
+	out := map[string]any{"observed_at": isoTime(observed), "tier": tier, "groups": groups}
+	if catalog, ok := normalizeModelCatalog(snapshot["models"]); ok {
+		out["models"] = catalog
+	}
+	return out, nil
 }
 
 func migrateAndExpire(accounts *Accounts, now time.Time) bool {

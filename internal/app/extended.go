@@ -73,6 +73,105 @@ func isRunOwnFlag(arg string) bool {
 	}
 }
 
+func applyExtendedBoolFlag(arg string, opts *extendedOptions) bool {
+	targets := map[string]*bool{
+		"-h":                 &opts.Help,
+		"--help":             &opts.Help,
+		"--json":             &opts.JSON,
+		"--force":            &opts.Force,
+		"--refresh":          &opts.Refresh,
+		"--once":             &opts.Once,
+		"--apply":            &opts.Apply,
+		"--merge":            &opts.Merge,
+		"--open":             &opts.Open,
+		"--include-secrets":  &opts.IncludeSecrets,
+		"--passphrase-stdin": &opts.PassphraseStdin,
+		"--auto-swap":        &opts.AutoSwap,
+	}
+	if ptr, ok := targets[arg]; ok {
+		*ptr = true
+		return true
+	}
+	return false
+}
+
+func applyExtendedValidatedFlag(arg string, value string, opts *extendedOptions) error {
+	switch arg {
+	case "--family":
+		if value != "" && !isQuotaFamily(value) {
+			return fmt.Errorf("invalid family %q", value)
+		}
+		opts.Family = value
+	case "--handoff":
+		mode := strings.ToLower(strings.TrimSpace(value))
+		if mode != "clean-summary" && mode != "resume" {
+			return fmt.Errorf("invalid --handoff %q (use clean-summary or resume)", value)
+		}
+		opts.Handoff = mode
+	case "--reserve":
+		opts.ReservesSet = true
+		if value != "" {
+			opts.Reserves = strings.Split(value, ",")
+		}
+	case "--interval":
+		interval, parseErr := time.ParseDuration(value)
+		if parseErr != nil || interval < time.Second || interval > 24*time.Hour {
+			return errors.New("interval must be between 1s and 24h")
+		}
+		opts.Interval = interval
+	case "--limit":
+		limit, parseErr := strconv.Atoi(value)
+		if parseErr != nil || limit < 1 || limit > 10000 {
+			return errors.New("limit must be between 1 and 10000")
+		}
+		opts.Limit = limit
+	case "--threshold":
+		threshold, parseErr := strconv.Atoi(value)
+		if parseErr != nil || threshold < 0 || threshold > 100 {
+			return errors.New("threshold must be between 0 and 100")
+		}
+		opts.Threshold = threshold
+	}
+	return nil
+}
+
+func applyExtendedValueFlag(arg string, take func() (string, error), opts *extendedOptions) (bool, error) {
+	strFlags := map[string]struct {
+		dst   *string
+		clean bool
+	}{
+		"--passphrase": {&opts.Passphrase, false},
+		"--output":     {&opts.Output, false},
+		"--dir":        {&opts.Dir, false},
+		"-d":           {&opts.Dir, false},
+		"--account":    {&opts.Account, false},
+		"--target":     {&opts.Target, true},
+		"--profile":    {&opts.Profile, false},
+		"--tag":        {&opts.Tag, true},
+		"--mode":       {&opts.Mode, false},
+		"--policy":     {&opts.Policy, false},
+	}
+	if spec, ok := strFlags[arg]; ok {
+		value, err := take()
+		if err != nil {
+			return true, err
+		}
+		if spec.clean {
+			value = cleanText(value)
+		}
+		*spec.dst = value
+		return true, nil
+	}
+	if !oneOf(arg, "--family", "--handoff", "--reserve", "--interval", "--limit", "--threshold") {
+		return false, nil
+	}
+	value, err := take()
+	if err != nil {
+		return true, err
+	}
+	return true, applyExtendedValidatedFlag(arg, value, opts)
+}
+
 func parseExtended(argv []string) (string, extendedOptions, []string, error) {
 	argv = expandFlagEquals(argv)
 	if len(argv) == 0 {
@@ -88,6 +187,13 @@ func parseExtended(argv []string) (string, extendedOptions, []string, error) {
 			opts.RunArgs = append([]string(nil), argv[i:]...)
 			break
 		}
+		if arg == "--" {
+			opts.RunArgs = append([]string(nil), argv[i+1:]...)
+			break
+		}
+		if applyExtendedBoolFlag(arg, &opts) {
+			continue
+		}
 		take := func() (string, error) {
 			if i+1 >= len(argv) {
 				return "", fmt.Errorf("%s requires a value", arg)
@@ -95,149 +201,17 @@ func parseExtended(argv []string) (string, extendedOptions, []string, error) {
 			i++
 			return argv[i], nil
 		}
-		switch arg {
-		case "-h", "--help":
-			opts.Help = true
-		case "--json":
-			opts.JSON = true
-		case "--force":
-			opts.Force = true
-		case "--refresh":
-			opts.Refresh = true
-		case "--once":
-			opts.Once = true
-		case "--apply":
-			opts.Apply = true
-		case "--merge":
-			opts.Merge = true
-		case "--open":
-			opts.Open = true
-		case "--include-secrets":
-			opts.IncludeSecrets = true
-		case "--passphrase":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Passphrase = value
-		case "--passphrase-stdin":
-			opts.PassphraseStdin = true
-		case "--output":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Output = value
-		case "--dir", "-d":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Dir = value
-		case "--account":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Account = value
-		case "--target":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Target = cleanText(value)
-		case "--profile":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Profile = value
-		case "--family":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			if value != "" && !isQuotaFamily(value) {
-				return "", opts, nil, fmt.Errorf("invalid family %q", value)
-			}
-			opts.Family = value
-		case "--tag":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Tag = cleanText(value)
-		case "--mode":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			opts.Mode = value
-		case "--auto-swap":
-			opts.AutoSwap = true
-		case "--handoff":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			switch strings.ToLower(strings.TrimSpace(value)) {
-			case "clean-summary", "resume":
-				opts.Handoff = strings.ToLower(strings.TrimSpace(value))
-			default:
-				return "", opts, nil, fmt.Errorf("invalid --handoff %q (use clean-summary or resume)", value)
-			}
-		case "--policy", "--reserve":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			if arg == "--policy" {
-				opts.Policy = value
-			} else {
-				opts.ReservesSet = true
-				if value != "" {
-					opts.Reserves = strings.Split(value, ",")
-				}
-			}
-		case "--interval":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			interval, parseErr := time.ParseDuration(value)
-			if parseErr != nil || interval < time.Second || interval > 24*time.Hour {
-				return "", opts, nil, errors.New("interval must be between 1s and 24h")
-			}
-			opts.Interval = interval
-		case "--limit":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			limit, parseErr := strconv.Atoi(value)
-			if parseErr != nil || limit < 1 || limit > 10000 {
-				return "", opts, nil, errors.New("limit must be between 1 and 10000")
-			}
-			opts.Limit = limit
-		case "--threshold":
-			value, err := take()
-			if err != nil {
-				return "", opts, nil, err
-			}
-			threshold, parseErr := strconv.Atoi(value)
-			if parseErr != nil || threshold < 0 || threshold > 100 {
-				return "", opts, nil, errors.New("threshold must be between 0 and 100")
-			}
-			opts.Threshold = threshold
-		case "--":
-			opts.RunArgs = append([]string(nil), argv[i+1:]...)
-			i = len(argv)
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return "", opts, nil, fmt.Errorf("unknown option %s", arg)
-			}
-			positional = append(positional, arg)
+		handled, err := applyExtendedValueFlag(arg, take, &opts)
+		if err != nil {
+			return "", opts, nil, err
 		}
+		if handled {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			return "", opts, nil, fmt.Errorf("unknown option %s", arg)
+		}
+		positional = append(positional, arg)
 	}
 	return command, opts, positional, nil
 }
@@ -376,6 +350,7 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 }
 
 func accountSummary(account Account, active bool) map[string]any {
+	info := resolveAccountTier(account)
 	result := map[string]any{
 		"email":      getString(account, "email"),
 		"name":       getString(account, "name"),
@@ -383,6 +358,15 @@ func accountSummary(account Account, active bool) map[string]any {
 		"protected":  accountIsProtected(account),
 		"secret_ref": getString(account, "secret_ref"),
 		"has_token":  getString(account, "token_data") != "" || getString(account, "secret_ref") != "",
+		"tier_id":    info.ID,
+		"tier_name":  info.Name,
+		"paid":       info.Paid,
+	}
+	if info.Source != "" {
+		result["tier_source"] = info.Source
+	}
+	if info.Override != "" {
+		result["paid_override"] = info.Override
 	}
 	if snapshot := getMap(account["quota_snapshot"]); snapshot != nil {
 		result["quota"] = snapshot
@@ -407,8 +391,9 @@ func accountSummary(account Account, active bool) map[string]any {
 
 func (a *Application) allAccountSummaries(ctx context.Context, accounts *Accounts) []map[string]any {
 	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
-	result := make([]map[string]any, 0, accounts.Len())
-	for _, email := range accounts.Order {
+	emails := orderedAccountEmails(accounts)
+	result := make([]map[string]any, 0, len(emails))
+	for _, email := range emails {
 		result = append(result, accountSummary(accounts.ByEmail[email], strings.EqualFold(active, email)))
 	}
 	return result
@@ -447,6 +432,83 @@ func validateAliasName(name string) error {
 		return errors.New("alias name must be 1-64 characters without spaces or slashes")
 	}
 	return nil
+}
+
+func (a *Application) cmdAccountPaidOverride(accounts *Accounts, opts extendedOptions, sub string, positional []string) int {
+	if len(positional) < 2 {
+		return a.extendedError("account "+sub, opts, fmt.Errorf("usage: account %s ACCOUNT", sub))
+	}
+	email, resolveErr := resolveConfiguredTarget(positional[1], accounts, mustSettings(a.store))
+	if resolveErr != nil || email == "" {
+		if resolveErr == nil {
+			resolveErr = errors.New("account not found")
+		}
+		return a.extendedError("account "+sub, opts, resolveErr)
+	}
+	acc := accounts.ByEmail[email]
+	current := resolveAccountTier(acc)
+	if sub == "paid" && (current.Class == tierClassFree || current.Class == tierClassUnknown) {
+		return a.extendedError("account "+sub, opts, fmt.Errorf("cannot mark %s as paid (%s tier)", email, firstString(current.Name, "unknown")))
+	}
+	if sub == "auto-paid" {
+		delete(acc, "paid_override")
+	} else {
+		acc["paid_override"] = sub
+	}
+	if err := a.store.Save(accounts); err != nil {
+		return a.extendedError("account "+sub, opts, err)
+	}
+	updated := resolveAccountTier(acc)
+	data := map[string]any{"email": email, "paid": updated.Paid, "paid_override": updated.Override}
+	if opts.JSON {
+		return a.extendedResult("account "+sub, opts, data, nil)
+	}
+	if sub == "auto-paid" {
+		mode := "non-paid"
+		if updated.Paid {
+			mode = "paid"
+		}
+		fmt.Fprintf(a.Out, "Reset paid status for %s to auto (%s).\n", email, mode)
+		return 0
+	}
+	fmt.Fprintf(a.Out, "Marked %s as %s.\n", email, sub)
+	return 0
+}
+
+func (a *Application) cmdAccountMigrate(ctx context.Context, accounts *Accounts, opts extendedOptions) int {
+	if !opts.Force {
+		return a.extendedError("account migrate", opts, errors.New("migration changes token storage; rerun with --force"))
+	}
+	migrated, skipped, remaining := 0, 0, 0
+	var replaced []string
+	for _, email := range accounts.Order {
+		account := accounts.ByEmail[email]
+		token := getString(account, "token_data")
+		if token == "" {
+			skipped++
+			continue
+		}
+		old, ok := a.saveAccountSecret(ctx, account, token)
+		if !ok {
+			skipped++
+			remaining++
+			continue
+		}
+		migrated++
+		if old != "" {
+			replaced = append(replaced, old)
+		}
+	}
+	if err := a.store.Save(accounts); err != nil {
+		return a.extendedError("account migrate", opts, err)
+	}
+	a.deleteReplacedSecrets(ctx, replaced)
+	data := map[string]any{"migrated": migrated, "skipped": skipped, "remaining_plaintext": remaining}
+	if opts.JSON {
+		return a.extendedResult("account migrate", opts, data, nil)
+	}
+	fmt.Fprintf(a.Out, "Migrated %d account(s); %d remain in legacy storage.\n", migrated, remaining)
+	return 0
 }
 
 func (a *Application) cmdAccount(ctx context.Context, opts extendedOptions, positional []string) int {
@@ -517,42 +579,12 @@ func (a *Application) cmdAccount(ctx context.Context, opts extendedOptions, posi
 			fmt.Fprintf(a.Out, "Removed protection from %s.\n", email)
 		}
 		return 0
+	case "paid", "unpaid", "auto-paid":
+		return a.cmdAccountPaidOverride(accounts, opts, sub, positional)
 	case "migrate":
-		if !opts.Force {
-			return a.extendedError("account migrate", opts, errors.New("migration changes token storage; rerun with --force"))
-		}
-		migrated, skipped, remaining := 0, 0, 0
-		var replaced []string
-		for _, email := range accounts.Order {
-			account := accounts.ByEmail[email]
-			token := getString(account, "token_data")
-			if token == "" {
-				skipped++
-				continue
-			}
-			old, ok := a.saveAccountSecret(ctx, account, token)
-			if !ok {
-				skipped++
-				remaining++
-				continue
-			}
-			migrated++
-			if old != "" {
-				replaced = append(replaced, old)
-			}
-		}
-		if err := a.store.Save(accounts); err != nil {
-			return a.extendedError("account migrate", opts, err)
-		}
-		a.deleteReplacedSecrets(ctx, replaced)
-		data := map[string]any{"migrated": migrated, "skipped": skipped, "remaining_plaintext": remaining}
-		if opts.JSON {
-			return a.extendedResult("account migrate", opts, data, nil)
-		}
-		fmt.Fprintf(a.Out, "Migrated %d account(s); %d remain in legacy storage.\n", migrated, remaining)
-		return 0
+		return a.cmdAccountMigrate(ctx, accounts, opts)
 	default:
-		return a.extendedError("account", opts, fmt.Errorf("unknown subcommand %q", sub))
+		return a.extendedError("account", opts, errors.New("usage: account <list|show|protect|unprotect|paid|unpaid|auto-paid|migrate>"))
 	}
 }
 

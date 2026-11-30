@@ -43,13 +43,31 @@ func operatorRailGlyph(color bool) string {
 	return "|"
 }
 
+// autoSwapReasonLabel names the error class that stopped the session.
+func autoSwapReasonLabel(trigger string) string {
+	switch agyErrorClass(trigger) {
+	case agyErrClassAuth:
+		return "Session expired"
+	case agyErrClassRateLimit:
+		return "Rate limited"
+	case agyErrClassModelUnavailable:
+		return "Model unavailable"
+	case agyErrClassPermission:
+		return "Permission denied"
+	case agyErrClassTransient:
+		return "Upstream error"
+	case agyErrClassUnknown:
+		return "Agent error"
+	case agyErrClassNotProvisioned:
+		return "Not provisioned"
+	}
+	return "Quota reached"
+}
+
 func formatAutoSwapBanner(trigger, family string, color bool) string {
 	p := makePalette(color)
 	rail := operatorRailGlyph(color)
-	reasonLabel := "Quota reached"
-	if trigger == "auth" {
-		reasonLabel = "Session expired"
-	}
+	reasonLabel := autoSwapReasonLabel(trigger)
 	if fam := strings.TrimSpace(family); fam != "" {
 		reasonLabel += " (" + titleWord(fam) + ")"
 	}
@@ -106,6 +124,8 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 		actionWord = "adopted"
 	case "refreshed":
 		actionWord = "refreshed session"
+	case "retried":
+		actionWord = "restarted on"
 	}
 
 	details := make([]string, 0, 2)

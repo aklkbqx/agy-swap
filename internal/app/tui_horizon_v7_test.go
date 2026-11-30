@@ -161,33 +161,60 @@ func TestHorizonV7DesktopDashboard112x34ShowsRelayTelemetryBayAndTabularLedger(t
 		}
 	}
 
-	// Dual-Pool Telemetry Bay (Claude/GPT-OSS left + Gemini right) with slim 3-row digits & micro-ticks
+	// Dual-Pool Telemetry Bay (Gemini left + Claude/GPT-OSS right) with slim 3-row digits, weekly top, & micro-ticks
 	for _, want := range []string{
-		"CLAUDE / GPT-OSS", "GEMINI", "5h & weekly reserve",
+		"GEMINI", "CLAUDE / GPT-OSS", "weekly & 5h reserve",
 		"╷ ╷ ╭─╮", "╰─┤ ╰─┤", "  ╵ ──╯", // slim 49
 		"╭─╮ ╭─╮", "╰─┤ ╰─┤", // slim 99
-		"╵", "resets in 4h 37m", "100%",
+		"╵", "resets in 5d 0h", "4h 37m", "100%",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("desktop telemetry bay missing %q:\n%s", want, plain)
 		}
 	}
-	if strings.Index(plain, "CLAUDE / GPT-OSS") > strings.Index(plain, "GEMINI") {
-		t.Fatalf("expected CLAUDE / GPT-OSS on left of GEMINI on desktop telemetry bay:\n%s", plain)
+	if strings.Index(plain, "GEMINI") > strings.Index(plain, "CLAUDE / GPT-OSS") {
+		t.Fatalf("expected GEMINI on left of CLAUDE / GPT-OSS on desktop telemetry bay:\n%s", plain)
+	}
+	wkRow, fhRow := -1, -1
+	for i, r := range lines {
+		pr := stripEscapes(r)
+		if strings.Contains(pr, "ACCOUNTS ·") {
+			break
+		}
+		if wkRow < 0 && strings.Contains(pr, "wk ") && strings.Contains(pr, "weekly") {
+			wkRow = i
+		}
+		if fhRow < 0 && strings.Contains(pr, "5h ") && strings.Contains(pr, "4h 37m") {
+			fhRow = i
+		}
+	}
+	if wkRow < 0 || fhRow < 0 || wkRow >= fhRow {
+		t.Fatalf("expected weekly rail above 5h rail (wkRow=%d, fhRow=%d):\n%s", wkRow, fhRow, plain)
 	}
 	if !strings.Contains(strings.Join(lines, "\n"), a.p.PanelBg) {
 		t.Fatalf("telemetry bay missing PanelBg")
 	}
 
-	// Single-Line Tabular Account Ledger
+	// Single-Line Tabular Account Ledger (GEMINI column left of CLAUDE / GPT)
 	for _, want := range []string{
 		"ACCOUNTS · 2", "/ filter",
-		"ACCOUNT", "TIER", "CLAUDE / GPT", "GEMINI", "RESET", "STATE",
+		"ACCOUNT", "TIER", "GEMINI", "CLAUDE / GPT", "RESET", "STATE",
 		"▎", "●", "○", "Ultra", "Pro", "active", "ready", "49%", "88%",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("desktop ledger missing %q:\n%s", want, plain)
 		}
+	}
+	var ledgerHdr string
+	for _, r := range lines {
+		pr := stripEscapes(r)
+		if strings.Contains(pr, "ACCOUNT") && strings.Contains(pr, "TIER") {
+			ledgerHdr = pr
+			break
+		}
+	}
+	if ledgerHdr == "" || strings.Index(ledgerHdr, "GEMINI") > strings.Index(ledgerHdr, "CLAUDE / GPT") {
+		t.Fatalf("expected GEMINI column before CLAUDE / GPT in ledger header (%q):\n%s", ledgerHdr, plain)
 	}
 
 	// Each account has its hitAccount target recorded and zero body repetition.
@@ -222,13 +249,16 @@ func TestHorizonV7CompactPane50x24MatchesMobileSpec(t *testing.T) {
 	plain := stripEscapes(strings.Join(lines, "\n"))
 	for _, want := range []string{
 		"┗━●", "agy/swap", "L:EN",
-		"Studio Primary", "C/G 5h", "Gem 5h",
-		"ACCOUNTS · 2", "5h reserve",
+		"Studio Primary", "Gem wk", "C/G wk", "5-hour 49%",
+		"ACCOUNTS · 2", "reserve",
 		"▎", "●", "○", "49%", "88%",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("compact 50x24 missing %q:\n%s", want, plain)
 		}
+	}
+	if strings.Index(plain, "Gem wk") > strings.Index(plain, "C/G wk") {
+		t.Fatalf("expected Gem wk before C/G wk in compact 50x24:\n%s", plain)
 	}
 }
 
@@ -460,4 +490,66 @@ func TestHorizonV7VisualSnapshots(t *testing.T) {
 	}
 	state.doctorHealthy = false
 	snap("Doctor 2-Column", 112, 34)
+}
+
+func TestHorizonV7GeminiLeftAndWeeklyTopWithMixedWindows(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	accounts := NewAccounts()
+	acc := namedPoolAccount("Mixed Pool",
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("weekly", 0.50, (5*24+21)*time.Hour)),
+		poolGroup("gemini", "Gemini models",
+			poolBucket("weekly", 0.51, (5*24+20)*time.Hour),
+			poolBucket("5h", 0.79, time.Hour+38*time.Minute)))
+	acc["email"] = "mixed@studio.dev"
+	acc["plan"] = "Ultra"
+	accounts.Set("mixed@studio.dev", acc)
+
+	a := &Application{
+		Version:     "2.28.0",
+		p:           makePalette(true),
+		color:       true,
+		renderClock: func() time.Time { return poolNow },
+	}
+	state := newTUIState(accounts, "")
+	state.active = "mixed@studio.dev"
+	state.selectedEmail = "mixed@studio.dev"
+
+	lines := a.tuiLines(state, 110, 34)
+	plain := stripEscapes(strings.Join(lines, "\n"))
+
+	if strings.Index(plain, "GEMINI") > strings.Index(plain, "CLAUDE / GPT-OSS") {
+		t.Fatalf("expected GEMINI panel on left of CLAUDE / GPT-OSS:\n%s", plain)
+	}
+	wkRow, wkResetRow, fhRow := -1, -1, -1
+	var acctRow string
+	for i, r := range lines {
+		pr := stripEscapes(r)
+		if strings.Contains(pr, "wk ") && strings.Contains(pr, "51%") {
+			wkRow = i
+		}
+		if strings.Contains(pr, "resets in 5d 20h") {
+			wkResetRow = i
+		}
+		if strings.Contains(pr, "5h ") && strings.Contains(pr, "79%") {
+			fhRow = i
+		}
+		if strings.Contains(pr, "Mixed Pool") && strings.Contains(pr, "active") {
+			acctRow = pr
+		}
+	}
+	if wkRow < 0 || wkResetRow <= wkRow || fhRow <= wkResetRow {
+		t.Fatalf("expected Gemini wk row (%d) -> weekly reset (%d) -> 5h row (%d):\n%s", wkRow, wkResetRow, fhRow, plain)
+	}
+	if acctRow == "" || strings.Index(acctRow, "51%") > strings.Index(acctRow, "50%") {
+		t.Fatalf("expected Gemini 51%% before C/G 50%% on ledger row %q", acctRow)
+	}
+
+	compactPlain := stripEscapes(strings.Join(a.tuiLines(state, 48, 24), "\n"))
+	if !strings.Contains(compactPlain, "Gem wk") || !strings.Contains(compactPlain, "C/G wk") ||
+		strings.Index(compactPlain, "Gem wk") > strings.Index(compactPlain, "C/G wk") ||
+		!strings.Contains(compactPlain, "5-hour 79%") {
+		t.Fatalf("compact layout unexpected:\n%s", compactPlain)
+	}
 }

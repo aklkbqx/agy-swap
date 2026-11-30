@@ -243,7 +243,13 @@ func TestDownstreamCommandsTreatVerifyAccountsAsUnreadyAndSuppressStaleBars(t *t
 	listOut := f.out.String()
 	verifyIdx := strings.Index(listOut, "verify@example.invalid")
 	readyIdx := strings.Index(listOut, "ready@example.invalid")
-	if verifyIdx < 0 || readyIdx < 0 || strings.Contains(listOut[verifyIdx:readyIdx], "85%") {
-		t.Fatalf("cmdList printed stale 85%% quota bar under verify account:\n%s", listOut)
+	if verifyIdx < 0 || readyIdx < 0 || readyIdx >= verifyIdx {
+		t.Fatalf("expected ready account before verify account, got readyIdx=%d verifyIdx=%d:\n%s", readyIdx, verifyIdx, listOut)
+	}
+	if !strings.Contains(listOut[readyIdx:verifyIdx], "85.00%") {
+		t.Fatalf("expected 85.00%% quota bar under ready account:\n%s", listOut)
+	}
+	if strings.Contains(listOut[verifyIdx:], "85.00%") {
+		t.Fatalf("cmdList printed stale 85.00%% quota bar under verify account:\n%s", listOut)
 	}
 }

@@ -218,6 +218,20 @@ func (a *Application) tuiSectionDividerRow(title string, count int, isAttention 
 	return fitVisible(content, width, a.p)
 }
 
+func (a *Application) tuiTierGroupDividerRow(group accountTierGroup, count, width int) string {
+	width = maxInt(1, width)
+	p := a.p
+	ruleFg := firstString(p.Track, p.DarkGray)
+	labelFg := p.muted()
+	if group.Paid {
+		labelFg = p.secondary()
+	}
+	prefix := "  " + ruleFg + "── " + labelFg + group.TUILabel + p.Reset + p.muted() + fmt.Sprintf(" · %d", count) + p.Reset + " " + ruleFg
+	dashCount := maxInt(0, width-visibleWidth(prefix))
+	content := prefix + strings.Repeat("─", dashCount) + p.Reset
+	return fitVisible(content, width, p)
+}
+
 func (a *Application) tuiWelcomeRows(width, maxRows int) []string {
 	rows := []string{a.p.Bold + a.p.White + "Welcome to agy-swap" + a.p.Reset, "No saved accounts yet."}
 	if width >= 50 {

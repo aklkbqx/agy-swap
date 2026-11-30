@@ -45,7 +45,8 @@ func TestLiveNativeTUISwitchAndCleanup(t *testing.T) {
 		}
 		seen += string(data)
 	}
-	if writeErr := conn.Write(ctx, websocket.MessageBinary, []byte("\x1b[B")); writeErr != nil {
+	// Beta User (Ultra) sorts above Alpha User (Pro, active), so Up selects Beta.
+	if writeErr := conn.Write(ctx, websocket.MessageBinary, []byte("\x1b[A")); writeErr != nil {
 		t.Fatal(writeErr)
 	}
 	if writeErr := conn.Write(ctx, websocket.MessageBinary, []byte("\r")); writeErr != nil {

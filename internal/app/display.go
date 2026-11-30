@@ -257,24 +257,28 @@ func quotaWait(account Account, now time.Time, family string) (time.Duration, bo
 }
 
 func tierBadge(account Account, p palette) string {
-	snapshot := getMap(account["quota_snapshot"])
-	tier := getMap(snapshot["tier"])
-	if name := cleanText(getString(tier, "name")); name != "" {
-		c := p.Orange
-		if getString(tier, "id") == "free-tier" {
-			c = p.Gray
-		}
-		return c + name + p.Reset
-	}
-	plan := titleWord(strings.ToLower(cleanText(firstString(account["plan"], getString(account, "tier")))))
-	if getString(account, "tier_source") != "manual" || !oneOf(plan, "Pro", "Starter", "Free") {
+	info := resolveAccountTier(account)
+	switch info.Class {
+	case tierClassUnknown:
 		return p.Gray + "Unknown" + p.Reset
+	case tierClassFree:
+		if info.Source == "manual" {
+			return p.Gray + "Free (manual)" + p.Reset
+		}
+		return p.Gray + "Free" + p.Reset
 	}
-	c := p.Gray
-	if plan == "Pro" {
-		c = p.Orange
+	if info.Source == "manual" {
+		label := titleWord(strings.ToLower(info.Name))
+		if info.Paid {
+			return p.Orange + label + " (manual)" + p.Reset
+		}
+		return p.Gray + label + " (manual · non-paid)" + p.Reset
 	}
-	return c + plan + " (manual)" + p.Reset
+	label := firstString(info.Name, accountTierBadgeForWidth(account, 8))
+	if info.Paid {
+		return p.Orange + label + p.Reset
+	}
+	return p.Gray + label + " · non-paid" + p.Reset
 }
 
 type quotaGroupHealth struct {

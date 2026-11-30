@@ -159,27 +159,50 @@ func firstNonEmptyText(values ...any) string {
 	return ""
 }
 
-func extractHubTier(resp map[string]any) (string, string) {
+func extractHubTier(resp map[string]any) (id, name, source string, paid, hasPaid bool) {
 	if resp == nil {
-		return "", ""
+		return "", "", "", false, false
 	}
-	for _, container := range []map[string]any{resp, getMap(resp["userStatus"]), getMap(resp["user_status"]), getMap(resp["planStatus"])} {
+	containers := []map[string]any{resp, getMap(resp["userStatus"]), getMap(resp["user_status"]), getMap(resp["planStatus"])}
+	for _, container := range containers {
+		if container == nil {
+			continue
+		}
+		for _, key := range []string{"paidTier", "paid_tier"} {
+			if tier := getMap(container[key]); tier != nil {
+				if tid := cleanText(getString(tier, "id")); tid != "" {
+					tname := firstNonEmptyText(tier["name"], tierNames[tid], tid)
+					isPaid := !isFreeTierID(tid)
+					if explicit, ok := tierMapExplicitPaid(tier); ok {
+						isPaid = isPaid && explicit
+					}
+					return tid, tname, "paid", isPaid, true
+				}
+			}
+		}
+		for _, key := range []string{"currentTier", "current_tier"} {
+			if tier := getMap(container[key]); tier != nil {
+				if tid := cleanText(getString(tier, "id")); tid != "" {
+					return tid, firstNonEmptyText(tier["name"], tierNames[tid], tid), "current", false, true
+				}
+			}
+		}
+	}
+	for _, container := range containers {
 		if container == nil {
 			continue
 		}
 		if tier := getMap(container["tier"]); tier != nil {
-			id := cleanText(getString(tier, "id"))
-			name := firstNonEmptyText(tier["name"], tierNames[id], id)
-			if id != "" {
-				return id, name
+			if tid := cleanText(getString(tier, "id")); tid != "" {
+				explicit, ok := tierMapExplicitPaid(tier)
+				return tid, firstNonEmptyText(tier["name"], tierNames[tid], tid), "hub", explicit, ok
 			}
 		}
-		if id := firstNonEmptyText(container["userTier"], container["user_tier"], container["tierId"]); id != "" {
-			name := firstNonEmptyText(container["tierDisplayName"], container["tier_display_name"], tierNames[id], id)
-			return id, name
+		if tid := firstNonEmptyText(container["userTier"], container["user_tier"], container["tierId"]); tid != "" {
+			return tid, firstNonEmptyText(container["tierDisplayName"], container["tier_display_name"], tierNames[tid], tid), "hub", false, false
 		}
 	}
-	return "", ""
+	return "", "", "", false, false
 }
 
 // fetchLocalHubQuota reads the active account's quota snapshot directly from a
@@ -207,13 +230,20 @@ func fetchLocalHubQuota(ctx context.Context, home, expectedEmail string) (map[st
 		if len(groups) == 0 {
 			continue
 		}
-		tierID, tierName := extractHubTier(authResp)
+		tierID, tierName, tierSource, tierPaid, hasPaid := extractHubTier(authResp)
 		if tierID == "" {
 			tierID, tierName = "unknown", "Antigravity"
 		}
+		tierMap := map[string]any{"id": tierID, "name": tierName}
+		if tierSource != "" {
+			tierMap["source"] = tierSource
+		}
+		if hasPaid {
+			tierMap["paid"] = tierPaid
+		}
 		snap, err := normalizeQuotaSnapshot(map[string]any{
 			"observed_at": isoTime(time.Now().UTC()),
-			"tier":        map[string]any{"id": tierID, "name": tierName},
+			"tier":        tierMap,
 			"groups":      groups,
 		}, expectedEmail)
 		if err != nil {

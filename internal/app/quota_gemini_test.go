@@ -156,11 +156,12 @@ func TestQuotaFetchAddsGeminiFromTheModelListWhenTheSummaryHasNone(t *testing.T)
 	}
 }
 
-func TestQuotaFetchDoesNotAskForModelsWhenTheSummaryAlreadyHasGemini(t *testing.T) {
+func TestQuotaFetchDoesNotAskForModelsWhenTheSummaryHasGeminiAndTheCatalogIsFresh(t *testing.T) {
 	var modelCalls atomic.Int32
 	summary := `{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.4,"resetTime":"2030-01-01T00:00:00Z"}]}]}`
 	server := geminiQuotaServer(t, summary, "", &modelCalls)
-	fetchQuota(t, server)
+	fresh := map[string]any{"models": map[string]any{"observed_at": isoTime(time.Now()), "available": []any{"gemini-3-flash"}}}
+	fetchQuotaFor(t, server, catalogAccount(t, fresh))
 	if modelCalls.Load() != 0 {
 		t.Fatalf("model list requested %d times, want 0", modelCalls.Load())
 	}

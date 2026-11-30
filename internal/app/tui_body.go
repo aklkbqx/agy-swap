@@ -38,40 +38,19 @@ func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
 func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width int) string {
 	p := a.p
 	muted := p.muted()
-	railW := 10
-	if width < 92 {
-		railW = 6
-	}
-	showEmail := width >= 96
-	poolCellW := 4 + 1 + railW
-	tierW := 5
-	resetW := 8
-	stateW := 12
-	if width < 86 {
-		stateW = 10
-		resetW = 7
-	}
-	emailW := 0
-	if showEmail {
-		emailW = 19
-	}
-	fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
-	if showEmail {
-		fixedW += emailW + 1
-	}
-	nameW := maxInt(10, width-fixedW)
-	accountSpan := nameW
-	if showEmail {
-		accountSpan += 1 + emailW
+	m := tuiLedgerRowMetricsFor(width)
+	accountSpan := m.nameW
+	if m.showEmail {
+		accountSpan += 1 + m.emailW
 	}
 	stTitle := tuiT(lang, "col_state")
-	padState := strings.Repeat(" ", maxInt(0, stateW-visibleWidth(stTitle))) + stTitle
+	padState := strings.Repeat(" ", maxInt(0, m.stateW-visibleWidth(stTitle))) + stTitle
 	row := "    " +
 		fitVisible(muted+tuiT(lang, "col_account")+p.Reset, accountSpan, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, tierW, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_cg")+p.Reset, poolCellW, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_gemini")+p.Reset, poolCellW, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_reset")+p.Reset, resetW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, m.tierW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_gemini")+p.Reset, m.poolCellW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_cg")+p.Reset, m.poolCellW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_reset")+p.Reset, m.resetW, p) + "  " +
 		muted + padState + p.Reset
 	return fitVisible(row, width, p)
 }
@@ -94,10 +73,7 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 		}
 	}
 	view := a.tuiAccountView(state, selectedEmail, now)
-	tierFull := tuiText(getString(getMap(getMap(account["quota_snapshot"])["tier"]), "name"))
-	if tierFull == "" {
-		tierFull = accountTierBadge(account)
-	}
+	tierFull := accountTierFullLabel(account)
 	metaLeft := fmt.Sprintf("%02d / %02d · %s · %s · %s",
 		idx, len(emails), tuiT(lang, "active_session"), tierFull, tuiT(lang, "vault_sealed"))
 	metaRight := p.Green + "● " + tuiT(lang, "live") + " · " + tuiT(lang, "synced") + p.Reset
@@ -182,6 +158,9 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	if state != nil {
 		ready, attention := state.partitionedEmails()
 		totalLedger = len(ready) + len(attention)
+		if sections := groupAccountEmailsByTier(state.accounts, ready); shouldShowTierGroupHeaders(sections) {
+			totalLedger += len(sections)
+		}
 		if len(ready) > 0 && len(attention) > 0 {
 			totalLedger += 2
 		}
@@ -261,7 +240,7 @@ func (a *Application) tuiHorizonCompactBody(state *tuiState, g tuiGeometry, _ tu
 
 	if email, account, ok := state.selectedAccount(); ok && g.bodyRows >= 8 {
 		view := a.tuiAccountView(state, email, a.renderTime())
-		tier := accountTierBadge(account)
+		tier := accountTierBadgeForWidth(account, 8)
 		rightTag := p.Blue + tier + " · " + tuiT(lang, "status_active") + p.Reset
 		if !view.active {
 			rightTag = view.status.colorOf(a) + view.status.localized(lang) + p.Reset

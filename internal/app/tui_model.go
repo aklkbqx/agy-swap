@@ -299,7 +299,7 @@ func (s *tuiState) partitionedEmails() (ready, attention []string) {
 		return nil, nil
 	}
 	query := strings.ToLower(strings.TrimSpace(s.search))
-	for _, email := range s.accounts.Order {
+	for _, email := range orderedAccountEmails(s.accounts) {
 		if query != "" {
 			account := s.accounts.ByEmail[email]
 			if !s.matchesSearch(email, account, query) {
