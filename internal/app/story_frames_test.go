@@ -23,6 +23,9 @@ func TestSiteStoryFramesTerminalEnvironment(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(siteDir, "package.json")); os.IsNotExist(err) {
 		t.Skip("site repository is not checked out")
 	}
+	if os.Getenv("AGY_SWAP_UPDATE_STORY_FRAMES") == "1" {
+		t.Run("regenerate", TestSiteStoryFrames)
+	}
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +52,140 @@ func TestSiteStoryFramesTerminalEnvironment(t *testing.T) {
 			}
 		})
 	}
+}
+
+var storyFrameLayouts = map[string]struct{ width, height int }{
+	"desktop": {120, 34},
+	"tablet":  {80, 24},
+	"stage":   {80, 38},
+	"mobile":  {48, 24},
+	"narrow":  {40, 24},
+}
+
+var storySwitchToastByLang = map[string]string{
+	"en": "Switched to beta@example.invalid",
+	"th": "สลับเป็น beta@example.invalid",
+	"ja": "切替完了: beta@example.invalid",
+	"zh": "已切换至 beta@example.invalid",
+	"ko": "전환 완료: beta@example.invalid",
+}
+
+func applyStorySceneState(state *tuiState, scene, lang string) {
+	state.lang = lang
+	state.langIndex = tuiLangIndexFor(lang)
+	switch scene {
+	case "hero":
+		state.selectedEmail = "alpha@example.invalid"
+	case "accounts":
+		state.selectedEmail = "beta@example.invalid"
+	case "quota":
+		state.selectedEmail = "gamma@example.invalid"
+	case "switch":
+		state.selectedEmail = "beta@example.invalid"
+		state.active = "beta@example.invalid"
+		toast := storySwitchToastByLang[lang]
+		if toast == "" {
+			toast = storySwitchToastByLang["en"]
+		}
+		state.showToast(toast, "success")
+		state.toastUntil = time.Time{}
+	}
+}
+
+func buildStorySceneTransitions(
+	application *Application,
+	accounts *Accounts,
+	clock time.Time,
+	scene, lang string,
+	width, height int,
+	settled []string,
+) []string {
+	transitionOffsets := []time.Duration{
+		16 * time.Millisecond,
+		48 * time.Millisecond,
+		90 * time.Millisecond,
+		140 * time.Millisecond,
+		195 * time.Millisecond,
+	}
+	animState := newTUIState(accounts, application.credentials.Current(context.Background()))
+	animState.motionEnabled = true
+	animState.startedAt = time.Time{}
+	animState.lang = lang
+	animState.langIndex = tuiLangIndexFor(lang)
+	switch scene {
+	case "hero":
+		animState.selectedEmail = "beta@example.invalid"
+	case "accounts":
+		animState.selectedEmail = "alpha@example.invalid"
+	case "quota":
+		animState.selectedEmail = "beta@example.invalid"
+	case "switch":
+		animState.selectedEmail = "gamma@example.invalid"
+	}
+	application.renderClock = func() time.Time { return clock }
+	_ = application.tuiLines(animState, width-2, height)
+
+	applyStorySceneState(animState, scene, lang)
+	if scene == "switch" {
+		animState.toastShownAt = clock
+	}
+	application.renderClock = func() time.Time { return clock }
+	prev := application.tuiLines(animState, width-2, height)
+	patches := make([]string, 0, len(transitionOffsets)+1)
+	patches = append(patches, tuiPaintDiff(settled, prev, width))
+	for _, d := range transitionOffsets[:len(transitionOffsets)-1] {
+		application.renderClock = func() time.Time { return clock.Add(d) }
+		stepLines := application.tuiLines(animState, width-2, height)
+		patches = append(patches, tuiPaintDiff(prev, stepLines, width))
+		prev = stepLines
+	}
+	return append(patches, tuiPaintDiff(prev, settled, width))
+}
+
+func buildStoryFramesJSON(t *testing.T, application *Application, accounts *Accounts, clock time.Time, version, lang string) []byte {
+	t.Helper()
+	frames := storyFrameSet{
+		Version:     version,
+		Frames:      map[string]map[string][]string{},
+		Transitions: map[string]map[string][]string{},
+	}
+	for _, scene := range []string{"hero", "accounts", "quota", "switch"} {
+		frames.Frames[scene] = map[string][]string{}
+		frames.Transitions[scene] = map[string][]string{}
+		for layout, size := range storyFrameLayouts {
+			application.renderClock = func() time.Time { return clock }
+			state := newTUIState(accounts, application.credentials.Current(context.Background()))
+			state.motionEnabled = false
+			applyStorySceneState(state, scene, lang)
+			lines := application.tuiLines(state, size.width-2, size.height)
+			if len(lines) != size.height {
+				t.Fatalf("%s/%s %s: got %d rows, want %d", lang, scene, layout, len(lines), size.height)
+			}
+			for _, line := range lines {
+				if got := visibleWidth(line); got != size.width {
+					t.Fatalf("%s/%s %s: got %d columns, want %d", lang, scene, layout, got, size.width)
+				}
+			}
+			frames.Frames[scene][layout] = lines
+			frames.Transitions[scene][layout] = buildStorySceneTransitions(application, accounts, clock, scene, lang, size.width, size.height, lines)
+		}
+	}
+	data, err := json.MarshalIndent(frames, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	if bytes.Contains(data, []byte("demo-only")) || strings.Contains(string(data), "go-keyring-base64") {
+		t.Fatal("story frames contain a demo credential")
+	}
+	return data
+}
+
+func storyFixturePath(siteDir, lang string) string {
+	if lang == "en" {
+		return filepath.Join(siteDir, "src", "generated", "tui-story-frames.json")
+	}
+	return filepath.Join(siteDir, "src", "generated", "tui-story-frames-"+lang+".json")
 }
 
 // The website's still frames are produced by the same renderer as the live TUI.
@@ -86,123 +223,25 @@ func TestSiteStoryFrames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frames := storyFrameSet{
-		Version:     manifest.Version,
-		Frames:      map[string]map[string][]string{},
-		Transitions: map[string]map[string][]string{},
-	}
-	transitionOffsets := []time.Duration{
-		16 * time.Millisecond,
-		48 * time.Millisecond,
-		90 * time.Millisecond,
-		140 * time.Millisecond,
-		195 * time.Millisecond,
-	}
-	for _, scene := range []string{"hero", "accounts", "quota", "switch"} {
-		frames.Frames[scene] = map[string][]string{}
-		frames.Transitions[scene] = map[string][]string{}
-		for layout, size := range map[string]struct{ width, height int }{
-			"desktop": {120, 34},
-			"tablet":  {80, 24},
-			"stage":   {80, 38},
-			"mobile":  {48, 24},
-			"narrow":  {40, 24},
-		} {
-			application.renderClock = func() time.Time { return clock }
-			state := newTUIState(accounts, application.credentials.Current(context.Background()))
-			state.motionEnabled = false
-			switch scene {
-			case "hero":
-				state.selectedEmail = "alpha@example.invalid"
-			case "accounts":
-				state.selectedEmail = "beta@example.invalid"
-			case "quota":
-				state.selectedEmail = "gamma@example.invalid"
-			case "switch":
-				state.selectedEmail = "beta@example.invalid"
-				state.active = "beta@example.invalid"
-				state.showToast("Switched to beta@example.invalid", "success")
-				state.toastUntil = time.Time{}
+	update := os.Getenv("AGY_SWAP_UPDATE_STORY_FRAMES") == "1"
+	for _, langInfo := range tuiLangOrder {
+		data := buildStoryFramesJSON(t, application, accounts, clock, manifest.Version, langInfo.Code)
+		fixturePath := storyFixturePath(siteDir, langInfo.Code)
+		if update {
+			if mkdirErr := os.MkdirAll(filepath.Dir(fixturePath), 0o755); mkdirErr != nil {
+				t.Fatal(mkdirErr)
 			}
-			lines := application.tuiLines(state, size.width-2, size.height)
-			if len(lines) != size.height {
-				t.Fatalf("%s %s: got %d rows, want %d", scene, layout, len(lines), size.height)
+			if writeErr := os.WriteFile(fixturePath, data, 0o644); writeErr != nil {
+				t.Fatal(writeErr)
 			}
-			for _, line := range lines {
-				if got := visibleWidth(line); got != size.width {
-					t.Fatalf("%s %s: got %d columns, want %d", scene, layout, got, size.width)
-				}
-			}
-			frames.Frames[scene][layout] = lines
-
-			// Build deterministic transition diff patches from the preceding beat.
-			animState := newTUIState(accounts, application.credentials.Current(context.Background()))
-			animState.motionEnabled = true
-			animState.startedAt = time.Time{}
-			switch scene {
-			case "hero":
-				animState.selectedEmail = "beta@example.invalid"
-			case "accounts":
-				animState.selectedEmail = "alpha@example.invalid"
-			case "quota":
-				animState.selectedEmail = "beta@example.invalid"
-			case "switch":
-				animState.selectedEmail = "gamma@example.invalid"
-			}
-			application.renderClock = func() time.Time { return clock }
-			_ = application.tuiLines(animState, size.width-2, size.height)
-			switch scene {
-			case "hero":
-				animState.selectedEmail = "alpha@example.invalid"
-			case "accounts":
-				animState.selectedEmail = "beta@example.invalid"
-			case "quota":
-				animState.selectedEmail = "gamma@example.invalid"
-			case "switch":
-				animState.selectedEmail = "beta@example.invalid"
-				animState.active = "beta@example.invalid"
-				animState.showToast("Switched to beta@example.invalid", "success")
-				animState.toastShownAt = clock
-				animState.toastUntil = time.Time{}
-			}
-			// Prime tweens at t=0 before sampling the 60fps ease steps.
-			application.renderClock = func() time.Time { return clock }
-			prev := application.tuiLines(animState, size.width-2, size.height)
-			patches := make([]string, 0, len(transitionOffsets)+1)
-			patches = append(patches, tuiPaintDiff(lines, prev, size.width))
-			for _, d := range transitionOffsets[:len(transitionOffsets)-1] {
-				application.renderClock = func() time.Time { return clock.Add(d) }
-				stepLines := application.tuiLines(animState, size.width-2, size.height)
-				patches = append(patches, tuiPaintDiff(prev, stepLines, size.width))
-				prev = stepLines
-			}
-			patches = append(patches, tuiPaintDiff(prev, lines, size.width))
-			frames.Transitions[scene][layout] = patches
+			continue
 		}
-	}
-	data, err := json.MarshalIndent(frames, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data = append(data, '\n')
-	if bytes.Contains(data, []byte("demo-only")) || strings.Contains(string(data), "go-keyring-base64") {
-		t.Fatal("story frames contain a demo credential")
-	}
-	fixturePath := filepath.Join(siteDir, "src", "generated", "tui-story-frames.json")
-	if os.Getenv("AGY_SWAP_UPDATE_STORY_FRAMES") == "1" {
-		if mkdirErr := os.MkdirAll(filepath.Dir(fixturePath), 0o755); mkdirErr != nil {
-			t.Fatal(mkdirErr)
+		committed, readErr := os.ReadFile(fixturePath)
+		if readErr != nil {
+			t.Fatal(readErr)
 		}
-		if writeErr := os.WriteFile(fixturePath, data, 0o644); writeErr != nil {
-			t.Fatal(writeErr)
+		if !bytes.Equal(data, committed) {
+			t.Fatalf("site TUI frames (%s) differ from the Go renderer; regenerate with AGY_SWAP_UPDATE_STORY_FRAMES=1 go test ./internal/app -run TestSiteStoryFrames", langInfo.Code)
 		}
-		return
-	}
-	committed, err := os.ReadFile(fixturePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(data, committed) {
-		t.Fatal("site TUI frames differ from the Go renderer; regenerate with AGY_SWAP_UPDATE_STORY_FRAMES=1 go test ./internal/app -run TestSiteStoryFrames")
 	}
 }

@@ -455,12 +455,34 @@ type tuiLedgerRowMetrics struct {
 	showEmail                                                    bool
 }
 
-func tuiLedgerRowMetricsFor(rowW int) tuiLedgerRowMetrics {
-	railW := 10
-	if rowW < 92 {
-		railW = 6
+// ledgerEmailMaxW caps the email column so one long address cannot starve
+// the name column.
+const ledgerEmailMaxW = 32
+
+// tuiLedgerLongestEmail is the widest saved email, so the ledger can size its
+// email column to show every address whole.
+func tuiLedgerLongestEmail(state *tuiState) int {
+	longest := 0
+	if state == nil || state.accounts == nil {
+		return 0
 	}
-	showEmail := rowW >= 96
+	for _, email := range orderedAccountEmails(state.accounts) {
+		longest = maxInt(longest, visibleWidth(tuiText(email)))
+	}
+	return longest
+}
+
+// tuiLedgerRowMetricsFor splits a ledger row into columns. The email column
+// opens at the width of the longest email (capped) and only when the name
+// column keeps a readable width beside it.
+func tuiLedgerRowMetricsFor(rowW, longestEmail int) tuiLedgerRowMetrics {
+	railW := 10
+	switch {
+	case rowW < 74:
+		railW = 5
+	case rowW < 92:
+		railW = 7
+	}
 	poolCellW := 4 + 1 + railW
 	tierW, resetW, stateW := 6, 8, 12
 	if rowW >= 84 {
@@ -469,25 +491,23 @@ func tuiLedgerRowMetricsFor(rowW int) tuiLedgerRowMetrics {
 	if rowW < 86 {
 		stateW, resetW = 10, 7
 	}
-	emailW := 0
-	if showEmail {
-		emailW = 19
-	}
 	fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
-	if showEmail {
-		fixedW += emailW + 1
-	}
-	return tuiLedgerRowMetrics{
+	nameW := maxInt(8, rowW-fixedW)
+	emailW := minInt(longestEmail, ledgerEmailMaxW)
+	showEmail := emailW > 0 && rowW >= 96 && nameW-(emailW+1) >= 14
+	m := tuiLedgerRowMetrics{
 		rowW:      rowW,
 		railW:     railW,
 		poolCellW: poolCellW,
 		tierW:     tierW,
 		resetW:    resetW,
 		stateW:    stateW,
-		emailW:    emailW,
-		nameW:     maxInt(10, rowW-fixedW),
-		showEmail: showEmail,
+		nameW:     nameW,
 	}
+	if showEmail {
+		m.showEmail, m.emailW, m.nameW = true, emailW, nameW-(emailW+1)
+	}
+	return m
 }
 
 func tuiLedgerPoolCell(p palette, view tuiAccountView, id string, railW, poolCellW int, limitedMuted bool, boldIf string) string {
@@ -508,7 +528,7 @@ func tuiLedgerPoolCell(p palette, view tuiAccountView, id string, railW, poolCel
 	return fitVisible(tone+boldIf+pct+p.Reset+" "+bar, poolCellW, p)
 }
 
-func tuiLedgerResetText(view tuiAccountView, lang string, now time.Time) string {
+func tuiLedgerResetText(view tuiAccountView, lang string, width int, now time.Time) string {
 	switch {
 	case view.verify != nil && lang == "th":
 		return "รอยืนยัน"
@@ -518,7 +538,7 @@ func tuiLedgerResetText(view tuiAccountView, lang string, now time.Time) string 
 		return "no tok"
 	}
 	if d := accountBackIn(view.pools); d > 0 {
-		return formatDuration(d.Seconds())
+		return durationFor(d.Seconds(), width)
 	}
 	var soonest time.Duration
 	for _, pv := range view.pools {
@@ -530,7 +550,7 @@ func tuiLedgerResetText(view tuiAccountView, lang string, now time.Time) string 
 		}
 	}
 	if soonest > 0 {
-		return formatDuration(soonest.Seconds())
+		return durationFor(soonest.Seconds(), width)
 	}
 	return "—"
 }
@@ -562,7 +582,7 @@ func (a *Application) tuiHorizonLedgerRow(state *tuiState, m tuiLedgerRowMetrics
 	if limitedMuted || view.verify != nil {
 		resetFg = muted
 	}
-	resetCell := fitVisible(resetFg+tuiLedgerResetText(view, lang, now)+p.Reset, m.resetW, p)
+	resetCell := fitVisible(resetFg+tuiLedgerResetText(view, lang, m.resetW, now)+p.Reset, m.resetW, p)
 
 	stText := view.status.localized(lang)
 	stFg := a.tuiStatusColor(view.status)
@@ -591,7 +611,7 @@ func tuiScrollFocusTop(hits []string, selIdx, maxRows int) int {
 }
 
 func (a *Application) tuiHorizonAllTabularRows(state *tuiState, rowW int, lang string, now time.Time) ([]string, []string) {
-	m := tuiLedgerRowMetricsFor(rowW)
+	m := tuiLedgerRowMetricsFor(rowW, tuiLedgerLongestEmail(state))
 	ready, attention := state.partitionedEmails()
 	var allRows, allHits []string
 	sections := groupAccountEmailsByTier(state.accounts, ready)
@@ -675,8 +695,11 @@ func (a *Application) tuiHorizonCompactRow(state *tuiState, email, lang string, 
 		rightTxt = "no tok"
 		rightFg = p.Red
 	case view.status == statusLimited:
-		if d := accountBackIn(view.pools); d > 0 {
+		if d, win := accountBackInWindow(view.pools); d > 0 {
 			rightTxt = formatDuration(d.Seconds())
+			if win == "5h" && rowW >= 42 {
+				rightTxt = "5h " + rightTxt
+			}
 		} else {
 			rightTxt = "0%"
 		}

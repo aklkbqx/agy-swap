@@ -435,9 +435,15 @@ func TestTUIStartupRefreshTargetsRespectSafePollMode(t *testing.T) {
 	state := newTUIState(accounts, "")
 	state.active = "active@example.com"
 	got := state.startupRefreshEmails(now, "safe")
-	want := []string{"active@example.com", "nosnap@example.com"}
+	// Safe cold-start must NOT sweep unsynced inactive accounts (nosnap@example.com).
+	want := []string{"active@example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("startupRefreshEmails(safe) = %#v, want %#v", got, want)
+	}
+	// When the active account itself has no snapshot yet, safe mode refreshes it alone.
+	state.active = "nosnap@example.com"
+	if activeNoSnap := state.startupRefreshEmails(now, "safe"); !reflect.DeepEqual(activeNoSnap, []string{"nosnap@example.com"}) {
+		t.Fatalf("startupRefreshEmails(safe, active unsynced) = %#v, want [nosnap@example.com]", activeNoSnap)
 	}
 
 	// When active is fresh (<55s) and every account already has a healthy snapshot,

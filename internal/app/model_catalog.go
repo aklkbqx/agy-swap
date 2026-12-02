@@ -211,6 +211,29 @@ func accountModelSupport(account Account, label string) (supported, known bool) 
 	return false, false
 }
 
+// accountAvailableModels returns up to limit available model ids from the
+// account's stored catalog for display in model-compatibility prompts.
+func accountAvailableModels(account Account, limit int) []string {
+	catalog, _, ok := storedModelCatalog(account)
+	if !ok {
+		return nil
+	}
+	raw := getSlice(catalog["available"])
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if id, ok := item.(string); ok && id != "" {
+			out = append(out, id)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // modelNamedInCatalogs reports whether any stored catalog lists the model,
 // usable or not. When none does, the label does not match Google's model ids
 // and "absent" says nothing about entitlement.

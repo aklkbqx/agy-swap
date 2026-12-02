@@ -15,7 +15,7 @@ go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=2.28.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.0.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
@@ -84,7 +84,7 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 - Wide (`120+` cols): account list on the left, side-by-side pool panels with large digits on the right (up to 160 cols).
 - Medium (`92-119` cols): account list on the left, stacked pool panels on the right.
 - Stacked (`64-91` cols) and compact (`28-63` cols): single-column layout with selected account gauges below the list.
-- Live quota refresh: polls the active account every 20 seconds, inactive accounts every 2 minutes, right after a pool reset time passes, and within ~10 seconds of Antigravity log activity. Code Assist project IDs are cached for 15 minutes.
+- Live quota refresh: defaults to `quota.poll_mode = "safe"` (inactive accounts are never polled in the background; the active account refreshes on local activity or manual `r`, and optional `balanced` or `live` modes opt into periodic polling). Code Assist project IDs are cached for 24 hours, manual/batch refreshes run with `quota.max_concurrency = 2` (clamped `1..4`), and volatile quota snapshots live in a separate `quota-cache.json` cache file.
 
 ### Environment variables
 
@@ -224,19 +224,36 @@ agy-swap auto-swap disable
 # Show budgets, circuit state, active supervised sessions, and the latest handoff brief
 agy-swap auto-swap status
 
-# List running agy CLI sessions across terminals with auto-swap status and swap counts
+# List running agy CLI sessions across terminals with account email, auto-swap status, and stale indicators
 agy-swap auto-swap sessions
 agy-swap auto-swap sessions --json
 
 # Clear a tripped safety circuit breaker after reviewing accounts
 agy-swap auto-swap reset
 
-# Adjust handoff brief size (4096-65536 bytes, default 16384) and wait ceiling (300-28800s, default 7200)
-agy-swap config set auto_swap.handoff_max_bytes 16384
+# Adjust handoff and safety settings (mode, pre-compact, brief size, wait ceiling, 429 cooldown)
+agy-swap config set auto_swap.mode turn-boundary
+agy-swap config set auto_swap.handoff_mode clean-summary
+agy-swap config set auto_swap.pre_compact_pct 12
+agy-swap config set auto_swap.pre_compact_min_context_tokens 50000
+agy-swap config set auto_swap.idle_before_inject_ms 2000
+agy-swap config set auto_swap.readiness_deadline_ms 10000
+agy-swap config set auto_swap.account_cooldown_after_429_seconds 900
+agy-swap config set auto_swap.handoff_max_bytes 49152
 agy-swap config set auto_swap.max_wait_seconds 7200
+agy-swap config set auto_swap.model_policy ask
+agy-swap config set auto_swap.model_prompt_timeout_seconds 60
 ```
 
-When a supervised run reaches quota exhaustion or an expired auth token, `agy-swap` reads the conversation ID from the supervised process log first, drains the process right after CLI store flush and stream-stop markers appear, prepares a clean handoff brief concurrently from `transcript_full.jsonl` (preserving recent user requests, step checklists, plans, post-checkpoint edits, command outcomes, and `git diff --stat`), and stages any recent uploaded images or plan files privately under `~/.gemini/agy-swap/handoffs/media/` with `0600` permissions and credential/ID redaction. If multiple terminals share an account when quota runs out, stale sessions adopt the already-switched account without tripping the rapid-exhaustion circuit breaker.
+Supervised recoveries and switches follow a tiered handoff strategy:
+
+- Same-account recoveries after transient upstream errors or refreshed sign-ins automatically reopen the existing conversation (`--resume`) and continue active work without starting a new session, regardless of `auto_swap.handoff_mode`.
+- Under `auto_swap.mode=turn-boundary` (default), when an interactive macOS or Linux session is idle at a turn boundary with remaining quota at or below `auto_swap.pre_compact_pct`, conversation context at or above `auto_swap.pre_compact_min_context_tokens` (default `50000`), and a healthy backup account ready, `agy-swap` injects `/compact` once per account and waits for the fresh compaction checkpoint before switching (`clean+checkpoint`). Setting `auto_swap.mode=reactive-only` skips proactive compaction. On timeout, `agy` version mismatch, typing activity, or Windows (which shows a clean-summary banner), `agy-swap` falls back to reactive handoffs without retrying compaction.
+- Cross-account switches default to a two-tier clean handoff (`auto_swap.handoff_mode=clean-summary`). Tier 1 writes a redacted 48 KB brief (`auto_swap.handoff_max_bytes`, default `49152`) carrying recent conversation turns, the active plan and step checklist, the compaction checkpoint digest, scoped diffs for edited files, user choices, and recent command errors, along with `0600` staged artifacts under `~/.gemini/agy-swap/handoffs/media/`. Tier 2 writes an accompanying `0600` on-demand context file (up to 192 KB) in `~/.gemini/agy-swap/handoffs/` with line-range pointers in the brief so the new session can inspect truncated details instead of guessing.
+- Opting in to cross-account `--resume` by setting both `auto_swap.handoff_mode=resume` and `auto_swap.allow_cross_account_resume=true` applies only to paid target accounts (Pro or Ultra). It reopens the conversation and continues active work automatically, falls back automatically to the two-tier clean handoff when the target is a free-tier account (`agy-swap doctor` warns if `auto_swap.exclude_free_tier=false`), and performs a one-shot automatic fallback to the pre-built clean handoff brief if a resumed cross-account session fails before completing its first turn without spending swap budget or tripping the circuit breaker.
+- Account safety stays fail-closed: terms-of-service halts immediately open the persistent circuit breaker on disk until you review accounts and run `agy-swap auto-swap reset`, and account-verification challenges (`VERIFY`) mark the account and halt auto-swap instead of rotating onto another account.
+
+When quota runs out or auth expires, `agy-swap` applies per-account 429 cooldown (`auto_swap.account_cooldown_after_429_seconds`), verifies applied credentials and repairs stale tokens before relaunching, preserves the active `/model` across clean-summary relaunches, and checks model availability on candidate accounts before switching. Under the default `auto_swap.model_policy=ask`, interactive sessions ask whether to wait for the same model, approve a fallback account, refresh catalogs, or stop while keeping the handoff brief; `same-model-only` waits or stops without falling back, and `allow-fallback` selects a ready fallback candidate automatically. If another terminal already rotated to a different account, `agy-swap run` prints a one-line warning with the background PIDs and adopts the active saved account or restores the last healthy session without waiting out the dwell timer.
 
 ### Diagnostics, statusline, backups, and support
 
@@ -262,7 +279,7 @@ agy-swap donate --open
 
 ### Eligibility rules
 
-`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 2 minutes, its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; `--family argon` checks the Argon pool (falling back to the Gemini pool on Ultra plans). `recommend --apply`, `next`, and bound runs refresh quotas before selecting.
+`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 10 minutes (`quota.candidate_stale_seconds`, default `600`), its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; `--family argon` checks the Argon pool (falling back to the Gemini pool on Ultra plans). `recommend --apply`, `next`, and bound runs lazily verify top candidates in ranked order and stop once a ready account is confirmed instead of refreshing every saved account.
 
 ### Ranking policies
 

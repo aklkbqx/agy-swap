@@ -3,6 +3,8 @@ package app
 import (
 	"errors"
 	"hash/fnv"
+	"sort"
+	"strings"
 	"time"
 )
 
@@ -45,88 +47,71 @@ func quotaDueAtForMode(account Account, active bool, tried, backoffUntil time.Ti
 		// Never poll VERIFY or SUSPENDED accounts automatically in the background.
 		return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 	}
+	if persisted := accountBackoffUntil(account); persisted.After(backoffUntil) {
+		backoffUntil = persisted
+	}
 	switch mode {
 	case "safe":
-		// Passive-first safe mode: idle accounts never poll in the background,
-		// except once after an exhausted pool's reset_at + per-account jitter.
-		observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
-		if err != nil {
-			// Active account without any snapshot yet may be read once on demand/activity;
-			// inactive accounts wait for explicit manual refresh or lazy selection.
-			if !active {
-				return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-			}
-			var due time.Time
-			if !tried.IsZero() {
-				due = tried.Add(quotaSafeActiveCap)
-			}
-			if backoffUntil.After(due) {
-				due = backoffUntil
-			}
-			return due
-		}
-		var due time.Time
-		if wait, _ := quotaWait(account, observed, ""); wait > 0 {
-			due = observed.Add(wait + safeResetJitter(getString(account, "email")))
-		} else {
-			// Healthy account: stay passive until activity or manual refresh.
-			return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-		}
-		if !tried.IsZero() && tried.Add(quotaSafeActiveCap).After(due) {
-			due = tried.Add(quotaSafeActiveCap)
-		}
-		if backoffUntil.After(due) {
-			due = backoffUntil
-		}
-		return due
+		return quotaDueAtSafeMode(account, active, tried, backoffUntil)
 	case "balanced":
 		every := quotaBalancedOther
 		if active {
 			every = quotaBalancedAct
 		}
-		observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
-		var due time.Time
-		if err == nil {
-			due = observed.Add(every)
-			if wait, _ := quotaWait(account, observed, ""); wait > 0 {
-				due = observed.Add(wait + safeResetJitter(getString(account, "email")))
-			}
-			if reset, ok := nextQuotaReset(account, observed); ok && reset.Add(safeResetJitter(getString(account, "email"))).Before(due) {
-				due = reset.Add(safeResetJitter(getString(account, "email")))
-			}
-		}
-		if !tried.IsZero() && tried.Add(every).After(due) {
-			due = tried.Add(every)
-		}
-		if backoffUntil.After(due) {
-			due = backoffUntil
-		}
-		return due
+		return quotaDueAtPeriodicMode(account, every, safeResetJitter(getString(account, "email")), tried, backoffUntil)
 	default:
 		every := quotaOtherEvery
 		if active {
 			every = quotaActiveEvery
 		}
-		observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
-		var due time.Time
-		if err == nil {
-			due = observed.Add(every)
-			if wait, _ := quotaWait(account, observed, ""); wait > 0 {
-				// The shared pools are used up: nothing changes before they reset.
-				due = observed.Add(wait + quotaResetSlack)
-			}
-			if reset, ok := nextQuotaReset(account, observed); ok && reset.Add(quotaResetSlack).Before(due) {
-				due = reset.Add(quotaResetSlack)
-			}
-		}
-		if !tried.IsZero() && tried.Add(every).After(due) {
-			due = tried.Add(every) // a failed read is not retried at once
-		}
-		if backoffUntil.After(due) {
-			due = backoffUntil
-		}
-		return due
+		return quotaDueAtPeriodicMode(account, every, quotaResetSlack, tried, backoffUntil)
 	}
+}
+
+func quotaDueAtSafeMode(account Account, active bool, tried, backoffUntil time.Time) time.Time {
+	// Tier-3 zero-polling: sleeping inactive accounts NEVER auto-poll in the
+	// background (even after reset_at passes).
+	if !active {
+		return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
+	var due time.Time
+	if err == nil {
+		wait, _ := quotaWait(account, observed, "")
+		if wait <= 0 {
+			// Healthy active account: stay passive until activity or manual refresh.
+			return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+		}
+		due = observed.Add(wait + safeResetJitter(getString(account, "email")))
+	}
+	if !tried.IsZero() && tried.Add(quotaSafeActiveCap).After(due) {
+		due = tried.Add(quotaSafeActiveCap)
+	}
+	if backoffUntil.After(due) {
+		due = backoffUntil
+	}
+	return due
+}
+
+func quotaDueAtPeriodicMode(account Account, every, resetSlack time.Duration, tried, backoffUntil time.Time) time.Time {
+	observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
+	var due time.Time
+	if err == nil {
+		due = observed.Add(every)
+		if wait, _ := quotaWait(account, observed, ""); wait > 0 {
+			due = observed.Add(wait + resetSlack)
+		}
+		if reset, ok := nextQuotaReset(account, observed); ok && reset.Add(resetSlack).Before(due) {
+			due = reset.Add(resetSlack)
+		}
+	}
+	if !tried.IsZero() && tried.Add(every).After(due) {
+		due = tried.Add(every)
+	}
+	if backoffUntil.After(due) {
+		due = backoffUntil
+	}
+	return due
 }
 
 // nextQuotaReset is the earliest pool reset after the snapshot was taken.
@@ -168,7 +153,173 @@ func (b *quotaBackoff) fail(now time.Time, random func() float64) time.Time {
 	return now.Add(b.wait - jitter)
 }
 
+func (b *quotaBackoff) failWithRetryAfter(now time.Time, retryAfter time.Duration, random func() float64) time.Time {
+	until := b.fail(now, random)
+	if retryAfter > 0 {
+		if raUntil := now.Add(retryAfter); raUntil.After(until) {
+			until = raUntil
+		}
+	}
+	return until
+}
+
 func (b *quotaBackoff) succeed() { b.wait = 0 }
+
+const (
+	tier2PreWarmActiveThresholdPct = 25.0
+	tier2PreWarmMaxProbes          = 3
+	tier2PreWarmFreshWindow        = 5 * time.Minute
+)
+
+// activeMinSharedPoolPct returns the minimum remaining percentage across shared
+// pools (excluding Argon) and the corresponding family name.
+func activeMinSharedPoolPct(account Account, now time.Time) (float64, string, bool) {
+	groups := quotaGroupHealthsAt(account, now)
+	found := false
+	minPct := 100.0
+	minFamily := ""
+	for _, g := range groups {
+		if g.id == poolArgon {
+			continue
+		}
+		pct := g.fraction * 100
+		if !found || pct < minPct {
+			found = true
+			minPct = pct
+			if g.id == poolThirdParty {
+				minFamily = "claude"
+			} else {
+				minFamily = g.id
+			}
+		}
+	}
+	return minPct, minFamily, found
+}
+
+type tier2PreWarmCand struct {
+	email     string
+	tierScore int
+	pct       float64
+	known     bool
+	age       time.Duration
+	hasSnap   bool
+	modelOK   bool
+	orderIdx  int
+}
+
+// tier2StandbyPreWarmEmails returns up to 1 standby email to pre-warm when
+// auto_swap.enabled && active min shared pool < 25% (walks up to 3 top candidates
+// until 1 fresh modelOK && pct >= SwitchInPct standby is confirmed; nil if satisfied).
+func tier2StandbyPreWarmEmails(accounts *Accounts, settings AppSettings, active string, now time.Time, backoff func(string) time.Time, tried map[string]time.Time) []string {
+	if accounts == nil || accounts.Len() < 2 || !settings.AutoSwap.Enabled {
+		return nil
+	}
+	activeNorm := normalizeEmail(active)
+	if activeNorm == "" {
+		return nil
+	}
+	activeAcc, ok := accounts.Get(activeNorm)
+	if !ok || activeAcc == nil {
+		return nil
+	}
+	minPct, family, hasMin := activeMinSharedPoolPct(activeAcc, now)
+	if !hasMin || minPct >= tier2PreWarmActiveThresholdPct {
+		return nil
+	}
+	cands := collectTier2StandbyCandidates(accounts, settings, activeNorm, activeAcc, family, now)
+	if len(cands) == 0 {
+		return nil
+	}
+	freshWin := minDuration(candidateStaleWindow(settings), tier2PreWarmFreshWindow)
+	switchIn := float64(settings.AutoSwap.SwitchInPct)
+	for _, c := range cands {
+		if c.hasSnap && c.age <= freshWin && c.known && c.pct >= switchIn && c.modelOK {
+			return nil
+		}
+	}
+	probes := minInt(len(cands), tier2PreWarmMaxProbes)
+	for i := 0; i < probes; i++ {
+		c := cands[i]
+		if c.hasSnap && c.age <= freshWin && c.modelOK {
+			continue
+		}
+		if backoff != nil && backoff(c.email).After(now) {
+			continue
+		}
+		if accountBackoffUntil(accounts.ByEmail[c.email]).After(now) {
+			continue
+		}
+		if tried != nil {
+			if last, ok := tried[c.email]; ok && !last.IsZero() && now.Sub(last) < quotaSafeActiveCap {
+				continue
+			}
+		}
+		return []string{c.email}
+	}
+	return nil
+}
+
+func collectTier2StandbyCandidates(accounts *Accounts, settings AppSettings, activeNorm string, activeAcc Account, family string, now time.Time) []tier2PreWarmCand {
+	cfg := settings.AutoSwap
+	activeRank := accountTierRank(activeAcc)
+	requireCatalog := cfg.ModelPolicy != "allow-fallback"
+	cands := make([]tier2PreWarmCand, 0, accounts.Len())
+	for idx, email := range accounts.Order {
+		if strings.EqualFold(email, activeNorm) {
+			continue
+		}
+		acc := accounts.ByEmail[email]
+		if acc == nil || accountIsProtected(acc) || accountIsSuspended(acc) {
+			continue
+		}
+		if _, ineligible := accountEligibility(acc); ineligible {
+			continue
+		}
+		if cfg.ExcludeFreeTier && accountIsFreeTier(acc) {
+			continue
+		}
+		rank := accountTierRank(acc)
+		if cfg.TierPolicy == "same-tier-only" && activeRank >= 0 && rank != activeRank {
+			continue
+		}
+		if wait, hasWait := accountCooldown(acc, now, family); hasWait && wait > 0 {
+			continue
+		}
+		pct, known := accountFamilyRemainingPct(acc, family)
+		age, hasSnap := quotaAge(acc, now)
+		modelOK := !requireCatalog || modelCatalogFresh(acc, now)
+		cands = append(cands, tier2PreWarmCand{
+			email:     email,
+			tierScore: tierPriorityScore(activeRank, rank, cfg.TierPolicy, cfg.PreferPaidTiers),
+			pct:       pct,
+			known:     known,
+			age:       age,
+			hasSnap:   hasSnap,
+			modelOK:   modelOK,
+			orderIdx:  idx,
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].tierScore != cands[j].tierScore {
+			return cands[i].tierScore < cands[j].tierScore
+		}
+		if cands[i].known != cands[j].known {
+			return cands[i].known
+		}
+		if cands[i].pct != cands[j].pct {
+			return cands[i].pct > cands[j].pct
+		}
+		return cands[i].orderIdx < cands[j].orderIdx
+	})
+	return cands
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
 
 // backsOff says Google refused for load (429) or failed (5xx), which more
 // requests would not fix.

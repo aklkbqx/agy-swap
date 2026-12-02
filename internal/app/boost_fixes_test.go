@@ -743,16 +743,23 @@ func TestQuotaRefreshStreamsAccountsProgressivelyAndSkipsCancelledSave(t *testin
 	}
 
 	// Now invalidate the refresh mid-flight (e.g. user deletes an account or switches)
-	// and verify the cancelled refresh does NOT write partial snapshots to disk!
+	// and verify the cancelled refresh does NOT overwrite cold accounts.json or persist
+	// the cancelled slow@example.com account.
+	beforeAccFP := StatFingerprint(f.a.paths.Accounts)
 	coord.invalidate()
 	close(releaseSlow)
-	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-time.After(80 * time.Millisecond):
+	}
 
+	if !beforeAccFP.Equal(StatFingerprint(f.a.paths.Accounts)) {
+		t.Fatal("cancelled refresh unexpectedly rewrote cold accounts.json")
+	}
 	onDisk, err := f.a.store.Load(false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap := getMap(onDisk.ByEmail["fast@example.com"]["quota_snapshot"]); snap != nil {
-		t.Fatalf("cancelled refresh unexpectedly overwrote disk store with %v", snap)
+	if snap := getMap(onDisk.ByEmail["slow@example.com"]["quota_snapshot"]); snap != nil {
+		t.Fatalf("cancelled slow account unexpectedly persisted snapshot %v", snap)
 	}
 }

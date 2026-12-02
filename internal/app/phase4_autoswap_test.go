@@ -216,6 +216,7 @@ func TestPhase4DoctorSafetyPostureAuditAndDisplayStatusBadges(t *testing.T) {
 	settings, _ := a.loadSettings()
 	settings.AutoSwap.Enabled = true
 	settings.AutoSwap.HandoffMode = "resume"
+	settings.AutoSwap.AllowCrossAccountResume = true
 	settings.IDE.ReloadMode = "rpc-fast"
 	if err := a.store.SaveSettings(settings); err != nil {
 		t.Fatal(err)

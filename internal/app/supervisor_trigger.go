@@ -50,6 +50,48 @@ func supervisorTrigger(line string, authReady bool) (agyErrorInfo, bool) {
 	return info, true
 }
 
+// supervisorFatalHaltForLine reports fail-closed account halts (TOS_VIOLATION
+// and VALIDATION_REQUIRED / verify_required) from a child agy log line so the
+// supervisor can persist CircuitOpen / verify_required and stop auto-swap
+// instead of cascading onto another account.
+func supervisorFatalHaltForLine(line string) (agyErrorInfo, bool) {
+	if !isRealAgyLogErrorLine(line) {
+		return agyErrorInfo{}, false
+	}
+	return supervisorFatalHalt(line)
+}
+
+// supervisorFatalHaltForOutput is supervisorFatalHaltForLine for piped
+// stdout/stderr output, which is not glog-formatted.
+func supervisorFatalHaltForOutput(line string) (agyErrorInfo, bool) {
+	if strings.Contains(line, "llm_monitor.go") || strings.Contains(line, "runner.go") {
+		return agyErrorInfo{}, false
+	}
+	return supervisorFatalHalt(line)
+}
+
+func supervisorFatalHalt(line string) (agyErrorInfo, bool) {
+	info := classifyAgyErrorLine(line)
+	if info.Class == agyErrClassTOS || info.Class == agyErrClassVerify {
+		return info, true
+	}
+	// Also catch TOS_VIOLATION / VALIDATION_REQUIRED returned by loadCodeAssist
+	// in the child log (which classifyAgyErrorLine filters as a background prefix).
+	body, source, ok := parseAgyErrorLogBody(line)
+	if !ok || (source != "" && agyNoiseSources[source]) {
+		return agyErrorInfo{}, false
+	}
+	lower := strings.ToLower(body)
+	if !strings.HasPrefix(lower, "failed to get load code assist response") {
+		return agyErrorInfo{}, false
+	}
+	switch cls := classifyAgyErrorMessage(lower); cls {
+	case agyErrClassTOS, agyErrClassVerify:
+		return agyErrorInfo{Class: cls, Action: agyErrorActions[cls]}, true
+	}
+	return agyErrorInfo{}, false
+}
+
 const (
 	retriedErrorWindow = 2 * time.Minute
 	retriedErrorLimit  = 3
@@ -120,10 +162,13 @@ func recoveryGroup(class agyErrorClass) agyErrorClass {
 // after a switch it halts, since another switch would likely loop. Quota and
 // rate limits keep their own swap guardrails (cooldowns, the switch threshold).
 func decideRecovery(class agyErrorClass, prev recoveryHistory, now time.Time) recoveryStep {
+	if !class.canSwap() {
+		return recoveryHalt
+	}
 	repeat := prev.Step != "" &&
 		recoveryGroup(prev.Class) == recoveryGroup(class) &&
 		now.Sub(prev.At) < recoveryRepeatWindow &&
-		class != agyErrClassQuota && class != agyErrClassRateLimit
+		class != agyErrClassQuota && class != agyErrClassRateLimit && class != agyErrClassProactive
 	if repeat {
 		if prev.Step == recoverySwitch {
 			return recoveryHalt
@@ -141,6 +186,12 @@ func decideRecovery(class agyErrorClass, prev recoveryHistory, now time.Time) re
 
 // recoveryHaltReason says why auto-swap stopped instead of recovering again.
 func recoveryHaltReason(class agyErrorClass) string {
+	switch class {
+	case agyErrClassTOS:
+		return "terms of service violation detected; stopping auto-swap"
+	case agyErrClassVerify:
+		return "account verification required; stopping auto-swap to avoid cascading across accounts"
+	}
 	return strings.ToLower(autoSwapReasonLabel(string(class))) + " again right after the last recovery; stopping auto-swap"
 }
 
@@ -157,6 +208,8 @@ func recoveryPromptLead(class agyErrorClass, step recoveryStep) string {
 		return "Session restarted after refreshing an expired sign-in."
 	}
 	switch class {
+	case agyErrClassProactive:
+		return "Session moved to another account after compacting the conversation on low quota."
 	case agyErrClassRateLimit:
 		return "Session auto-swapped after a rate limit."
 	case agyErrClassAuth:

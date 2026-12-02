@@ -372,8 +372,37 @@ func tuiWrapPanelSurface(p palette, rows []string, width int, accentFg string) [
 	return box
 }
 
+// bayRailSuffix is the plain text after a rail's percentage: the window name
+// for the weekly rail, the time left for the 5h rail.
+func bayRailSuffix(lang string, lim poolLimit, isWeekly bool, now time.Time) string {
+	if !lim.present {
+		return ""
+	}
+	if isWeekly {
+		return " · " + tuiT(lang, "win_wk_label")
+	}
+	if !lim.resetAt.IsZero() {
+		if left := lim.resetAt.Sub(now); left > 0 {
+			return " · " + formatDuration(left.Seconds())
+		}
+		return " · " + lim.resetAt.Local().Format("15:04")
+	}
+	return " · " + tuiT(lang, "win_5h_label")
+}
+
+// bayRailFixedW is the rail row width besides the bar and suffix: the
+// three-column label, the space after the bar and the percentage.
+const bayRailFixedW = 3 + 1 + 4
+
 // formatHorizonBayRail formats one telemetry rail row and its reset info line.
-func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, isWeekly bool, railW, rightW int, now time.Time) (string, string) {
+// The suffix is left out when the column has no room for it; the info line
+// falls back to shorter forms so it never needs an ellipsis.
+func poolLimitingResetPassed(pool poolView) bool {
+	return (pool.limitingWindow == "weekly" && pool.weeklyResetPassed) ||
+		(pool.limitingWindow == "5h" && pool.fiveHourResetPassed)
+}
+
+func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, isWeekly, showSuffix bool, railW, rightW int, now time.Time) (string, string) {
 	muted := p.muted()
 	if !lim.present {
 		if !isWeekly && pool.paused {
@@ -387,27 +416,54 @@ func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, 
 		label = tuiT(lang, "win_wk")
 		winLabel = tuiT(lang, "win_wk_label")
 	}
+	if (isWeekly && pool.weeklyResetPassed) || (!isWeekly && pool.fiveHourResetPassed) {
+		note := firstFitting(maxInt(6, rightW-3), "reset · verify", "reset?")
+		if isWeekly {
+			note = firstFitting(maxInt(6, rightW-3), "reset passed", "reset?")
+		}
+		line := muted + fitVisible(label, 3, p) + p.Reset + muted + note + p.Reset
+		return fitVisible(line, rightW, p), ""
+	}
 	tone := tuiHorizonPoolTone(p, poolStateFor(lim.fraction), lim.fraction)
 	bar := renderMeter(meterLine, lim.fraction, railW, tone, p.Track, p.Reset)
 	pct := fmt.Sprintf("%3d%%", int(math.Round(max(0, min(1, lim.fraction))*100)))
-	suffix := " · " + winLabel
-	if !isWeekly && !lim.resetAt.IsZero() {
-		if left := lim.resetAt.Sub(now); left > 0 {
-			suffix = " · " + formatDuration(left.Seconds())
-		} else {
-			suffix = " · " + lim.resetAt.Local().Format("15:04")
-		}
+	suffix := ""
+	if showSuffix {
+		suffix = bayRailSuffix(lang, lim, isWeekly, now)
 	}
 	line := muted + fitVisible(label, 3, p) + p.Reset + bar + " " + tone + pct + p.Reset + muted + suffix + p.Reset
 	info := ""
 	if !lim.resetAt.IsZero() {
 		if left := lim.resetAt.Sub(now); left > 0 {
-			info = p.Gray + tuiT(lang, "resets_in") + " " + formatDuration(left.Seconds()) + " · " + winLabel + p.Reset
+			resets := tuiT(lang, "resets_in") + " "
+			text := firstFitting(rightW-3,
+				resets+formatDuration(left.Seconds())+" · "+winLabel,
+				resets+formatDuration(left.Seconds()),
+				resets+compactDuration(left.Seconds()),
+				formatDuration(left.Seconds()),
+				compactDuration(left.Seconds()))
+			info = p.Gray + text + p.Reset
 		} else {
 			info = p.Yellow + "refresh due" + p.Reset
 		}
 	}
 	return fitVisible(line, rightW, p), info
+}
+
+// bayRailLayout picks one bar width for both rails of a column. Suffixes
+// are dropped, weekly first, before the bar gets narrower than minRail.
+func bayRailLayout(lang string, pool poolView, rightW int, now time.Time) (railW int, showWk, show5h bool) {
+	const minRail = 6
+	wkW := visibleWidth(bayRailSuffix(lang, pool.weekly, true, now))
+	fhW := visibleWidth(bayRailSuffix(lang, pool.fiveHour, false, now))
+	base := rightW - bayRailFixedW
+	if railW = base - maxInt(wkW, fhW); railW >= minRail {
+		return railW, true, true
+	}
+	if railW = base - fhW; railW >= minRail {
+		return railW, false, true
+	}
+	return maxInt(4, base), false, false
 }
 
 // renderHorizonBayColumn draws one pool column with slim digits and weekly-first rails.
@@ -420,14 +476,18 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 	if showSub {
 		sub = muted + tuiT(lang, "pool_reserve_sub") + p.Reset
 	}
-	if pool.state != poolPlenty {
+	if poolLimitingResetPassed(pool) {
+		sub = muted + firstFitting(maxInt(6, colW-visibleWidth(title)-1), "reset passed", "reset?") + p.Reset
+	} else if pool.state != poolPlenty {
 		sub = tuiHorizonPoolTone(p, pool.state, pool.limiting.fraction) + p.Bold + tuiT(lang, pool.state.i18nKey()) + p.Reset
 	}
 	rows := []string{colPad(rowSpread(title, sub, colW, p)), colPad("")}
 
 	pctStr := strings.TrimSuffix(poolPercent(pool.limiting.fraction), "%")
 	numColor := p.White
-	if pool.state != poolPlenty {
+	if poolLimitingResetPassed(pool) {
+		numColor = muted
+	} else if pool.state != poolPlenty {
 		numColor = tuiHorizonPoolTone(p, pool.state, pool.limiting.fraction)
 	}
 	digits := slimNumber(pctStr)
@@ -436,18 +496,14 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 		numW = visibleWidth(digits[0]) + 2
 	}
 	rightW := maxInt(14, colW-numW-1)
-	metaWidth := 11
-	if rightW < 30 {
-		metaWidth = 9
-	}
-	railW := maxInt(6, rightW-4-4-metaWidth)
+	railW, showWk, show5h := bayRailLayout(lang, pool, rightW, now)
 
 	var rightRows [4]string
 	if pool.weekly.present {
-		rwk, rwkInfo := formatHorizonBayRail(p, lang, pool, pool.weekly, true, railW, rightW, now)
+		rwk, rwkInfo := formatHorizonBayRail(p, lang, pool, pool.weekly, true, showWk, railW, rightW, now)
 		rightRows[0] = rwk
 		if pool.fiveHour.present || pool.paused {
-			r5h, r5hInfo := formatHorizonBayRail(p, lang, pool, pool.fiveHour, false, railW, rightW, now)
+			r5h, r5hInfo := formatHorizonBayRail(p, lang, pool, pool.fiveHour, false, show5h, railW, rightW, now)
 			if rwkInfo != "" {
 				rightRows[1] = "   " + rwkInfo
 			} else if r5hInfo != "" {
@@ -458,7 +514,7 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 			rightRows[1] = "   " + rwkInfo
 		}
 	} else if pool.fiveHour.present || pool.paused {
-		r5h, r5hInfo := formatHorizonBayRail(p, lang, pool, pool.fiveHour, false, railW, rightW, now)
+		r5h, r5hInfo := formatHorizonBayRail(p, lang, pool, pool.fiveHour, false, show5h, railW, rightW, now)
 		rightRows[0] = r5h
 		if r5hInfo != "" {
 			rightRows[1] = "   " + r5hInfo
@@ -476,7 +532,7 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 	}
 
 	for r := 0; r < 3; r++ {
-		numCell := numColor + p.Bold + digits[r] + p.Reset
+		numCell := numColor + digits[r] + p.Reset
 		if r == 2 {
 			numCell += muted + " %" + p.Reset
 		}
@@ -540,20 +596,78 @@ func renderHorizonBayStateCard(p palette, lang string, view tuiAccountView, acco
 	return tuiWrapPanelSurface(p, rows, width, ""), true
 }
 
+func formatShortDesktopCompanion(p palette, lang string, pool poolView, now time.Time) string {
+	muted := p.muted()
+	if !pool.weekly.present {
+		return ""
+	}
+	if pool.fiveHour.present {
+		if pool.fiveHourResetPassed {
+			return p.Track + "│" + p.Reset + " " + muted + tuiT(lang, "win_5h") + " reset · verify" + p.Reset
+		}
+		fh := pool.fiveHour
+		tone := tuiHorizonPoolTone(p, poolStateFor(fh.fraction), fh.fraction)
+		pct := fmt.Sprintf("%4s", poolPercent(fh.fraction))
+		dur := ""
+		if !fh.resetAt.IsZero() && fh.resetAt.After(now) {
+			dur = " · " + durationFor(fh.resetAt.Sub(now).Seconds(), 7)
+		}
+		return p.Track + "│" + p.Reset + " " + muted + tuiT(lang, "win_5h") + p.Reset + " " + tone + pct + p.Reset + muted + dur + p.Reset
+	}
+	if pool.paused {
+		return p.Track + "│" + p.Reset + " " + muted + tuiT(lang, "win_5h") + " " + tuiT(lang, "paused_weekly") + p.Reset
+	}
+	return ""
+}
+
 func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errReason, staleNote string, width, innerMax int, now time.Time) []string {
 	muted := p.muted()
+	innerW := width
+	if p.PanelBg == "" {
+		innerW = maxInt(8, width-4)
+	}
 	var rows []string
 	for _, pool := range ordered {
 		if len(rows) >= innerMax || (len(rows) >= innerMax-1 && errReason != "") {
 			break
 		}
-		tone := tuiHorizonPoolTone(p, pool.state, pool.limiting.fraction)
-		railW := maxInt(10, minInt(24, width-32))
-		bar := renderMeter(meterLine, pool.limiting.fraction, railW, tone, p.Track, p.Reset)
-		reset := tuiResetText(pool.limiting, now)
-		line := "  " + fitVisible(p.Gray+p.Bold+tuiBayPoolTitle(lang, pool)+p.Reset, 16, p) + " " + bar + " " +
-			p.secondary() + fitVisible(poolPercent(pool.limiting.fraction), 4, p) + p.Reset + "  " + muted + reset + p.Reset
-		rows = append(rows, line)
+		primary := pool.weekly
+		winLabel := tuiT(lang, "win_wk")
+		primaryResetPassed := pool.weeklyResetPassed
+		if !primary.present && pool.fiveHour.present {
+			primary = pool.fiveHour
+			winLabel = tuiT(lang, "win_5h")
+			primaryResetPassed = pool.fiveHourResetPassed
+		}
+		companion := formatShortDesktopCompanion(p, lang, pool, now)
+		titleW := 12
+		title := fitVisible(p.Gray+p.Bold+tightSlashLabel(tuiBayPoolTitle(lang, pool), titleW)+p.Reset, titleW, p)
+		winPrefix := muted + winLabel + p.Reset + " "
+		if primaryResetPassed {
+			line := "  " + title + " " + winPrefix + muted + "reset passed" + p.Reset
+			if companion != "" {
+				line += "  " + companion
+			}
+			rows = append(rows, fitVisible(line, innerW, p))
+			continue
+		}
+		tone := tuiHorizonPoolTone(p, poolStateFor(primary.fraction), primary.fraction)
+		pctStr := tone + fmt.Sprintf("%4s", poolPercent(primary.fraction)) + p.Reset
+		durStr := ""
+		if !primary.resetAt.IsZero() && primary.resetAt.After(now) {
+			durStr = muted + " · " + durationFor(primary.resetAt.Sub(now).Seconds(), 7) + p.Reset
+		}
+		fixedW := 2 + titleW + 1 + visibleWidth(winPrefix) + 1 + 4 + visibleWidth(durStr)
+		if companion != "" {
+			fixedW += 2 + visibleWidth(companion)
+		}
+		railW := maxInt(6, minInt(18, innerW-fixedW-2))
+		bar := renderMeter(meterLine, primary.fraction, railW, tone, p.Track, p.Reset)
+		line := "  " + title + " " + winPrefix + bar + " " + pctStr + durStr
+		if companion != "" {
+			line += "  " + companion
+		}
+		rows = append(rows, fitVisible(line, innerW, p))
 	}
 	if errReason != "" && len(rows) < innerMax {
 		rows = append(rows, "  "+p.Yellow+errReason+p.Reset)
@@ -563,16 +677,21 @@ func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errRe
 	return tuiWrapPanelSurface(p, rows, width, "")
 }
 
+// bayThreeColumnMinW is the narrowest bay that gives each of three pool
+// columns room for its rails and reset line.
+const bayThreeColumnMinW = 108
+
 func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason, staleNote string, innerW int, now time.Time) []string {
 	muted := p.muted()
 	sep := p.Track + "│" + p.Reset
 	var body []string
 	switch {
-	case len(ordered) >= 3 && innerW >= 84:
-		colW := (innerW - 4) / 3
+	case len(ordered) >= 3 && innerW >= bayThreeColumnMinW:
+		// Two " │ " separators take six columns between the three pools.
+		colW := (innerW - 6) / 3
 		c0 := renderHorizonBayColumn(p, lang, ordered[0], colW, false, errReason, staleNote, now)
 		c1 := renderHorizonBayColumn(p, lang, ordered[1], colW, false, errReason, staleNote, now)
-		c2 := renderHorizonBayColumn(p, lang, ordered[2], innerW-4-2*colW, false, errReason, staleNote, now)
+		c2 := renderHorizonBayColumn(p, lang, ordered[2], innerW-6-2*colW, false, errReason, staleNote, now)
 		for i := range c0 {
 			body = append(body, "  "+c0[i]+" "+sep+" "+c1[i]+" "+sep+" "+c2[i]+"  ")
 		}
@@ -588,6 +707,11 @@ func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason,
 			body = append(body, "  "+left[i]+" "+midSep+" "+right[i]+"  ")
 		}
 		for _, extra := range ordered[2:] {
+			if poolLimitingResetPassed(extra) {
+				extraRow := fitVisible(p.Gray+p.Bold+tuiBayPoolTitle(lang, extra)+p.Reset, 14, p) + " " + muted + "reset passed" + p.Reset
+				body = append(body, "  "+fitVisible(extraRow, innerW, p)+"  ")
+				continue
+			}
 			tone := tuiHorizonPoolTone(p, extra.state, extra.limiting.fraction)
 			railW := maxInt(10, minInt(24, innerW-36))
 			bar := renderMeter(meterLine, extra.limiting.fraction, railW, tone, p.Track, p.Reset)
@@ -658,105 +782,6 @@ func (a *Application) tuiHorizonDesktopBay(state *tuiState, width, maxRows int) 
 		}
 	}
 	return tuiWrapPanelSurface(p, framed, width, "")
-}
-
-func tuiHorizonCompactSummaryRow(p palette, lang string, account Account, pools []poolView, now time.Time) string {
-	best5h := 1.0
-	found5h := false
-	for _, pool := range pools {
-		if pool.fiveHour.present && (!found5h || pool.fiveHour.fraction < best5h) {
-			best5h = pool.fiveHour.fraction
-			found5h = true
-		}
-	}
-	summary := p.Green + tuiT(lang, "autoswap_armed") + p.Reset
-	if found5h {
-		sumTone := tuiHorizonPoolTone(p, poolStateFor(best5h), best5h)
-		summary = sumTone + fmt.Sprintf("%s %s · %s", tuiT(lang, "win_5h_label"), poolPercent(best5h), tuiT(lang, "autoswap_armed")) + p.Reset
-	}
-	if age, ok := quotaAge(account, now); ok && age > tuiStaleQuotaAge {
-		summary = p.Yellow + "updated " + formatDuration(age.Seconds()) + " ago" + p.Reset
-	}
-	return " " + summary
-}
-
-// tuiHorizonCompactBay renders the compact 3–4 row PanelBg bay for narrow panes (like 50x24).
-func (a *Application) tuiHorizonCompactBay(state *tuiState, width, maxRows int) []string {
-	if maxRows <= 0 {
-		return nil
-	}
-	lang := tuiStateLang(state)
-	p := a.p
-	muted := p.muted()
-	now := a.renderTime()
-	email, account, ok := state.selectedAccount()
-	if !ok {
-		return nil
-	}
-	view := a.tuiAccountView(state, email, now)
-	if view.verify != nil || view.needsAttention || len(view.pools) == 0 {
-		if view.verify != nil {
-			msg := "verify [w]"
-			if view.verify.URL == "" {
-				msg = "run 'agy' to verify"
-			}
-			return tuiWrapPanelSurface(p, []string{
-				" " + p.Red + p.Bold + "△ " + tuiT(lang, "verify_required") + p.Reset,
-				" " + p.secondary() + msg + p.Reset,
-			}, width, p.Red)
-		}
-		if view.needsAttention {
-			return tuiWrapPanelSurface(p, []string{
-				" " + p.Yellow + p.Bold + "△ Needs re-auth" + p.Reset,
-				" " + p.secondary() + "agy-swap add" + p.Reset,
-			}, width, p.Yellow)
-		}
-		return tuiWrapPanelSurface(p, []string{
-			" " + muted + "Waiting for quota refresh (r)" + p.Reset,
-		}, width, "")
-	}
-
-	pools := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
-	var rows []string
-	railW := maxInt(6, maxInt(8, width-2)-25)
-	for _, pool := range pools {
-		if len(rows) >= maxRows-1 && maxRows >= 3 {
-			break
-		}
-		lim := pool.weekly
-		winTag := "wk"
-		if !lim.present && pool.fiveHour.present {
-			lim = pool.fiveHour
-			winTag = "5h"
-		}
-		shortName := "Pool"
-		switch pool.id {
-		case "gemini":
-			shortName = "Gem " + winTag
-		case "third_party":
-			shortName = "C/G " + winTag
-		case "argon":
-			shortName = "Arg " + winTag
-		}
-		tone := tuiHorizonPoolTone(p, poolStateFor(lim.fraction), lim.fraction)
-		bar := renderMeter(meterLine, lim.fraction, railW, tone, p.Track, p.Reset)
-		dur := ""
-		if !lim.resetAt.IsZero() && lim.resetAt.After(now) {
-			dur = formatDuration(lim.resetAt.Sub(now).Seconds())
-		}
-		pct := fmt.Sprintf("%3s", poolPercent(lim.fraction))
-		rows = append(rows, " "+p.Gray+fitVisible(shortName, 7, p)+p.Reset+" "+bar+" "+p.secondary()+pct+p.Reset+"  "+muted+dur+p.Reset)
-	}
-	if len(rows) < maxRows {
-		rows = append(rows, tuiHorizonCompactSummaryRow(p, lang, account, pools, now))
-	}
-	if len(rows) < maxRows && width >= 38 {
-		rows = append(rows, " "+muted+tuiT(lang, "vault_sealed")+" · "+tuiT(lang, "synced")+p.Reset)
-	}
-	if len(rows) > maxRows {
-		rows = rows[:maxRows]
-	}
-	return tuiWrapPanelSurface(p, rows, width, "")
 }
 
 func (state poolState) i18nKey() string {

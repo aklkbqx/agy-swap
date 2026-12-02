@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -54,22 +55,57 @@ func (w *fileWatch) changed() bool {
 	return seen && stamp != before
 }
 
+// newAccountsFileWatch watches both cold accounts.json and hot quota-cache.json
+// so the TUI updates immediately when another process mutates either file.
+func newAccountsFileWatch(store *Store, fallbackAccountsPath string) *MultiFileWatch {
+	accountsPath := fallbackAccountsPath
+	cachePath := ""
+	if store != nil {
+		if store.paths.Accounts != "" {
+			accountsPath = store.paths.Accounts
+		}
+		cachePath = store.QuotaCachePath()
+	}
+	return NewMultiFileWatch(accountsPath, cachePath)
+}
+
+func hasActiveAgyProcess(home string) bool {
+	if len(discoverRunningIDEHubs(home)) > 0 {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	sessions, err := discoverLocalSessionsFunc("")
+	if err != nil {
+		return true
+	}
+	return len(sessions) > 0
+}
+
 // tuiActivity follows Antigravity's newest log files.
 type tuiActivity struct {
-	pollMu   sync.Mutex
-	mu       sync.Mutex
-	list     func() []string
-	files    map[string]fileStamp
-	listedAt time.Time
-	minGap   time.Duration
+	pollMu    sync.Mutex
+	mu        sync.Mutex
+	agyActive func() bool
+	list      func() []string
+	files     map[string]fileStamp
+	listedAt  time.Time
+	minGap    time.Duration
 	// at is when a log last grew; read is when the active account was read
 	// because of it.
 	at, read time.Time
 }
 
 func newTUIActivity(scanner *LogScanner) *tuiActivity {
+	var agyActive func() bool
+	if scanner != nil {
+		home := scanner.paths.Home
+		agyActive = func() bool { return hasActiveAgyProcess(home) }
+	}
 	return &tuiActivity{
-		minGap: tuiActivityGap,
+		minGap:    tuiActivityGap,
+		agyActive: agyActive,
 		list: func() []string {
 			if scanner == nil {
 				return nil
@@ -91,23 +127,30 @@ func (w *tuiActivity) poll(now time.Time) {
 	w.pollMu.Lock()
 	defer w.pollMu.Unlock()
 	if w.files == nil || now.Sub(w.listedAt) >= tuiActivityList {
-		files := map[string]fileStamp{}
-		atChanged := false
-		for _, path := range w.list() {
-			if stamp, ok := stampOf(path); ok {
-				files[path] = stamp
-				if old, known := w.files[path]; w.files != nil && (!known || old != stamp) {
-					atChanged = true
+		if w.agyActive != nil && !w.agyActive() {
+			w.listedAt = now
+			if len(w.files) == 0 {
+				return
+			}
+		} else {
+			files := map[string]fileStamp{}
+			atChanged := false
+			for _, path := range w.list() {
+				if stamp, ok := stampOf(path); ok {
+					files[path] = stamp
+					if old, known := w.files[path]; w.files != nil && (!known || old != stamp) {
+						atChanged = true
+					}
 				}
 			}
+			w.files, w.listedAt = files, now
+			if atChanged {
+				w.mu.Lock()
+				w.at = now
+				w.mu.Unlock()
+			}
+			return
 		}
-		w.files, w.listedAt = files, now
-		if atChanged {
-			w.mu.Lock()
-			w.at = now
-			w.mu.Unlock()
-		}
-		return
 	}
 	atChanged := false
 	for path, old := range w.files {
@@ -141,6 +184,96 @@ func (w *tuiActivity) markRead(now time.Time) {
 	w.read = now
 }
 
+func (w *tuiActivity) lastRead() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.read
+}
+
+func (a *Application) startTUIActivityPoll(workerCtx context.Context, activity *tuiActivity, activeEmail string, pollTime time.Time, events chan<- tuiEvent) {
+	lastRead := activity.lastRead()
+	go func() {
+		activity.poll(pollTime)
+		busy := activity.due(pollTime)
+		ev := tuiActivityPollEvent{busy: busy, now: pollTime}
+		if busy && !a.demo {
+			if fresh, vc, hit := a.checkPassiveActivityLogs(activeEmail, lastRead, pollTime); hit && fresh != nil {
+				ev.passiveAccounts = fresh
+				ev.passiveVault = vc
+				ev.passiveLimitHit = true
+			}
+		}
+		select {
+		case events <- ev:
+		case <-workerCtx.Done():
+		}
+	}()
+}
+
+// checkPassiveActivityLogs runs an incremental LogScanner scan before firing an
+// activity-triggered upstream API refresh. If a brand-new rate-limit/exhaustion
+// record for activeEmail is already in the logs, it reconciles locally and
+// avoids an unnecessary upstream Google API call.
+func (a *Application) checkPassiveActivityLogs(activeEmail string, since time.Time, now time.Time) (*Accounts, map[string]bool, bool) {
+	email := normalizeEmail(activeEmail)
+	if a == nil || a.store == nil || a.store.scanner == nil || email == "" {
+		return nil, nil, false
+	}
+	_, evidence, err := a.store.scanner.Scan()
+	if err != nil {
+		return nil, nil, false
+	}
+	cutoff := since
+	if cutoff.IsZero() {
+		cutoff = now.Add(-2 * time.Minute)
+	}
+	hit := false
+	for _, rec := range evidence[email] {
+		if rec.State != "limited" || rec.Limit == nil {
+			continue
+		}
+		obs, err1 := parseUTC(rec.ObservedAt)
+		reset, err2 := parseUTC(rec.Limit.ResetAt)
+		if err1 == nil && err2 == nil && obs.After(cutoff) && reset.After(now) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return nil, nil, false
+	}
+	fresh, loadErr := a.store.Load(true)
+	if loadErr != nil || fresh == nil {
+		return nil, nil, false
+	}
+	return fresh, a.warmVaultCache(context.Background(), fresh), true
+}
+
+// accountNeedsPostSwitchVerify reports whether a freshly switched-to account
+// should trigger a non-blocking 1-account background verification (stale,
+// missing snapshot, or any reset window passed) to surface cross-machine drain.
+func accountNeedsPostSwitchVerify(account Account, now time.Time) bool {
+	if account == nil {
+		return false
+	}
+	if getString(account, "token_data") == "" && getString(account, "secret_ref") == "" {
+		return false
+	}
+	if _, ineligible := accountEligibility(account); ineligible {
+		return false
+	}
+	age, hasSnap := quotaAge(account, now)
+	if !hasSnap || age >= quotaCache-quotaDueSlack {
+		return true
+	}
+	for _, st := range effectivePoolResetStates(account, now) {
+		if st.FiveHourResetPassed || st.WeeklyResetPassed || st.Stale {
+			return true
+		}
+	}
+	return false
+}
+
 // startupRefreshNeededFor reports whether email needs an initial passive
 // refresh when opening the TUI under safe polling.
 func (s *tuiState) startupRefreshNeededFor(email string, now time.Time) bool {
@@ -159,7 +292,7 @@ func (s *tuiState) startupRefreshNeededFor(email string, now time.Time) bool {
 	}
 	age, hasSnap := quotaAge(account, now)
 	if !hasSnap {
-		return true
+		return strings.EqualFold(email, s.active)
 	}
 	if strings.EqualFold(email, s.active) {
 		return age >= quotaCache-quotaDueSlack
@@ -217,7 +350,28 @@ func (s *tuiState) dueEmailsForMode(now time.Time, tried map[string]time.Time, b
 			due = append(due, email)
 		}
 	}
+	preWarmTried := tried
+	if preWarmTried == nil {
+		if s.preWarmTried == nil {
+			s.preWarmTried = map[string]time.Time{}
+		}
+		preWarmTried = s.preWarmTried
+	}
+	for _, email := range tier2StandbyPreWarmEmails(s.accounts, s.settings, s.active, now, backoff, preWarmTried) {
+		if !containsEmailFold(due, email) {
+			due = append(due, email)
+		}
+	}
 	return due
+}
+
+func containsEmailFold(list []string, target string) bool {
+	for _, item := range list {
+		if strings.EqualFold(item, target) {
+			return true
+		}
+	}
+	return false
 }
 
 type tuiAccountProgressEvent struct {
@@ -303,65 +457,73 @@ func (r *tuiRefreshCoordinator) startFor(emails []string, force, quiet, syncLogs
 	}
 	go func() {
 		defer cancel()
-		if revision == 1 && !r.app.demo {
-			r.app.reconcileActiveSession(reqCtx)
-		}
+		r.runRefreshWorker(reqCtx, revision, emails, force, syncLogs)
+	}()
+}
+
+func (r *tuiRefreshCoordinator) makeProgressHandler(reqCtx context.Context, revision uint64) quotaProgress {
+	return func(index, total int, account Account, status string) {
 		if reqCtx.Err() != nil {
 			return
 		}
-		fresh, loadErr := r.app.store.Load(!r.app.demo && syncLogs)
-		errs := map[string]string{}
-		if loadErr == nil && fresh != nil && fresh.Len() > 0 && !r.app.demo && r.app.quota != nil {
-			onProgress := func(index, total int, account Account, status string) {
-				if reqCtx.Err() != nil {
-					return
-				}
-				email := normalizeEmail(getString(account, "email"))
-				if email == "" {
-					return
-				}
-				var vp *bool
-				if ref := getString(account, "secret_ref"); ref != "" && getString(account, "token_data") == "" && r.app.vault != nil {
-					_, present := r.app.vault.Get(reqCtx, ref)
-					vp = &present
-				}
-				select {
-				case r.events <- tuiAccountProgressEvent{
-					revision:     revision,
-					email:        email,
-					account:      account,
-					vaultPresent: vp,
-					index:        index,
-					total:        total,
-				}:
-				case <-reqCtx.Done():
-				}
-			}
-			switch {
-			case emails == nil:
-				errs = r.app.quota.Refresh(reqCtx, fresh, force, onProgress)
-			case len(emails) > 0:
-				errs = r.app.quota.RefreshEmailsWithProgress(reqCtx, fresh, emails, onProgress)
-			}
-		}
-		if reqCtx.Err() != nil {
+		email := normalizeEmail(getString(account, "email"))
+		if email == "" {
 			return
 		}
-		if loadErr != nil {
-			errs["store"] = loadErr.Error()
-		}
-		var vaultCache map[string]bool
-		if loadErr == nil && fresh != nil {
-			vaultCache = r.app.warmVaultCache(reqCtx, fresh)
-		}
-		if reqCtx.Err() != nil {
-			return
+		var vp *bool
+		if ref := getString(account, "secret_ref"); ref != "" && getString(account, "token_data") == "" && r.app.vault != nil {
+			present := vaultHas(reqCtx, r.app.vault, ref)
+			vp = &present
 		}
 		select {
-		case r.events <- tuiAccountsEvent{accounts: fresh, vaultCache: vaultCache, quotaErrors: errs, revision: revision}:
+		case r.events <- tuiAccountProgressEvent{
+			revision:     revision,
+			email:        email,
+			account:      account,
+			vaultPresent: vp,
+			index:        index,
+			total:        total,
+		}:
 		case <-reqCtx.Done():
 		}
-	}()
+	}
+}
+
+func (r *tuiRefreshCoordinator) runRefreshWorker(reqCtx context.Context, revision uint64, emails []string, force, syncLogs bool) {
+	if revision == 1 && !r.app.demo {
+		r.app.reconcileActiveSession(reqCtx)
+	}
+	if reqCtx.Err() != nil {
+		return
+	}
+	fresh, loadErr := r.app.store.Load(!r.app.demo && syncLogs)
+	errs := map[string]string{}
+	if loadErr == nil && fresh != nil && fresh.Len() > 0 && !r.app.demo && r.app.quota != nil {
+		onProgress := r.makeProgressHandler(reqCtx, revision)
+		switch {
+		case emails == nil:
+			errs = r.app.quota.Refresh(reqCtx, fresh, force, onProgress)
+		case len(emails) > 0:
+			errs = r.app.quota.RefreshEmailsWithProgress(reqCtx, fresh, emails, onProgress)
+		}
+	}
+	if reqCtx.Err() != nil {
+		return
+	}
+	if loadErr != nil {
+		errs["store"] = loadErr.Error()
+	}
+	var vaultCache map[string]bool
+	if loadErr == nil && fresh != nil {
+		vaultCache = r.app.warmVaultCache(reqCtx, fresh)
+	}
+	if reqCtx.Err() != nil {
+		return
+	}
+	select {
+	case r.events <- tuiAccountsEvent{accounts: fresh, vaultCache: vaultCache, quotaErrors: errs, revision: revision}:
+	case <-reqCtx.Done():
+	}
 }
 
 func (r *tuiRefreshCoordinator) invalidate() {

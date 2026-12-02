@@ -1,0 +1,173 @@
+package app
+
+import (
+	"fmt"
+	"time"
+)
+
+func compactPoolShortName(poolID, winTag string) string {
+	switch poolID {
+	case "gemini":
+		return "Gem " + winTag
+	case "third_party":
+		return "C/G " + winTag
+	case "argon":
+		return "Arg " + winTag
+	default:
+		return "Pool " + winTag
+	}
+}
+
+func renderCompactPoolWindowRow(p palette, shortName string, lim poolLimit, innerW int, now time.Time) string {
+	muted := p.muted()
+	tone := tuiHorizonPoolTone(p, poolStateFor(lim.fraction), lim.fraction)
+	pct := fmt.Sprintf("%4s", poolPercent(lim.fraction))
+	labelW := 7
+	durW := 7
+	gap := "  "
+	if innerW < 34 {
+		labelW = 6
+		durW = 4
+		gap = " "
+	}
+	dur := ""
+	if !lim.resetAt.IsZero() && lim.resetAt.After(now) {
+		dur = durationFor(lim.resetAt.Sub(now).Seconds(), durW)
+	}
+	railW := maxInt(4, innerW-(1+labelW+1+1+4+len(gap)+durW+1))
+	bar := renderMeter(meterLine, lim.fraction, railW, tone, p.Track, p.Reset)
+	durCell := fmt.Sprintf("%*s", durW, dur)
+	return " " + p.Gray + fitVisible(shortName, labelW, p) + p.Reset + " " + bar + " " + tone + pct + p.Reset + gap + muted + durCell + p.Reset
+}
+
+func renderCompactPoolPausedRow(p palette, lang, shortName string, innerW int) string {
+	muted := p.muted()
+	labelW := 7
+	if innerW < 34 {
+		labelW = 6
+	}
+	avail := maxInt(6, innerW-(1+labelW+1+1))
+	note := firstFitting(avail, tuiT(lang, "paused_weekly"), tuiT(lang, "used_up"))
+	return " " + p.Gray + fitVisible(shortName, labelW, p) + p.Reset + " " + muted + note + p.Reset
+}
+
+func renderCompactPoolResetRow(p palette, shortName string, innerW int) string {
+	muted := p.muted()
+	labelW := 7
+	if innerW < 34 {
+		labelW = 6
+	}
+	avail := maxInt(6, innerW-(1+labelW+1+1))
+	note := firstFitting(avail, "reset?")
+	return " " + p.Gray + fitVisible(shortName, labelW, p) + p.Reset + " " + muted + note + p.Reset
+}
+
+func tuiHorizonCompactSummaryRow(p palette, lang string, _ Account, _ []poolView, _ time.Time) string {
+	return " " + p.Green + tuiT(lang, "autoswap_armed") + p.Reset
+}
+
+func renderCompactBayStateCard(p palette, lang string, view tuiAccountView, width int) ([]string, bool) {
+	if view.verify != nil {
+		msg := "verify [w]"
+		if view.verify.URL == "" {
+			msg = "run 'agy' to verify"
+		}
+		return tuiWrapPanelSurface(p, []string{
+			" " + p.Red + p.Bold + "△ " + tuiT(lang, "verify_required") + p.Reset,
+			" " + p.secondary() + msg + p.Reset,
+		}, width, p.Red), true
+	}
+	if view.needsAttention {
+		return tuiWrapPanelSurface(p, []string{
+			" " + p.Yellow + p.Bold + "△ Needs re-auth" + p.Reset,
+			" " + p.secondary() + "agy-swap add" + p.Reset,
+		}, width, p.Yellow), true
+	}
+	if len(view.pools) == 0 {
+		return tuiWrapPanelSurface(p, []string{
+			" " + p.muted() + "Waiting for quota refresh (r)" + p.Reset,
+		}, width, ""), true
+	}
+	return nil, false
+}
+
+func renderCompactBayPoolRows(p palette, lang string, pools []poolView, innerW, maxRows int, now time.Time) []string {
+	var rows []string
+	if maxRows <= 2 {
+		// Ultra-short pane (e.g., 28x12): surface the tighter/limiting window per pool.
+		for _, pool := range pools {
+			if len(rows) >= maxRows {
+				break
+			}
+			winTag := "wk"
+			if pool.limitingWindow == "5h" {
+				winTag = "5h"
+			}
+			shortName := compactPoolShortName(pool.id, winTag)
+			if poolLimitingResetPassed(pool) {
+				rows = append(rows, renderCompactPoolResetRow(p, shortName, innerW))
+			} else {
+				rows = append(rows, renderCompactPoolWindowRow(p, shortName, pool.limiting, innerW, now))
+			}
+		}
+		return rows
+	}
+
+	for _, pool := range pools {
+		if len(rows) >= maxRows {
+			break
+		}
+		if pool.weekly.present {
+			shortName := compactPoolShortName(pool.id, "wk")
+			if pool.weeklyResetPassed {
+				rows = append(rows, renderCompactPoolResetRow(p, shortName, innerW))
+			} else {
+				rows = append(rows, renderCompactPoolWindowRow(p, shortName, pool.weekly, innerW, now))
+			}
+		}
+		if len(rows) < maxRows {
+			switch {
+			case pool.fiveHour.present && pool.fiveHourResetPassed:
+				rows = append(rows, renderCompactPoolResetRow(p, compactPoolShortName(pool.id, "5h"), innerW))
+			case pool.fiveHour.present:
+				rows = append(rows, renderCompactPoolWindowRow(p, compactPoolShortName(pool.id, "5h"), pool.fiveHour, innerW, now))
+			case pool.paused:
+				rows = append(rows, renderCompactPoolPausedRow(p, lang, compactPoolShortName(pool.id, "5h"), innerW))
+			}
+		}
+	}
+	return rows
+}
+
+// tuiHorizonCompactBay renders the compact PanelBg bay for narrow panes (50x24 & 28x12),
+// displaying both weekly and 5h windows per pool when vertical room allows, and
+// surfacing the limiting window (often 5h) on ultra-short panes.
+func (a *Application) tuiHorizonCompactBay(state *tuiState, width, maxRows int) []string {
+	if maxRows <= 0 {
+		return nil
+	}
+	lang := tuiStateLang(state)
+	p := a.p
+	now := a.renderTime()
+	email, account, ok := state.selectedAccount()
+	if !ok {
+		return nil
+	}
+	view := a.tuiAccountView(state, email, now)
+	if card, handled := renderCompactBayStateCard(p, lang, view, width); handled {
+		return card
+	}
+	innerW := width
+	if p.PanelBg == "" {
+		innerW = maxInt(8, width-4)
+	}
+	pools := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
+	rows := renderCompactBayPoolRows(p, lang, pools, innerW, maxRows, now)
+	if maxRows > 2 && len(rows) < maxRows {
+		rows = append(rows, tuiHorizonCompactSummaryRow(p, lang, account, pools, now))
+	}
+	if len(rows) > maxRows {
+		rows = rows[:maxRows]
+	}
+	return tuiWrapPanelSurface(p, rows, width, "")
+}

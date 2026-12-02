@@ -14,46 +14,46 @@ Set WindowBar Colorful
 Set WindowBarSize 40
 Set BorderRadius 14
 Set Margin 32
-Set MarginFill "#11151c"
+Set MarginFill "#080A0F"
 Set CursorBlink false
-Set TypingSpeed 35ms
-Set Theme { "name": "OperatorDeck", "black": "#1c2128", "red": "#f87171", "green": "#4ade80", "yellow": "#fbbf24", "blue": "#38bdf8", "magenta": "#c084fc", "cyan": "#66d9c4", "white": "#f0f6fc", "brightBlack": "#545d68", "brightRed": "#fca5a5", "brightGreen": "#86efac", "brightYellow": "#fde047", "brightBlue": "#8bb8ff", "brightMagenta": "#d8b4fe", "brightCyan": "#99f6e4", "brightWhite": "#ffffff", "background": "#0a0c10", "foreground": "#f0f6fc", "selectionBackground": "#2d333b", "cursor": "#ff891a" }
+Set TypingSpeed 95ms
+Set Theme { "name": "OperatorDeckCobalt", "black": "#1c2230", "red": "#bd7e7a", "green": "#779c89", "yellow": "#bfa373", "blue": "#5b9bff", "magenta": "#8ab8ff", "cyan": "#5b9bff", "white": "#f3f6fc", "brightBlack": "#7b88a3", "brightRed": "#d49a96", "brightGreen": "#8fb5a1", "brightYellow": "#d4b988", "brightBlue": "#8ab8ff", "brightMagenta": "#b4bfd4", "brightCyan": "#8ab8ff", "brightWhite": "#ffffff", "background": "#080A0F", "foreground": "#F3F6FC", "selectionBackground": "#141F33", "cursor": "#5B9BFF" }
 
 Hide
-Type 'export PS1="\[\e[38;2;255;137;26m\]$(printf "\342\235\257")\[\e[0m\] "' Enter
+Type 'export PS1="\[\e[38;2;91;155;255m\]$(printf "\342\235\257")\[\e[0m\] "' Enter
 Type "clear" Enter
 Sleep 400ms
 Show
 
 # Quick CLI overview
 Type "agy-swap list" Enter
-Sleep 2.2s
+Sleep 2.4s
 
 # Launch interactive TUI
 Type "agy-swap" Enter
-Sleep 1.8s
+Sleep 2.0s
 
-# Inspect accounts across Pro and Ultra pools
+# Inspect accounts across Pro and Ultra pools, then pick Beta User
 Down
-Sleep 1.3s
-Down
-Sleep 1.1s
+Sleep 1.8s
 Up
-Sleep 800ms
+Sleep 1.8s
+Up
+Sleep 1.5s
 
 # Switch active account
 Enter
-Sleep 1.1s
+Sleep 1.8s
 Enter
-Sleep 2.0s
+Sleep 2.6s
 
 # Open Command Palette briefly
 Ctrl+K
-Sleep 900ms
+Sleep 1.4s
 Type "quota"
-Sleep 1.3s
+Sleep 1.8s
 Escape
-Sleep 400ms
+Sleep 600ms
 
 # Clean exit
 Type "q"

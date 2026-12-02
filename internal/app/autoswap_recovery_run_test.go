@@ -16,6 +16,21 @@ import (
 // each launch's account and arguments.
 func recoveryRunHarness(t *testing.T, errLine, failFor string) (code int, launches []string, errOut string) {
 	t.Helper()
+	return recoveryRunHarnessWith(t, errLine, failFor, nil, "-p", "continue work")
+}
+
+// recoveryRunHarnessWith is recoveryRunHarness with extra settings and the
+// agy arguments of the first launch.
+func recoveryRunHarnessWith(t *testing.T, errLine, failFor string, configure func(*AppSettings), runArgs ...string) (code int, launches []string, errOut string) {
+	t.Helper()
+	return recoveryRunHarnessSeeded(t, errLine, failFor, nil, configure, runArgs...)
+}
+
+// recoveryRunHarnessSeeded is recoveryRunHarnessWith with a hook that can
+// seed the test app (such as writing a conversation transcript under its home)
+// before the run.
+func recoveryRunHarnessSeeded(t *testing.T, errLine, failFor string, seed func(*Application), configure func(*AppSettings), runArgs ...string) (code int, launches []string, errOut string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fake agy harness runs on Unix")
 	}
@@ -24,7 +39,9 @@ func recoveryRunHarness(t *testing.T, errLine, failFor string) (code int, launch
 		autoSwapPaceSleep, autoSwapWaitSleep, autoSwapNow = origPace, origWait, origNow
 	})
 	var fakeNow atomic.Int64
-	baseNow := time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)
+	// Anchor the fake clock at the real time: Store.Load(true) expires limits
+	// against the real clock, so a fixed date would drop fresh cooldowns.
+	baseNow := time.Now().UTC().Truncate(time.Second)
 	fakeNow.Store(baseNow.UnixNano())
 	autoSwapNow = func() time.Time { return time.Unix(0, fakeNow.Load()).UTC() }
 	autoSwapPaceSleep = func(context.Context, time.Duration) {}
@@ -66,11 +83,17 @@ exit 0
 	settings.AutoSwap.MinDwellSeconds = 0
 	settings.Quota.CandidateStaleSeconds = 3600
 	settings.Targets["agy"] = TargetConfig{Command: fakeAgy, Enabled: true}
+	if configure != nil {
+		configure(&settings)
+	}
+	if seed != nil {
+		seed(a)
+	}
 	if err := a.store.SaveSettings(settings); err != nil {
 		t.Fatal(err)
 	}
 
-	code = a.Run(context.Background(), []string{"run", "now", "--auto-swap", "--", "-p", "continue work"})
+	code = a.Run(context.Background(), append([]string{"run", "now", "--auto-swap", "--"}, runArgs...))
 	raw, _ := os.ReadFile(launchLog)
 	return code, strings.Split(strings.TrimSpace(string(raw)), "\n"), stderr.String()
 }

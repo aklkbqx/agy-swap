@@ -37,6 +37,7 @@ func TestSupervisorTriggerForLine(t *testing.T) {
 		{"auth before token storage loads", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (Unauthenticated, HTTP 401): token expired`, false, agyErrClassNone, false, ""},
 		{"auth after token storage loads", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (Unauthenticated, HTTP 401): token expired`, true, agyErrClassAuth, true, ""},
 		{"terms of service halts, never swaps", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: TOS_VIOLATION: account has been suspended`, true, agyErrClassNone, false, ""},
+		{"verify required halts, never swaps", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: Please verify your account`, true, agyErrClassNone, false, ""},
 		{"permission", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): PERMISSION_DENIED`, true, agyErrClassPermission, true, ""},
 		{"ended transient", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (Unavailable, HTTP 503): backend unavailable`, true, agyErrClassTransient, true, ""},
 		{"retried transient", transientRetryRaw, true, agyErrClassTransient, false, ""},
@@ -222,5 +223,92 @@ func TestWatchChildLogFileTriggersOnModelUnavailable(t *testing.T) {
 	}
 	if time.Since(start) > 3*time.Second {
 		t.Fatalf("session not drained promptly: %v", time.Since(start))
+	}
+}
+
+func TestSupervisorTriggerFatalHaltForLine(t *testing.T) {
+	cases := []struct {
+		name  string
+		line  string
+		class agyErrorClass
+		fatal bool
+	}{
+		{
+			name:  "child log TOS violation triggers fatal halt",
+			line:  `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): This account has been disabled for violating the Terms of Service: TOS_VIOLATION`,
+			class: agyErrClassTOS,
+			fatal: true,
+		},
+		{
+			name:  "child log validation required triggers fatal halt",
+			line:  `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: Please verify your account`,
+			class: agyErrClassVerify,
+			fatal: true,
+		},
+		{
+			name:  "loadCodeAssist TOS violation triggers fatal halt",
+			line:  `E1130 12:00:00.000000 1 errorreport.go:282] failed to get load code assist response: TOS_VIOLATION`,
+			class: agyErrClassTOS,
+			fatal: true,
+		},
+		{
+			name:  "loadCodeAssist validation required triggers fatal halt",
+			line:  `E1130 12:00:00.000000 1 errorreport.go:282] failed to get load code assist response: VALIDATION_REQUIRED: verify your account`,
+			class: agyErrClassVerify,
+			fatal: true,
+		},
+		{
+			name:  "generic permission denied is not a fatal halt",
+			line:  `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): PERMISSION_DENIED`,
+			class: agyErrClassNone,
+			fatal: false,
+		},
+		{
+			name:  "info line is ignored",
+			line:  `I1130 12:00:00.000000 1 server.go:10] TOS_VIOLATION documented in help`,
+			class: agyErrClassNone,
+			fatal: false,
+		},
+		{
+			name:  "noise source is ignored",
+			line:  `E1130 12:00:00.000000 1 connector.go:77] VALIDATION_REQUIRED: verify your account on external connector`,
+			class: agyErrClassNone,
+			fatal: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info, fatal := supervisorFatalHaltForLine(tc.line)
+			if fatal != tc.fatal || info.Class != tc.class {
+				t.Fatalf("supervisorFatalHaltForLine() = (%+v, %v), want class=%q fatal=%v", info, fatal, tc.class, tc.fatal)
+			}
+			if fatal && info.Action != agyErrActionHalt {
+				t.Fatalf("fatal halt action = %q, want %q", info.Action, agyErrActionHalt)
+			}
+		})
+	}
+
+	if info, fatal := supervisorFatalHaltForOutput("Error: VALIDATION_REQUIRED: please verify your account"); !fatal || info.Class != agyErrClassVerify {
+		t.Fatalf("supervisorFatalHaltForOutput(verify) = (%+v, %v), want verify_required/true", info, fatal)
+	}
+	if info, fatal := supervisorFatalHaltForOutput("Error: TOS_VIOLATION: account suspended"); !fatal || info.Class != agyErrClassTOS {
+		t.Fatalf("supervisorFatalHaltForOutput(tos) = (%+v, %v), want tos/true", info, fatal)
+	}
+	if _, fatal := supervisorFatalHaltForOutput("E1130 12:00:00.000000 1 llm_monitor.go:10] TOS_VIOLATION"); fatal {
+		t.Fatal("supervisorFatalHaltForOutput must ignore llm_monitor.go")
+	}
+
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	if step := decideRecovery(agyErrClassTOS, recoveryHistory{}, now); step != recoveryHalt {
+		t.Fatalf("decideRecovery(tos) = %q, want %q", step, recoveryHalt)
+	}
+	if step := decideRecovery(agyErrClassVerify, recoveryHistory{}, now); step != recoveryHalt {
+		t.Fatalf("decideRecovery(verify_required) = %q, want %q", step, recoveryHalt)
+	}
+	if got := recoveryHaltReason(agyErrClassTOS); !strings.Contains(strings.ToLower(got), "terms of service") {
+		t.Fatalf("recoveryHaltReason(tos) = %q", got)
+	}
+	if got := recoveryHaltReason(agyErrClassVerify); !strings.Contains(strings.ToLower(got), "verification") {
+		t.Fatalf("recoveryHaltReason(verify) = %q", got)
 	}
 }

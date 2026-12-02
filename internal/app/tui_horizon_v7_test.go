@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func horizonApp() (*Application, *tuiState) {
@@ -249,9 +250,9 @@ func TestHorizonV7CompactPane50x24MatchesMobileSpec(t *testing.T) {
 	plain := stripEscapes(strings.Join(lines, "\n"))
 	for _, want := range []string{
 		"┗━●", "agy/swap", "L:EN",
-		"Studio Primary", "Gem wk", "C/G wk", "5-hour 49%",
+		"Studio Primary", "Gem wk", "Gem 5h", "C/G wk", "C/G 5h", "49%",
 		"ACCOUNTS · 2", "reserve",
-		"▎", "●", "○", "49%", "88%",
+		"▎", "●", "○", "88%",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("compact 50x24 missing %q:\n%s", want, plain)
@@ -547,9 +548,190 @@ func TestHorizonV7GeminiLeftAndWeeklyTopWithMixedWindows(t *testing.T) {
 	}
 
 	compactPlain := stripEscapes(strings.Join(a.tuiLines(state, 48, 24), "\n"))
-	if !strings.Contains(compactPlain, "Gem wk") || !strings.Contains(compactPlain, "C/G wk") ||
+	if !strings.Contains(compactPlain, "Gem wk") || !strings.Contains(compactPlain, "Gem 5h") ||
+		!strings.Contains(compactPlain, "C/G wk") ||
 		strings.Index(compactPlain, "Gem wk") > strings.Index(compactPlain, "C/G wk") ||
-		!strings.Contains(compactPlain, "5-hour 79%") {
+		!strings.Contains(compactPlain, "79%") {
 		t.Fatalf("compact layout unexpected:\n%s", compactPlain)
 	}
+}
+
+func assertNoBoldBoxDrawingGlyphs(t *testing.T, label string, lines []string) {
+	t.Helper()
+	for rowIdx, line := range lines {
+		bold := false
+		for i := 0; i < len(line); {
+			if line[i] == '\x1b' && i+1 < len(line) && line[i+1] == '[' {
+				end := strings.IndexByte(line[i+2:], 'm')
+				if end >= 0 && strings.Trim(line[i+2:i+2+end], "0123456789;") == "" {
+					params := strings.Split(line[i+2:i+2+end], ";")
+					for p := 0; p < len(params); p++ {
+						switch params[p] {
+						case "38", "48":
+							if p+1 < len(params) {
+								switch params[p+1] {
+								case "5":
+									p += 2
+								case "2":
+									p += 4
+								}
+							}
+						case "", "0", "22":
+							bold = false
+						case "1":
+							bold = true
+						}
+					}
+					i += 2 + end + 1
+					continue
+				}
+			}
+			r, size := utf8.DecodeRuneInString(line[i:])
+			if bold && r >= 0x2500 && r <= 0x257F {
+				t.Fatalf("%s row %d rendered box-drawing glyph %q (U+%04X) with SGR bold active: %q", label, rowIdx, r, r, line)
+			}
+			i += size
+		}
+	}
+}
+
+func TestHorizonV7BoxDrawingGlyphsNeverUseBold(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+	a, state := horizonApp()
+
+	assertNoBoldBoxDrawingGlyphs(t, "desktop idle", a.tuiLines(state, 110, 34))
+	assertNoBoldBoxDrawingGlyphs(t, "stage 80x38", a.tuiLines(state, 78, 38))
+
+	state.motionEnabled = true
+	state.refreshing = true
+	state.refreshStartedAt = poolNow
+	a.renderClock = func() time.Time { return poolNow.Add(tuiRefreshSweep / 3) }
+	assertNoBoldBoxDrawingGlyphs(t, "refresh shimmer", a.tuiLines(state, 110, 34))
+}
+
+func TestHorizonV7Compact50x24ShowsPerPool5hAndPreservesItWhenStale(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+
+	accounts := NewAccounts()
+	tase10 := namedPoolAccount("Tase 10",
+		poolGroup("gemini", "Gemini models",
+			poolBucket("weekly", 0.52, (6*24+6)*time.Hour+54*time.Minute),
+			poolBucket("5h", 0.0, 20*time.Minute)),
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("weekly", 0.0, (2*24+19)*time.Hour+49*time.Minute)))
+	tase10["email"] = "tase10@studio.dev"
+	tase10["plan"] = "Ultra"
+	tase10["quota_snapshot"].(map[string]any)["observed_at"] = isoTime(poolNow.Add(-6 * time.Minute))
+	accounts.Set("tase10@studio.dev", tase10)
+
+	prod := namedPoolAccount("Prod. TasKy",
+		poolGroup("gemini", "Gemini models",
+			poolBucket("weekly", 0.64, 5*24*time.Hour),
+			poolBucket("5h", 0.80, 4*time.Hour)),
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("weekly", 0.90, 5*24*time.Hour)))
+	prod["email"] = "tasekaya02@gmail.com"
+	prod["plan"] = "Pro"
+	accounts.Set("tasekaya02@gmail.com", prod)
+
+	a := &Application{
+		Version:     "3.0.0",
+		p:           makePalette(true),
+		color:       true,
+		renderClock: func() time.Time { return poolNow },
+	}
+	state := newTUIState(accounts, "")
+	state.active = "tasekaya02@gmail.com"
+	state.selectedEmail = "tase10@studio.dev"
+
+	lines := a.tuiLines(state, 48, 24)
+	if len(lines) != 24 {
+		t.Fatalf("compact rows = %d, want 24", len(lines))
+	}
+	for i, row := range lines {
+		if got := visibleWidth(row); got != 50 {
+			t.Fatalf("compact row %d width = %d, want 50 (%q)", i, got, row)
+		}
+	}
+	plain := stripEscapes(strings.Join(lines, "\n"))
+	for _, want := range []string{
+		"× Tase 10", "6m ago",
+		"Gem wk", "52%",
+		"Gem 5h", "0%", "20m",
+		"C/G wk", "C/G 5h",
+		"5h 20m",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("compact 50x24 stale 5h view missing %q:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "● Tase 10") {
+		t.Fatalf("non-active selected account header must not draw active dot ●:\n%s", plain)
+	}
+	assertNoBoldBoxDrawingGlyphs(t, "compact 50x24 5h", lines)
+
+	// Tight 28x12 must surface the limiting 5h window (0% 20m) instead of weekly 52%.
+	tight := stripEscapes(strings.Join(a.tuiLines(state, 26, 12), "\n"))
+	if !strings.Contains(tight, "Gem 5h") {
+		t.Fatalf("tight 28x12 must show limiting Gem 5h window:\n%s", tight)
+	}
+
+	// All 5 locales maintain exact frame width on 50x24 and 28x12.
+	for _, info := range tuiLangOrder {
+		state.lang = info.Code
+		for _, sz := range [][2]int{{50, 24}, {28, 12}} {
+			frame := a.tuiLines(state, sz[0]-2, sz[1])
+			for r, line := range frame {
+				if got := visibleWidth(line); got != sz[0] {
+					t.Fatalf("lang=%s %dx%d row %d width=%d, want %d: %q", info.Code, sz[0], sz[1], r, got, sz[0], line)
+				}
+			}
+		}
+	}
+}
+
+func TestHorizonV7ShortDesktop80x24ShowsBothWeeklyAnd5h(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+
+	accounts := NewAccounts()
+	acc := namedPoolAccount("Tase 10",
+		poolGroup("gemini", "Gemini models",
+			poolBucket("weekly", 0.52, (6*24+6)*time.Hour),
+			poolBucket("5h", 0.0, 20*time.Minute)),
+		poolGroup("third_party", "Claude and GPT models",
+			poolBucket("weekly", 0.80, 3*24*time.Hour),
+			poolBucket("5h", 0.45, 3*time.Hour+10*time.Minute)))
+	acc["email"] = "tase10@studio.dev"
+	acc["plan"] = "Ultra"
+	accounts.Set("tase10@studio.dev", acc)
+
+	a := &Application{
+		Version:     "3.0.0",
+		p:           makePalette(true),
+		color:       true,
+		renderClock: func() time.Time { return poolNow },
+	}
+	state := newTUIState(accounts, "")
+	state.active = "tase10@studio.dev"
+	state.selectedEmail = "tase10@studio.dev"
+
+	lines := a.tuiLines(state, 78, 24)
+	if len(lines) != 24 {
+		t.Fatalf("80x24 rows = %d, want 24", len(lines))
+	}
+	for i, row := range lines {
+		if got := visibleWidth(row); got != 80 {
+			t.Fatalf("80x24 row %d width = %d, want 80 (%q)", i, got, row)
+		}
+	}
+	plain := stripEscapes(strings.Join(lines, "\n"))
+	for _, want := range []string{"wk", "52%", "5h", "0%", "20m", "80%", "45%"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("short desktop 80x24 bay missing %q:\n%s", want, plain)
+		}
+	}
+	assertNoBoldBoxDrawingGlyphs(t, "short desktop 80x24", lines)
 }

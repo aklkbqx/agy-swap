@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ type HTTPService struct {
 	client      *http.Client
 	dohClient   *http.Client
 	insecure    *http.Client
+	accountPool accountTransportPool
 	errOut      io.Writer
 	warnOnce    sync.Once
 	oauthURL    string
@@ -65,6 +67,7 @@ func NewHTTPService(errOut io.Writer) *HTTPService {
 		client:      &http.Client{Transport: transport},
 		dohClient:   &http.Client{Transport: dohTransport},
 		insecure:    &http.Client{Transport: insecureTransport},
+		accountPool: accountTransportPool{maxEntries: defaultAccountTransportPoolCap},
 		errOut:      errOut,
 		oauthURL:    oauthTokenURL,
 		cloudAPI:    cloudCodeAPI,
@@ -118,8 +121,6 @@ func cloneRequestForRetry(request *http.Request) (*http.Request, error) {
 	return clone, nil
 }
 
-type isolatedHTTPClientKey struct{}
-
 // withIsolatedAccount binds an ephemeral HTTP client with TLS session
 // resumption disabled to ctx so separate Google accounts never share a
 // TCP socket, TLS session ticket, or HTTP/2 connection, while requests within
@@ -132,40 +133,29 @@ func (h *HTTPService) withIsolatedAccount(ctx context.Context) (context.Context,
 	if !ok || base == nil {
 		return ctx, func() {}
 	}
-	tr := base.Clone()
-	tr.DisableKeepAlives = false
-	tr.MaxIdleConns = 4
-	tr.MaxIdleConnsPerHost = 2
-	if tr.TLSClientConfig != nil {
-		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
-	} else {
-		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	}
-	tr.TLSClientConfig.ClientSessionCache = nil
-	isoClient := &http.Client{Transport: tr, Timeout: h.client.Timeout}
-	return context.WithValue(ctx, isolatedHTTPClientKey{}, isoClient), func() {
-		tr.CloseIdleConnections()
-	}
-}
-
-func (h *HTTPService) activeClientFor(request *http.Request) *http.Client {
-	if request != nil {
-		if iso, ok := request.Context().Value(isolatedHTTPClientKey{}).(*http.Client); ok && iso != nil {
-			return iso
-		}
-	}
-	return h.client
+	entry := newAccountTransport(base, h.client.Timeout, false)
+	return context.WithValue(ctx, isolatedAccountTransportKey{}, entry), entry.closeIdle
 }
 
 func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
-	client := h.activeClientFor(request)
-	response, err := client.Do(request)
+	iso := h.activeAccountTransportFor(request)
+	primary := h.client
+	dohClient := h.dohClient
+	if iso != nil {
+		primary = iso.client
+		if h.dohClient != nil {
+			dohClient = iso.dohClient
+		} else {
+			dohClient = nil
+		}
+	}
+	response, err := primary.Do(request)
 	if err == nil {
 		return response, nil
 	}
-	if h.dohClient != nil && shouldRetryViaDoH(request, err) {
+	if dohClient != nil && shouldRetryViaDoH(request, err) {
 		if dohClone, cloneErr := cloneRequestForRetry(request); cloneErr == nil {
-			if dohResp, dohErr := h.dohClient.Do(dohClone); dohErr == nil {
+			if dohResp, dohErr := dohClient.Do(dohClone); dohErr == nil {
 				return dohResp, nil
 			}
 		}
@@ -177,16 +167,92 @@ func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
 	if cloneErr != nil {
 		return nil, err
 	}
+	insecureClient := h.insecure
+	if iso != nil {
+		insecureClient = iso.insecureClient()
+	}
+	if insecureClient == nil {
+		return response, err
+	}
 	h.warnOnce.Do(func() {
-		_, _ = fmt.Fprintln(h.errOut, "Warning: AGY_SWAP_INSECURE_TLS is enabled; TLS certificate verification is disabled.")
+		if h.errOut != nil {
+			_, _ = fmt.Fprintln(h.errOut, "Warning: AGY_SWAP_INSECURE_TLS is enabled; TLS certificate verification is disabled.")
+		}
 	})
-	return h.insecure.Do(clone)
+	return insecureClient.Do(clone)
+}
+
+const maxRetryAfterDuration = 30 * time.Minute
+
+// parseRetryAfter parses an HTTP Retry-After header value (either delta-seconds
+// or an HTTP-date) relative to now and clamps the result to [0, 30m].
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		maxSecs := int64(maxRetryAfterDuration / time.Second)
+		if secs >= maxSecs {
+			return maxRetryAfterDuration
+		}
+		return time.Duration(secs) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) {
+		if secs > 0 {
+			return maxRetryAfterDuration
+		}
+		return 0
+	}
+	when, err := http.ParseTime(trimmed)
+	if err != nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	delay := when.Sub(now)
+	if delay <= 0 {
+		return 0
+	}
+	if delay > maxRetryAfterDuration {
+		return maxRetryAfterDuration
+	}
+	return delay
+}
+
+func retryAfterDuration(err error) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var cloud *cloudError
+	if errors.As(err, &cloud) && cloud.RetryAfter > 0 {
+		return cloud.RetryAfter, true
+	}
+	var status *httpStatusError
+	if errors.As(err, &status) && status.RetryAfter > 0 {
+		return status.RetryAfter, true
+	}
+	return 0, false
+}
+
+func (h *HTTPService) observeResponseDate(response *http.Response) time.Time {
+	if response != nil {
+		if date, err := http.ParseTime(response.Header.Get("Date")); err == nil {
+			h.skew.Store(int64(time.Until(date)))
+			return date
+		}
+	}
+	return time.Now().UTC()
 }
 
 // httpStatusError is a non-2xx answer. It keeps at most 64 KiB of the body.
 type httpStatusError struct {
-	Status int
-	Body   []byte
+	Status     int
+	Body       []byte
+	RetryAfter time.Duration
 }
 
 func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Status) }
@@ -194,9 +260,10 @@ func (e *httpStatusError) Error() string { return fmt.Sprintf("HTTP %d", e.Statu
 // cloudError keeps Google's error body: it can say why an account cannot use
 // Antigravity and link the page that fixes it.
 type cloudError struct {
-	Method string
-	Status int
-	Body   []byte
+	Method     string
+	Status     int
+	Body       []byte
+	RetryAfter time.Duration
 }
 
 func (e *cloudError) Error() string { return fmt.Sprintf("%s failed (HTTP %d)", e.Method, e.Status) }
@@ -225,12 +292,15 @@ func (h *HTTPService) jsonRequest(ctx context.Context, method, endpoint string, 
 		return nil, 0, err
 	}
 	defer func() { _ = response.Body.Close() }()
-	if date, dateErr := http.ParseTime(response.Header.Get("Date")); dateErr == nil {
-		h.skew.Store(int64(time.Until(date)))
-	}
+	retryNow := h.observeResponseDate(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
-		return nil, response.StatusCode, &httpStatusError{Status: response.StatusCode, Body: body}
+		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), retryNow)
+		return nil, response.StatusCode, &httpStatusError{
+			Status:     response.StatusCode,
+			Body:       body,
+			RetryAfter: retryAfter,
+		}
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if err != nil {
@@ -425,11 +495,14 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 		return "", tokenData, fmt.Errorf("OAuth refresh failed: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
-	if date, dateErr := http.ParseTime(response.Header.Get("Date")); dateErr == nil {
-		h.skew.Store(int64(time.Until(date)))
-	}
+	retryNow := h.observeResponseDate(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", tokenData, fmt.Errorf("OAuth refresh failed (%w)", &httpStatusError{Status: response.StatusCode})
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
+		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), retryNow)
+		return "", tokenData, fmt.Errorf("OAuth refresh failed (%w)", &httpStatusError{
+			Status:     response.StatusCode,
+			RetryAfter: retryAfter,
+		})
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
 	if err != nil {
@@ -485,10 +558,12 @@ func (h *HTTPService) cloudPostFor(ctx context.Context, access, authMethod, meth
 		if status != 0 {
 			var statusErr *httpStatusError
 			var body []byte
+			var retryAfter time.Duration
 			if errors.As(err, &statusErr) {
 				body = statusErr.Body
+				retryAfter = statusErr.RetryAfter
 			}
-			return nil, &cloudError{Method: method, Status: status, Body: body}
+			return nil, &cloudError{Method: method, Status: status, Body: body, RetryAfter: retryAfter}
 		}
 		return nil, fmt.Errorf("%s failed: %w", method, err)
 	}
@@ -521,10 +596,12 @@ func (h *HTTPService) cloudGetFor(ctx context.Context, access, authMethod, opera
 		if status != 0 {
 			var statusErr *httpStatusError
 			var body []byte
+			var retryAfter time.Duration
 			if errors.As(err, &statusErr) {
 				body = statusErr.Body
+				retryAfter = statusErr.RetryAfter
 			}
-			return nil, &cloudError{Method: "getOperation", Status: status, Body: body}
+			return nil, &cloudError{Method: "getOperation", Status: status, Body: body, RetryAfter: retryAfter}
 		}
 		return nil, fmt.Errorf("getOperation failed: %w", err)
 	}

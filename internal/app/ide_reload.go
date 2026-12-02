@@ -33,6 +33,8 @@ var ideRunningCheck = detectAntigravityIDERunning
 
 var allowIDEHubReloadInTests bool
 
+var asyncIDEReloadDoneHook func()
+
 func isAntigravityIDERunning() bool {
 	if ideRunningCheck != nil {
 		return ideRunningCheck()
@@ -91,6 +93,19 @@ func discoverRunningIDEHubs(home string) []ideHubDescriptor {
 	return hubs
 }
 
+var localHubTransport = &http.Transport{
+	DisableKeepAlives:   false,
+	MaxIdleConns:        8,
+	MaxIdleConnsPerHost: 4,
+	IdleConnTimeout:     30 * time.Second,
+	Proxy:               nil, // loopback-only: never route 127.0.0.1 through HTTP_PROXY
+}
+
+var localHubClient = &http.Client{
+	Transport: localHubTransport,
+	Timeout:   2 * time.Second,
+}
+
 func callLocalHubRPC(ctx context.Context, hub ideHubDescriptor, method string) (map[string]any, error) {
 	if hub.Port <= 0 || hub.Port > 65535 {
 		return nil, errors.New("invalid local hub port")
@@ -107,14 +122,14 @@ func callLocalHubRPC(ctx context.Context, hub ideHubDescriptor, method string) (
 	if hub.CSRFToken != "" {
 		req.Header.Set("x-codeium-csrf-token", hub.CSRFToken)
 	}
-	tr := &http.Transport{DisableKeepAlives: true}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := localHubClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("local hub %s returned HTTP %d", method, resp.StatusCode)
 	}
@@ -205,6 +220,21 @@ func extractHubTier(resp map[string]any) (id, name, source string, paid, hasPaid
 	return "", "", "", false, false
 }
 
+// fetchLocalHubQuotaForActive gates the local hub quota fast path to the active
+// account so non-active accounts return in O(1) without firing wasted loopback
+// RPCs against running IDE hubs.
+func fetchLocalHubQuotaForActive(ctx context.Context, home, expectedEmail, activeEmail string) (map[string]any, bool) {
+	expected := normalizeEmail(expectedEmail)
+	if expected == "" || strings.TrimSpace(home) == "" {
+		return nil, false
+	}
+	active := normalizeEmail(activeEmail)
+	if active == "" || !strings.EqualFold(expected, active) {
+		return nil, false
+	}
+	return fetchLocalHubQuota(ctx, home, expected)
+}
+
 // fetchLocalHubQuota reads the active account's quota snapshot directly from a
 // running local `agy --hub` instance (<20 ms, zero extra Google HTTP calls),
 // verifying the hub's active email matches expectedEmail before accepting it.
@@ -275,18 +305,31 @@ var (
 
 const inFlightTurnIdleStale = 15 * time.Second
 
+func isCLISwapLogPath(path string) bool {
+	return strings.HasPrefix(filepath.Base(path), "cli-swap-")
+}
+
 // hasInFlightIDETurn checks recent Antigravity logs for an unpaired
 // "Sending user message to conversation <id>" without a subsequent completion,
 // stream goroutine exit, error termination, or >15s of inactivity.
+// Per-process CLI auto-swap logs (cli-swap-*.log) are excluded so a running or
+// draining CLI session never stalls IDE idle waits.
 func hasInFlightIDETurn(home string, now time.Time) bool {
 	home = strings.TrimSpace(home)
 	if home == "" {
 		return false
 	}
 	scanner := NewLogScanner(Paths{Home: home})
-	candidates := scanner.selected()
-	if len(candidates) > 5 {
-		candidates = candidates[:5]
+	selected := scanner.selected()
+	candidates := make([]logCandidate, 0, min(len(selected), 5))
+	for _, c := range selected {
+		if isCLISwapLogPath(c.path) {
+			continue
+		}
+		candidates = append(candidates, c)
+		if len(candidates) >= 5 {
+			break
+		}
 	}
 	cutoff := now.Add(-5 * time.Minute)
 	type openEntry struct {
@@ -602,9 +645,30 @@ func runGracefulIDERestart(ctx context.Context, hooks ideRestartHooks) error {
 	return nil
 }
 
+func (a *Application) shouldRunAsyncIDEReload() bool {
+	if a == nil || a.credentials == nil || a.demo {
+		return false
+	}
+	if allowIDEHubReloadInTests {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		if os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" || os.Getenv("AGY_SWAP_SKIP_HUB_RELOAD") == "1" {
+			return false
+		}
+		realHome, err := os.UserHomeDir()
+		return err == nil && strings.TrimSpace(realHome) != "" && filepath.Clean(a.paths.Home) == filepath.Clean(realHome)
+	}
+	return a.credentials.shouldReloadIDEHubs()
+}
+
 // reloadIDEForSwitch applies the configured ide.reload_mode after credentials
 // have been written.
 func (a *Application) reloadIDEForSwitch(ctx context.Context, mode string, waitTimeout time.Duration, email string, isGCPTos bool) {
+	a.reloadIDEForSwitchInternal(ctx, mode, waitTimeout, email, isGCPTos, true)
+}
+
+func (a *Application) reloadIDEForSwitchInternal(ctx context.Context, mode string, waitTimeout time.Duration, email string, isGCPTos, emitWarnings bool) {
 	if a == nil || a.credentials == nil || a.demo {
 		return
 	}
@@ -627,12 +691,12 @@ func (a *Application) reloadIDEForSwitch(ctx context.Context, mode string, waitT
 			return
 		}
 		if !waitForIDEIdle(ctx, home, waitTimeout) {
-			if a.Err != nil {
+			if emitWarnings && a.Err != nil {
 				fmt.Fprintln(a.Err, "Antigravity IDE has an active turn; skipped IDE restart.")
 			}
 			return
 		}
-		if err := spawnDetachedIDERestart(email, isGCPTos); err != nil && a.Err != nil {
+		if err := spawnDetachedIDERestart(email, isGCPTos); err != nil && emitWarnings && a.Err != nil {
 			fmt.Fprintf(a.Err, "Could not schedule detached IDE restart: %v\n", err)
 		}
 	default: // "hub-restart"
@@ -646,7 +710,7 @@ func (a *Application) reloadIDEForSwitch(ctx context.Context, mode string, waitT
 			return
 		}
 		if !waitForIDEIdle(ctx, home, waitTimeout) {
-			if a.Err != nil {
+			if emitWarnings && a.Err != nil {
 				fmt.Fprintln(a.Err, "Antigravity IDE has an active turn; deferred hub reload.")
 			}
 			return

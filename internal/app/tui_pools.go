@@ -58,7 +58,11 @@ type poolView struct {
 	// backIn is how long until a used-up pool has quota again, 0 otherwise.
 	backIn time.Duration
 	// stale: a reset time has already passed, so the saved numbers are old.
-	stale bool
+	stale               bool
+	fiveHourResetPassed bool
+	weeklyResetPassed   bool
+	reboundedToWeekly   bool
+	cooldownActive      bool
 }
 
 func poolLabel(id, name string) string {
@@ -67,44 +71,25 @@ func poolLabel(id, name string) string {
 
 func poolViews(account Account, now time.Time) []poolView {
 	var gemini, others []poolView
-	for _, raw := range quotaGroups(account) {
-		group := getMap(raw)
-		view := poolView{id: getString(group, "id")}
-		view.label = poolLabel(view.id, getString(group, "name"))
-		for _, rawBucket := range getSlice(group["buckets"]) {
-			bucket := getMap(rawBucket)
-			fraction, ok := getFloat(bucket["remaining_fraction"])
-			if !ok {
-				continue
-			}
-			resetAt, _ := parseUTC(getString(bucket, "reset_at"))
-			limit := poolLimit{present: true, fraction: max(0, min(1, fraction)), resetAt: resetAt}
-			switch getString(bucket, "window") {
-			case "weekly":
-				view.weekly = limit
-			case "5h":
-				view.fiveHour = limit
-			default:
-				continue
-			}
-			if !resetAt.IsZero() && resetAt.Before(now) {
-				view.stale = true
-			}
-		}
-		if !view.weekly.present && !view.fiveHour.present {
+	for _, st := range effectivePoolResetStates(account, now) {
+		if !st.Weekly.present && !st.FiveHour.present {
 			continue
 		}
-		view.limiting, view.limitingWindow = view.weekly, "weekly"
-		if !view.weekly.present || (view.fiveHour.present && view.fiveHour.fraction < view.weekly.fraction) {
-			view.limiting, view.limitingWindow = view.fiveHour, "5h"
-		}
-		view.state = poolStateFor(view.limiting.fraction)
-		// Argon is weekly only, so it has no 5-hour limit to pause.
-		view.paused = view.weekly.present && view.weekly.fraction <= 0 && !view.fiveHour.present && view.id != poolArgon
-		if view.state == poolUsedUp {
-			if left := view.limiting.resetAt.Sub(now); left > 0 {
-				view.backIn = left
-			}
+		view := poolView{
+			id:                  st.ID,
+			label:               st.Label,
+			weekly:              st.Weekly,
+			fiveHour:            st.FiveHour,
+			limiting:            st.Limiting,
+			limitingWindow:      st.LimitingWindow,
+			state:               poolStateFor(st.Limiting.fraction),
+			paused:              st.Paused,
+			backIn:              st.BackIn,
+			stale:               st.Stale,
+			fiveHourResetPassed: st.FiveHourResetPassed,
+			weeklyResetPassed:   st.WeeklyResetPassed,
+			reboundedToWeekly:   st.ReboundedToWeekly,
+			cooldownActive:      st.CooldownActive,
 		}
 		if view.id == "gemini" {
 			gemini = append(gemini, view)
@@ -203,14 +188,23 @@ func accountStatusFor(pools []poolView, needsToken bool) tuiAccountStatus {
 // accountBackIn is the soonest time a used-up pool has quota again, 0 when
 // nothing is used up.
 func accountBackIn(pools []poolView) time.Duration {
+	soonest, _ := accountBackInWindow(pools)
+	return soonest
+}
+
+// accountBackInWindow returns the soonest recovery duration of any used-up pool
+// along with its limiting window ("5h" or "weekly").
+func accountBackInWindow(pools []poolView) (time.Duration, string) {
 	var soonest time.Duration
+	window := ""
 	for _, pool := range pools {
 		if pool.state != poolUsedUp || pool.backIn <= 0 {
 			continue
 		}
 		if soonest == 0 || pool.backIn < soonest {
 			soonest = pool.backIn
+			window = pool.limitingWindow
 		}
 	}
-	return soonest
+	return soonest, window
 }

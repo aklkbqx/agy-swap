@@ -18,28 +18,30 @@ import (
 )
 
 type Application struct {
-	Version             string
-	demo                bool
-	renderClock         func() time.Time
-	BuildID             string
-	In                  io.Reader
-	Out, Err            io.Writer
-	lineReader          *bufio.Reader
-	lineReaderMu        sync.Mutex
-	paths               Paths
-	store               *Store
-	credentials         *Credentials
-	vault               AccountVault
-	http                *HTTPService
-	quota               *QuotaService
-	color               bool
-	p                   palette
-	stdinTTY, stdoutTTY bool
-	loginCommand        func(context.Context) *exec.Cmd
-	openURL             func(context.Context, string) error
-	loginTimeout        time.Duration
-	loginPollInterval   time.Duration
-	inTUISuspend        bool
+	Version               string
+	demo                  bool
+	renderClock           func() time.Time
+	BuildID               string
+	In                    io.Reader
+	Out, Err              io.Writer
+	lineReader            *bufio.Reader
+	lineReaderMu          sync.Mutex
+	paths                 Paths
+	store                 *Store
+	credentials           *Credentials
+	vault                 AccountVault
+	http                  *HTTPService
+	quota                 *QuotaService
+	color                 bool
+	p                     palette
+	stdinTTY, stdoutTTY   bool
+	loginCommand          func(context.Context) *exec.Cmd
+	openURL               func(context.Context, string) error
+	loginTimeout          time.Duration
+	loginPollInterval     time.Duration
+	inTUISuspend          bool
+	reconciledAccounts    *Accounts
+	modelMismatchPrompter func(context.Context, modelMismatchSummary, time.Duration) (modelMismatchChoice, error)
 }
 
 const (
@@ -100,6 +102,7 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		return 0
 	}
 	if isExtendedCommand(argv) {
+		a.syncQuotaSettings()
 		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stopSignals()
 		return a.runExtended(cmdCtx, argv)
@@ -148,7 +151,8 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		}
 		command = "list"
 	}
-	a.reconcileActiveSession(ctx)
+	a.reconciledAccounts = a.reconcileActiveSessionLoaded(ctx)
+	a.syncQuotaSettings()
 	if (command == "switch" || command == "remove") && args.account == "" && a.stdinTTY && a.stdoutTTY {
 		if command == "switch" {
 			return a.cmdSwitch(ctx, args)
@@ -196,7 +200,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
                  doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
-                 history,stats,forecast,backup,metrics,completion,account,target,run,auto-swap,install-agy,donate} ...
+                 history,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,install-agy,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
 
@@ -226,6 +230,7 @@ extended commands:
   backup/metrics      Export/import backups and expose local Prometheus metrics
   target              Check experimental CLI/IDE target adapters
   run                 Launch a configured CLI target (e.g. 'agy-swap run -c', '--auto-swap')
+  sessions            List active/idle local agy sessions and macOS session budget
   auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
   install-agy         Download, verify, and install the Antigravity CLI (agy)
   donate              Show GitHub Sponsors support link (--open)
@@ -573,6 +578,55 @@ func (a *Application) storeError(err error) int {
 		fmt.Fprintf(a.Err, "%sStore error: %v%s\n", a.p.Red, err, a.p.Reset)
 	}
 	return 1
+}
+
+func (a *Application) syncQuotaSettings() {
+	if a == nil || a.store == nil || a.quota == nil {
+		return
+	}
+	if settings, err := a.loadSettings(); err == nil {
+		a.applyQuotaSettings(settings)
+	}
+}
+
+// loadOrSyncAccounts reuses the *Accounts loaded during reconcileActiveSession
+// (running log reconciliation in memory when syncLogs is true) to eliminate a
+// redundant Store.Load on every CLI command.
+func (a *Application) loadOrSyncAccounts(syncLogs bool) (*Accounts, error) {
+	if a != nil && a.reconciledAccounts != nil {
+		accounts := a.reconciledAccounts
+		a.reconciledAccounts = nil
+		if !syncLogs || accounts.Len() == 0 {
+			return accounts, nil
+		}
+		changed := migrateAndExpire(accounts, time.Now().UTC())
+		limits, evidence, scanErr := a.store.scanner.Scan()
+		for _, email := range accounts.Order {
+			account := accounts.ByEmail[email]
+			if scanErr == nil {
+				if reconcileLogLimits(account, limits[email], evidence[email]) {
+					changed = true
+				}
+			} else if reconcileSnapshotLogLimits(account) {
+				changed = true
+			}
+		}
+		if !changed && accounts.revisionHash != "" {
+			if payload, encErr := encodeOrderedAccounts(stripHotFieldsForColdStore(accounts)); encErr == nil && contentRevision(payload) != accounts.revisionHash {
+				changed = true
+			}
+		}
+		if changed {
+			if saveErr := a.store.Save(accounts); saveErr != nil {
+				if errors.Is(saveErr, errStoreConflict) {
+					return a.store.Load(false)
+				}
+				return nil, saveErr
+			}
+		}
+		return accounts, nil
+	}
+	return a.store.Load(syncLogs)
 }
 
 func (a *Application) renderTime() time.Time {

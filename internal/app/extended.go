@@ -55,7 +55,7 @@ func isExtendedCommand(argv []string) bool {
 			continue
 		}
 		switch arg {
-		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "auto-swap", "install-agy", "install", "agy", "donate", "sponsor":
+		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "install-agy", "install", "agy", "donate", "sponsor":
 			return true
 		default:
 			return false
@@ -293,7 +293,7 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		return 0
 	}
 	switch command {
-	case "completion", "donate", "sponsor", "history", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target":
+	case "completion", "donate", "sponsor", "history", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
 	default:
 		a.reconcileActiveSession(ctx)
 	}
@@ -337,6 +337,8 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		code = a.cmdTarget(opts, positional)
 	case "run":
 		code = a.cmdRunNow(ctx, opts, positional)
+	case "sessions":
+		code = a.cmdSessions(opts)
 	case "auto-swap":
 		code = a.cmdAutoSwap(ctx, opts, positional)
 	case "install-agy", "install", "agy":

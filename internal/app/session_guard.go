@@ -199,12 +199,19 @@ func tokenMatchesAccountMetadata(acc Account, token string) bool {
 // with the account selected in agy-swap while harvesting in-place token
 // refreshes written by running agy processes.
 func (a *Application) reconcileActiveSession(ctx context.Context) {
+	_ = a.reconcileActiveSessionLoaded(ctx)
+}
+
+// reconcileActiveSessionLoaded performs active session reconciliation and
+// returns the already-loaded *Accounts snapshot when available so CLI callers
+// can reuse it without a duplicate Store.Load.
+func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Accounts {
 	if a == nil || a.credentials == nil || a.store == nil || os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" {
-		return
+		return nil
 	}
 	lock, err := tryAcquireFileLock(a.paths.SessionLock)
 	if err != nil {
-		return
+		return nil
 	}
 	defer func() { _ = lock.Close() }()
 
@@ -214,6 +221,7 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 	if loaded, loadErr := a.loadSettings(); loadErr == nil {
 		settings = loaded
 		hasSettings = true
+		a.applyQuotaSettings(settings)
 		syncAutoSwapMarker(a.paths.ConfigDir, settings.AutoSwap.Enabled)
 	}
 	a.ensureAgyLauncherGuardLockedWithSettings(settings, hasSettings)
@@ -229,11 +237,11 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 	}
 	if len(diskTokens) == 0 {
 		// No session file is left: the user signed out. Do not sign them back in.
-		return
+		return nil
 	}
 	accounts, err := a.store.Load(false)
 	if err != nil || accounts.Len() == 0 {
-		return
+		return accounts
 	}
 
 	var matchedOwners []string
@@ -282,7 +290,7 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 		// A sign-in for an account agy-swap has not saved (for example in the
 		// IDE). Leave every surface alone so that token is not lost;
 		// `agy-swap add` offers to save it.
-		return
+		return accounts
 	}
 	if metadataUpdated {
 		_ = a.store.Save(accounts)
@@ -294,11 +302,11 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 		intendedEmail = matchedOwners[0]
 	}
 	if intendedEmail == "" {
-		return
+		return accounts
 	}
 	intendedAcc, ok := accounts.Get(intendedEmail)
 	if !ok {
-		return
+		return accounts
 	}
 	if strings.EqualFold(storedActive, intendedEmail) && len(surfacePaths) > 0 {
 		allMatch := true
@@ -309,12 +317,12 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 			}
 		}
 		if allMatch {
-			return
+			return accounts
 		}
 	}
 	intendedToken, err := a.accountToken(ctx, intendedAcc)
 	if err != nil || intendedToken == "" {
-		return
+		return accounts
 	}
 	needsSync := !strings.EqualFold(storedActive, intendedEmail)
 	if !needsSync {
@@ -326,12 +334,14 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 		}
 	}
 	if needsSync {
+		a.syncAccountLocalIdentity(intendedEmail)
 		_ = a.credentials.writeOAuthFiles(intendedToken, intendedEmail)
 		a.credentials.ensureKeyringBypassMarker()
 		if a.credentials.shouldMirrorOSKeyring() {
 			_ = a.credentials.Set(ctx, intendedToken)
 		}
 	}
+	return accounts
 }
 
 func isNativeExecutable(data []byte) bool {
@@ -658,6 +668,10 @@ func (a *Application) ensureAgyLauncherGuardForPath(agyBin string) {
 
 func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 	if a == nil || runtime.GOOS == "windows" || strings.TrimSpace(agyBin) == "" {
+		return
+	}
+	baseName := strings.ToLower(filepath.Base(agyBin))
+	if strings.Contains(baseName, ".test") {
 		return
 	}
 	lstat, err := os.Lstat(agyBin)

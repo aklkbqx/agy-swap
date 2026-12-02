@@ -68,7 +68,7 @@ func (a *Application) tuiAccountView(state *tuiState, email string, now time.Tim
 	}
 	account := state.accounts.ByEmail[email]
 	name := firstString(tuiText(getString(account, "name")), "Google User")
-	groups := quotaGroupHealths(account)
+	groups := quotaGroupHealthsAt(account, now)
 	view := tuiAccountView{
 		email:    email,
 		name:     name,
@@ -372,7 +372,7 @@ func tuiText(value string) string {
 }
 
 func accountHealthCompact(account Account, now time.Time) string {
-	return accountHealthCompactForGroups(account, quotaGroupHealths(account), now)
+	return accountHealthCompactForGroups(account, quotaGroupHealthsAt(account, now), now)
 }
 
 func accountHealthCompactForGroups(account Account, groups []quotaGroupHealth, now time.Time) string {

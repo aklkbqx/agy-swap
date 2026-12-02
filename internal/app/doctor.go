@@ -199,7 +199,7 @@ func (a *Application) collectSafetyPostureChecks(accounts *Accounts, add func(na
 		add("circuit_breaker", "ok", "closed (armed)")
 	}
 
-	var suspended, protected []string
+	var suspended, protected, freeAccounts []string
 	if accounts != nil {
 		for _, email := range accounts.Order {
 			acc := accounts.ByEmail[email]
@@ -208,6 +208,9 @@ func (a *Application) collectSafetyPostureChecks(accounts *Accounts, add func(na
 			}
 			if accountIsProtected(acc) {
 				protected = append(protected, email)
+			}
+			if accountIsFreeTier(acc) {
+				freeAccounts = append(freeAccounts, email)
 			}
 		}
 	}
@@ -219,8 +222,15 @@ func (a *Application) collectSafetyPostureChecks(accounts *Accounts, add func(na
 	if settings.AutoSwap.Enabled && len(protected) == 0 {
 		autoWarnings = append(autoWarnings, "auto_swap is enabled with no protected primary account; run 'agy-swap account protect <email>'")
 	}
-	if settings.AutoSwap.HandoffMode == "resume" {
-		autoWarnings = append(autoWarnings, "auto_swap.handoff_mode=resume reuses conversation trajectory across accounts; prefer clean-summary")
+	if warning := resumeHandoffWarning(settings.AutoSwap); warning != "" {
+		autoWarnings = append(autoWarnings, warning)
+		if !settings.AutoSwap.ExcludeFreeTier {
+			if len(freeAccounts) > 0 {
+				autoWarnings = append(autoWarnings, fmt.Sprintf("auto_swap.exclude_free_tier=false with %d Free-tier account(s) in pool (%s); cross-account --resume is auto-blocked on Free-tier targets and falls back to clean-summary", len(freeAccounts), strings.Join(freeAccounts, ", ")))
+			} else {
+				autoWarnings = append(autoWarnings, "auto_swap.exclude_free_tier=false; cross-account --resume is auto-blocked on Free-tier targets and falls back to clean-summary")
+			}
+		}
 	}
 	if settings.IDE.ReloadMode == "rpc-fast" {
 		autoWarnings = append(autoWarnings, "ide.reload_mode=rpc-fast reuses the hub HTTP/2 socket and can lag UI up to 10m; prefer hub-restart or app-restart")
@@ -339,7 +349,7 @@ func readIDEAccountTelemetryEnabled(home string) (bool, bool) {
 func (a *Application) cmdDoctor(ctx context.Context, opts extendedOptions) int {
 	checks, healthy := a.collectDoctorChecks(ctx, opts.Refresh)
 	failed := !healthy
-	data := map[string]any{"healthy": healthy, "checks": checks, "paths": map[string]string{"config": a.paths.Settings, "accounts": a.paths.Accounts, "history": a.paths.History}}
+	data := map[string]any{"healthy": healthy, "checks": checks, "paths": map[string]string{"config": a.paths.Settings, "accounts": a.paths.Accounts, "quota_cache": a.store.QuotaCachePath(), "history": a.paths.History}}
 	if opts.JSON {
 		if failed {
 			a.writeJSON(extendedEnvelope{Schema: stateSchema, Command: "doctor", OK: false, Data: data})

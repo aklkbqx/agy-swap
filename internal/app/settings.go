@@ -63,6 +63,26 @@ type AutoSwapConfig struct {
 	ExcludeFreeTier    bool   `json:"exclude_free_tier,omitempty"`
 	HandoffMaxBytes    int    `json:"handoff_max_bytes,omitempty"`
 	MaxWaitSeconds     int    `json:"max_wait_seconds,omitempty"`
+	// AllowCrossAccountResume lets handoff_mode=resume reopen a conversation
+	// on an account other than the one that started it. Off by default.
+	AllowCrossAccountResume bool `json:"allow_cross_account_resume,omitempty"`
+	// PreCompactPct compacts the conversation on the current account while it
+	// still has this much quota left, before the swap threshold is reached.
+	PreCompactPct int `json:"pre_compact_pct,omitempty"`
+	// PreCompactMinContextTokens skips the compact for short conversations.
+	PreCompactMinContextTokens int `json:"pre_compact_min_context_tokens,omitempty"`
+	// IdleBeforeInjectMs is how long agy must be quiet before a command is typed.
+	IdleBeforeInjectMs int `json:"idle_before_inject_ms,omitempty"`
+	// ReadinessDeadlineMs bounds the wait for agy's prompt after launch or compact.
+	ReadinessDeadlineMs int `json:"readiness_deadline_ms,omitempty"`
+	// AccountCooldownAfter429Seconds keeps an account out of rotation after a 429.
+	AccountCooldownAfter429Seconds int `json:"account_cooldown_after_429_seconds,omitempty"`
+	// ModelPolicy controls how auto-swap handles accounts lacking the session's model
+	// or with an unknown catalog: "ask" (default), "same-model-only", or "allow-fallback".
+	ModelPolicy string `json:"model_policy,omitempty"`
+	// ModelPromptTimeoutSeconds bounds how long interactive model-mismatch prompts
+	// wait for a choice before falling back to the safe default (wait or stop).
+	ModelPromptTimeoutSeconds int `json:"model_prompt_timeout_seconds,omitempty"`
 }
 
 type Profile struct {
@@ -145,7 +165,7 @@ func defaultSettings() AppSettings {
 			ActiveMinGapSeconds:   60,
 			CandidateStaleSeconds: 600,
 			ProjectMemoTTLHours:   24,
-			MaxConcurrency:        1,
+			MaxConcurrency:        2,
 		},
 		IDE: IDEConfig{
 			ReloadMode:           defaultIDEReloadMode(),
@@ -168,6 +188,14 @@ func defaultSettings() AppSettings {
 			ExcludeFreeTier:    false,
 			HandoffMaxBytes:    defaultHandoffMaxBytes,
 			MaxWaitSeconds:     7200,
+
+			PreCompactPct:                  12,
+			PreCompactMinContextTokens:     50000,
+			IdleBeforeInjectMs:             2000,
+			ReadinessDeadlineMs:            10000,
+			AccountCooldownAfter429Seconds: 900,
+			ModelPolicy:                    "ask",
+			ModelPromptTimeoutSeconds:      60,
 		},
 	}
 }
@@ -239,182 +267,247 @@ func normalizeSettings(s AppSettings) (AppSettings, error) {
 	if s.History.MaxBytes < 64*1024 || s.History.MaxBytes > 256*1024*1024 {
 		return AppSettings{}, errors.New("history max_bytes is outside the supported range")
 	}
+	if err := normalizeQuotaConfig(&s.Quota, defaults.Quota); err != nil {
+		return AppSettings{}, err
+	}
+	if err := normalizeIDEConfig(&s.IDE, defaults.IDE); err != nil {
+		return AppSettings{}, err
+	}
+	if err := normalizeAutoSwapConfig(&s.AutoSwap, defaults.AutoSwap); err != nil {
+		return AppSettings{}, err
+	}
+	if err := normalizeProfiles(s.Profiles, s.Policy.Name); err != nil {
+		return AppSettings{}, err
+	}
+	if err := normalizeBindings(s.Bindings); err != nil {
+		return AppSettings{}, err
+	}
+	if err := normalizeTargets(s.Targets); err != nil {
+		return AppSettings{}, err
+	}
+	return s, nil
+}
+
+// normalizeQuotaConfig fills quota polling defaults and clamps them.
+func normalizeQuotaConfig(q *QuotaConfig, defaults QuotaConfig) error {
 	// Quota polling & cache hygiene defaults.
-	if strings.TrimSpace(s.Quota.PollMode) == "" {
-		s.Quota.PollMode = defaults.Quota.PollMode
+	if strings.TrimSpace(q.PollMode) == "" {
+		q.PollMode = defaults.PollMode
 	}
-	if !oneOf(s.Quota.PollMode, "safe", "balanced", "live") {
-		return AppSettings{}, errors.New("quota poll_mode must be safe, balanced, or live")
+	if !oneOf(q.PollMode, "safe", "balanced", "live") {
+		return errors.New("quota poll_mode must be safe, balanced, or live")
 	}
-	if s.Quota.ActiveMinGapSeconds <= 0 {
-		s.Quota.ActiveMinGapSeconds = defaults.Quota.ActiveMinGapSeconds
+	if q.ActiveMinGapSeconds <= 0 {
+		q.ActiveMinGapSeconds = defaults.ActiveMinGapSeconds
 	}
-	if s.Quota.ActiveMinGapSeconds < 10 {
-		s.Quota.ActiveMinGapSeconds = 10
+	if q.ActiveMinGapSeconds < 10 {
+		q.ActiveMinGapSeconds = 10
 	}
-	if s.Quota.CandidateStaleSeconds <= 0 {
-		s.Quota.CandidateStaleSeconds = defaults.Quota.CandidateStaleSeconds
+	if q.CandidateStaleSeconds <= 0 {
+		q.CandidateStaleSeconds = defaults.CandidateStaleSeconds
 	}
-	if s.Quota.CandidateStaleSeconds < 60 {
-		s.Quota.CandidateStaleSeconds = 60
+	if q.CandidateStaleSeconds < 60 {
+		q.CandidateStaleSeconds = 60
 	}
-	if s.Quota.ProjectMemoTTLHours <= 0 {
-		s.Quota.ProjectMemoTTLHours = defaults.Quota.ProjectMemoTTLHours
+	if q.ProjectMemoTTLHours <= 0 {
+		q.ProjectMemoTTLHours = defaults.ProjectMemoTTLHours
 	}
-	if s.Quota.ProjectMemoTTLHours > 168 {
-		s.Quota.ProjectMemoTTLHours = 168
+	if q.ProjectMemoTTLHours > 168 {
+		q.ProjectMemoTTLHours = 168
 	}
-	if s.Quota.MaxConcurrency <= 0 {
-		s.Quota.MaxConcurrency = defaults.Quota.MaxConcurrency
+	if q.MaxConcurrency <= 0 {
+		q.MaxConcurrency = defaults.MaxConcurrency
 	}
-	if s.Quota.MaxConcurrency > 4 {
-		s.Quota.MaxConcurrency = 4
+	if q.MaxConcurrency > 4 {
+		q.MaxConcurrency = 4
 	}
+	return nil
+}
+
+// normalizeIDEConfig fills IDE reload defaults and clamps them.
+func normalizeIDEConfig(c *IDEConfig, defaults IDEConfig) error {
 	// IDE reload policy defaults.
-	if strings.TrimSpace(s.IDE.ReloadMode) == "" {
-		s.IDE.ReloadMode = defaults.IDE.ReloadMode
+	if strings.TrimSpace(c.ReloadMode) == "" {
+		c.ReloadMode = defaults.ReloadMode
 	}
-	if !oneOf(s.IDE.ReloadMode, "hub-restart", "app-restart", "manual", "rpc-fast") {
-		return AppSettings{}, errors.New("ide reload_mode must be hub-restart, app-restart, manual, or rpc-fast")
+	if !oneOf(c.ReloadMode, "hub-restart", "app-restart", "manual", "rpc-fast") {
+		return errors.New("ide reload_mode must be hub-restart, app-restart, manual, or rpc-fast")
 	}
-	if s.IDE.WaitForIdleTimeoutMs <= 0 {
-		s.IDE.WaitForIdleTimeoutMs = defaults.IDE.WaitForIdleTimeoutMs
+	if c.WaitForIdleTimeoutMs <= 0 {
+		c.WaitForIdleTimeoutMs = defaults.WaitForIdleTimeoutMs
 	}
-	if s.IDE.WaitForIdleTimeoutMs < 1000 {
-		s.IDE.WaitForIdleTimeoutMs = 1000
+	if c.WaitForIdleTimeoutMs < 1000 {
+		c.WaitForIdleTimeoutMs = 1000
 	}
-	if s.IDE.WaitForIdleTimeoutMs > 120000 {
-		s.IDE.WaitForIdleTimeoutMs = 120000
+	if c.WaitForIdleTimeoutMs > 120000 {
+		c.WaitForIdleTimeoutMs = 120000
 	}
+	return nil
+}
+
+// normalizeAutoSwapConfig fills auto-swap defaults and enforces its safety floors.
+func normalizeAutoSwapConfig(c *AutoSwapConfig, defaults AutoSwapConfig) error {
 	// Auto-swap defaults and non-bypassable safety hard floors.
-	if strings.TrimSpace(s.AutoSwap.Mode) == "" {
-		s.AutoSwap.Mode = defaults.AutoSwap.Mode
+	if strings.TrimSpace(c.Mode) == "" {
+		c.Mode = defaults.Mode
 	}
-	if !oneOf(s.AutoSwap.Mode, "turn-boundary", "reactive-only") {
-		return AppSettings{}, errors.New("auto_swap mode must be turn-boundary or reactive-only")
+	if !oneOf(c.Mode, "turn-boundary", "reactive-only") {
+		return errors.New("auto_swap mode must be turn-boundary or reactive-only")
 	}
-	if strings.TrimSpace(s.AutoSwap.HandoffMode) == "" {
-		s.AutoSwap.HandoffMode = defaults.AutoSwap.HandoffMode
+	if strings.TrimSpace(c.HandoffMode) == "" {
+		c.HandoffMode = defaults.HandoffMode
 	}
-	if !oneOf(s.AutoSwap.HandoffMode, "clean-summary", "resume") {
-		return AppSettings{}, errors.New("auto_swap handoff_mode must be clean-summary or resume")
+	if !oneOf(c.HandoffMode, "clean-summary", "resume") {
+		return errors.New("auto_swap handoff_mode must be clean-summary or resume")
 	}
-	if strings.TrimSpace(s.AutoSwap.TierPolicy) == "" {
-		s.AutoSwap.TierPolicy = defaults.AutoSwap.TierPolicy
+	if strings.TrimSpace(c.TierPolicy) == "" {
+		c.TierPolicy = defaults.TierPolicy
 	}
-	if !oneOf(s.AutoSwap.TierPolicy, "same-tier-first", "same-tier-only", "highest-paid") {
-		return AppSettings{}, errors.New("auto_swap tier_policy must be same-tier-first, same-tier-only, or highest-paid")
+	if !oneOf(c.TierPolicy, "same-tier-first", "same-tier-only", "highest-paid") {
+		return errors.New("auto_swap tier_policy must be same-tier-first, same-tier-only, or highest-paid")
 	}
-	if s.AutoSwap.SwitchOutPct < 0 {
-		s.AutoSwap.SwitchOutPct = 0
+	if c.SwitchOutPct < 0 {
+		c.SwitchOutPct = 0
 	}
-	if s.AutoSwap.SwitchOutPct > 50 {
-		s.AutoSwap.SwitchOutPct = 50
+	if c.SwitchOutPct > 50 {
+		c.SwitchOutPct = 50
 	}
-	if s.AutoSwap.SwitchInPct < s.AutoSwap.SwitchOutPct+10 {
-		s.AutoSwap.SwitchInPct = s.AutoSwap.SwitchOutPct + 10
+	if c.SwitchInPct < c.SwitchOutPct+10 {
+		c.SwitchInPct = c.SwitchOutPct + 10
 	}
-	if s.AutoSwap.SwitchInPct > 100 {
-		s.AutoSwap.SwitchInPct = 100
+	if c.SwitchInPct > 100 {
+		c.SwitchInPct = 100
 	}
-	if s.AutoSwap.MinDwellSeconds <= 0 {
-		s.AutoSwap.MinDwellSeconds = defaults.AutoSwap.MinDwellSeconds
+	if c.MinDwellSeconds <= 0 {
+		c.MinDwellSeconds = defaults.MinDwellSeconds
 	}
-	if s.AutoSwap.MinDwellSeconds < 300 {
-		s.AutoSwap.MinDwellSeconds = 300
+	if c.MinDwellSeconds < 300 {
+		c.MinDwellSeconds = 300
 	}
-	if s.AutoSwap.MaxSwapsPerHour <= 0 {
-		s.AutoSwap.MaxSwapsPerHour = defaults.AutoSwap.MaxSwapsPerHour
+	if c.MaxSwapsPerHour <= 0 {
+		c.MaxSwapsPerHour = defaults.MaxSwapsPerHour
 	}
-	if s.AutoSwap.MaxSwapsPerHour > 4 {
-		s.AutoSwap.MaxSwapsPerHour = 4
+	if c.MaxSwapsPerHour > 4 {
+		c.MaxSwapsPerHour = 4
 	}
-	if s.AutoSwap.MaxSwapsPerDay <= 0 {
-		s.AutoSwap.MaxSwapsPerDay = defaults.AutoSwap.MaxSwapsPerDay
+	if c.MaxSwapsPerDay <= 0 {
+		c.MaxSwapsPerDay = defaults.MaxSwapsPerDay
 	}
-	if s.AutoSwap.MaxSwapsPerDay > 12 {
-		s.AutoSwap.MaxSwapsPerDay = 12
+	if c.MaxSwapsPerDay > 12 {
+		c.MaxSwapsPerDay = 12
 	}
-	if s.AutoSwap.PaceJitterMinMs < 0 {
-		s.AutoSwap.PaceJitterMinMs = 0
+	if c.PaceJitterMinMs < 0 {
+		c.PaceJitterMinMs = 0
 	}
-	if s.AutoSwap.PaceJitterMinMs > 30000 {
-		s.AutoSwap.PaceJitterMinMs = 30000
+	if c.PaceJitterMinMs > 30000 {
+		c.PaceJitterMinMs = 30000
 	}
-	if s.AutoSwap.PaceJitterMaxMs < s.AutoSwap.PaceJitterMinMs {
-		s.AutoSwap.PaceJitterMaxMs = s.AutoSwap.PaceJitterMinMs
+	if c.PaceJitterMaxMs < c.PaceJitterMinMs {
+		c.PaceJitterMaxMs = c.PaceJitterMinMs
 	}
-	if s.AutoSwap.PaceJitterMaxMs > 60000 {
-		s.AutoSwap.PaceJitterMaxMs = 60000
+	if c.PaceJitterMaxMs > 60000 {
+		c.PaceJitterMaxMs = 60000
 	}
 	// Non-bypassable safety invariant: always halt auto-swap on TOS violations.
-	s.AutoSwap.HaltOnTosViolation = true
-	if s.AutoSwap.HandoffMaxBytes <= 0 {
-		s.AutoSwap.HandoffMaxBytes = defaults.AutoSwap.HandoffMaxBytes
+	c.HaltOnTosViolation = true
+	normalizeAutoSwapLimits(c, defaults)
+	if err := normalizeAutoSwapModelPolicy(c, defaults); err != nil {
+		return err
 	}
-	if s.AutoSwap.HandoffMaxBytes < 4096 {
-		s.AutoSwap.HandoffMaxBytes = 4096
+	normalizeHandoffTiming(c, defaults)
+	return nil
+}
+
+func normalizeAutoSwapLimits(c *AutoSwapConfig, defaults AutoSwapConfig) {
+	if c.HandoffMaxBytes <= 0 {
+		c.HandoffMaxBytes = defaults.HandoffMaxBytes
 	}
-	if s.AutoSwap.HandoffMaxBytes > 65536 {
-		s.AutoSwap.HandoffMaxBytes = 65536
+	c.HandoffMaxBytes = minInt(65536, maxInt(4096, c.HandoffMaxBytes))
+	if c.MaxWaitSeconds <= 0 {
+		c.MaxWaitSeconds = defaults.MaxWaitSeconds
 	}
-	if s.AutoSwap.MaxWaitSeconds <= 0 {
-		s.AutoSwap.MaxWaitSeconds = defaults.AutoSwap.MaxWaitSeconds
+	c.MaxWaitSeconds = minInt(28800, maxInt(300, c.MaxWaitSeconds))
+}
+
+func normalizeAutoSwapModelPolicy(c *AutoSwapConfig, defaults AutoSwapConfig) error {
+	if strings.TrimSpace(c.ModelPolicy) == "" {
+		c.ModelPolicy = defaults.ModelPolicy
 	}
-	if s.AutoSwap.MaxWaitSeconds < 300 {
-		s.AutoSwap.MaxWaitSeconds = 300
+	if !oneOf(c.ModelPolicy, "ask", "same-model-only", "allow-fallback") {
+		return errors.New("auto_swap model_policy must be ask, same-model-only, or allow-fallback")
 	}
-	if s.AutoSwap.MaxWaitSeconds > 28800 {
-		s.AutoSwap.MaxWaitSeconds = 28800
+	if c.ModelPromptTimeoutSeconds <= 0 {
+		c.ModelPromptTimeoutSeconds = defaults.ModelPromptTimeoutSeconds
 	}
-	for name, profile := range s.Profiles {
+	if c.ModelPromptTimeoutSeconds < 10 {
+		c.ModelPromptTimeoutSeconds = 10
+	}
+	if c.ModelPromptTimeoutSeconds > 600 {
+		c.ModelPromptTimeoutSeconds = 600
+	}
+	return nil
+}
+
+// normalizeProfiles validates profiles in place; defaultPolicy fills a missing policy.
+func normalizeProfiles(profiles map[string]Profile, defaultPolicy string) error {
+	for name, profile := range profiles {
 		if strings.TrimSpace(name) == "" || strings.TrimSpace(profile.Account) == "" {
-			return AppSettings{}, errors.New("profiles require a name and account")
+			return errors.New("profiles require a name and account")
 		}
 		profile.Account = normalizeEmail(profile.Account)
 		if profile.Family != "" && !isQuotaFamily(profile.Family) {
-			return AppSettings{}, fmt.Errorf("profile %s has invalid family", name)
+			return fmt.Errorf("profile %s has invalid family", name)
 		}
 		if profile.Policy == "" {
-			profile.Policy = s.Policy.Name
+			profile.Policy = defaultPolicy
 		}
 		if !oneOf(profile.Policy, "sticky", "balanced", "round-robin") {
-			return AppSettings{}, fmt.Errorf("profile %s has invalid policy", name)
+			return fmt.Errorf("profile %s has invalid policy", name)
 		}
 		for i, email := range profile.ReserveAccounts {
 			profile.ReserveAccounts[i] = normalizeEmail(email)
 			if profile.ReserveAccounts[i] == "" {
-				return AppSettings{}, errors.New("invalid reserve account")
+				return errors.New("invalid reserve account")
 			}
 		}
 		if profile.NotifyThreshold < 0 || profile.NotifyThreshold > 100 {
-			return AppSettings{}, fmt.Errorf("profile %s has invalid notify threshold", name)
+			return fmt.Errorf("profile %s has invalid notify threshold", name)
 		}
-		s.Profiles[name] = profile
+		profiles[name] = profile
 	}
-	for i := range s.Bindings {
-		s.Bindings[i].Path = filepath.Clean(strings.TrimSpace(s.Bindings[i].Path))
-		if s.Bindings[i].Path == "." || s.Bindings[i].Path == "" {
-			return AppSettings{}, errors.New("binding path must be non-empty")
+	return nil
+}
+
+// normalizeBindings cleans binding paths and validates their mode and profile.
+func normalizeBindings(bindings []Binding) error {
+	for i := range bindings {
+		bindings[i].Path = filepath.Clean(strings.TrimSpace(bindings[i].Path))
+		if bindings[i].Path == "." || bindings[i].Path == "" {
+			return errors.New("binding path must be non-empty")
 		}
-		if s.Bindings[i].Mode == "" {
-			s.Bindings[i].Mode = "prompt"
+		if bindings[i].Mode == "" {
+			bindings[i].Mode = "prompt"
 		}
-		if !oneOf(s.Bindings[i].Mode, "prompt", "recommend", "auto", "disabled") {
-			return AppSettings{}, errors.New("binding mode must be prompt, recommend, auto, or disabled")
+		if !oneOf(bindings[i].Mode, "prompt", "recommend", "auto", "disabled") {
+			return errors.New("binding mode must be prompt, recommend, auto, or disabled")
 		}
-		if strings.TrimSpace(s.Bindings[i].Profile) == "" {
-			return AppSettings{}, errors.New("binding profile must be non-empty")
+		if strings.TrimSpace(bindings[i].Profile) == "" {
+			return errors.New("binding profile must be non-empty")
 		}
 	}
-	for name, target := range s.Targets {
+	return nil
+}
+
+// normalizeTargets validates executable mappings and trims their commands.
+func normalizeTargets(targets map[string]TargetConfig) error {
+	for name, target := range targets {
 		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, " /\\\t\r\n") || strings.TrimSpace(target.Command) == "" || strings.ContainsAny(target.Command, "\t\r\n") {
-			return AppSettings{}, fmt.Errorf("target %s has an invalid executable mapping", name)
+			return fmt.Errorf("target %s has an invalid executable mapping", name)
 		}
 		target.Command = strings.TrimSpace(target.Command)
-		s.Targets[name] = target
+		targets[name] = target
 	}
-	return s, nil
+	return nil
 }
 
 func (s *Store) LoadSettings() (AppSettings, error) {

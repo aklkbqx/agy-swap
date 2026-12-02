@@ -7,12 +7,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
 type Store struct {
-	paths   Paths
-	scanner *LogScanner
+	paths       Paths
+	scanner     *LogScanner
+	cacheMu     sync.Mutex
+	hydratedObs map[string]string
 }
 
 func NewStore(paths Paths) *Store {
@@ -53,8 +56,12 @@ func (s *Store) Load(syncLogs bool) (*Accounts, error) {
 	if err != nil {
 		return nil, err
 	}
+	hydratedClearedLogs := s.hydrateQuotaCache(accounts)
 	if syncLogs && accounts.Len() > 0 {
 		changed := migrateAndExpire(accounts, time.Now().UTC())
+		if hydratedClearedLogs {
+			changed = true
+		}
 		limits, evidence, scanErr := s.scanner.Scan()
 		for _, email := range accounts.Order {
 			account := accounts.ByEmail[email]
@@ -101,7 +108,7 @@ func (s *Store) saveUnlocked(accounts *Accounts) error {
 	if err := validateAccounts(accounts); err != nil {
 		return err
 	}
-	payload, err := encodeOrderedAccounts(accounts)
+	payload, err := encodeOrderedAccounts(stripHotFieldsForColdStore(accounts))
 	if err != nil {
 		return err
 	}
@@ -135,6 +142,9 @@ func (s *Store) saveUnlocked(accounts *Accounts) error {
 	}
 	accounts.Revision = stat.ModTime().UnixNano()
 	accounts.revisionHash = contentRevision(payload)
+	if cacheErr := s.syncQuotaCacheFromSave(accounts); cacheErr != nil {
+		return cacheErr
+	}
 	return nil
 }
 
@@ -198,7 +208,7 @@ func normalizeQuotaLimits(account Account, email string) error {
 		model := cleanText(getString(limit, "model"))
 		family := getString(limit, "family")
 		source := getString(limit, "source")
-		if model == "" || !isQuotaFamily(family) || !oneOf(source, "log", "manual") {
+		if model == "" || !isQuotaFamily(family) || !oneOf(source, "log", "manual", cooldown429Source) {
 			return fmt.Errorf("invalid quota metadata for %s", email)
 		}
 		resetAt, err1 := parseUTC(getString(limit, "reset_at"))

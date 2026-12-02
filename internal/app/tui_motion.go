@@ -230,7 +230,7 @@ func (a *Application) tuiRefreshSweep(state *tuiState, lines []string, width int
 		}
 		switch band {
 		case 3:
-			b.WriteString(peakFg + a.p.Bold + strings.Repeat("━", runLen) + a.p.Reset + a.p.BodyBg)
+			b.WriteString(peakFg + strings.Repeat("━", runLen) + a.p.Reset + a.p.BodyBg)
 		case 2:
 			b.WriteString(a.p.Blue + strings.Repeat("━", runLen) + a.p.Reset + a.p.BodyBg)
 		case 1:

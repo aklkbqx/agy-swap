@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func discoverSupervisedSessions(_ string) ([]SupervisedSession, error) {
+func discoverSupervisedSessions(home string) ([]SupervisedSession, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,tty=,lstart=,command=").Output()
@@ -46,5 +46,7 @@ func discoverSupervisedSessions(_ string) ([]SupervisedSession, error) {
 			}
 		}
 	}
-	return parseSupervisedSessions(string(out), cwdByPID), nil
+	sessions := parseSupervisedSessions(string(out), cwdByPID)
+	populateSupervisedSessionStatus(home, sessions)
+	return sessions, nil
 }

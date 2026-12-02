@@ -21,8 +21,20 @@ func EnsurePrivateDir(path string) error {
 	return nil
 }
 
-// AtomicWrite writes data to a temporary file in the target directory, fsyncs, and replaces atomically.
+// AtomicWrite writes data to a temporary file in the target directory, fsyncs both
+// file and parent directory, and replaces the target atomically.
 func AtomicWrite(path string, data []byte, mode os.FileMode) error {
+	return atomicWriteFile(path, data, mode, true)
+}
+
+// AtomicWriteFileSyncOnly writes data to a temporary file, fsyncs the file, and
+// atomically replaces target without fsyncing the parent directory (1 fsync, no .bak).
+// Intended for volatile caches where readers fail open on crash.
+func AtomicWriteFileSyncOnly(path string, data []byte, mode os.FileMode) error {
+	return atomicWriteFile(path, data, mode, false)
+}
+
+func atomicWriteFile(path string, data []byte, mode os.FileMode, syncDir bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, config.PrivateDirMode()); err != nil {
 		return err
@@ -57,9 +69,11 @@ func AtomicWrite(path string, data []byte, mode os.FileMode) error {
 		if err := os.Chmod(path, mode); err != nil {
 			return err
 		}
-		if dirHandle, err := os.Open(dir); err == nil {
-			_ = dirHandle.Sync()
-			_ = dirHandle.Close()
+		if syncDir {
+			if dirHandle, err := os.Open(dir); err == nil {
+				_ = dirHandle.Sync()
+				_ = dirHandle.Close()
+			}
 		}
 	}
 	return nil

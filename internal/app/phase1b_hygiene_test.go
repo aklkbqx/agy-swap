@@ -17,7 +17,7 @@ import (
 
 func TestPhase1bSettingsHardFloorsAndDefaults(t *testing.T) {
 	def := defaultSettings()
-	if def.Quota.PollMode != "safe" || def.Quota.MaxConcurrency != 1 || def.Quota.ProjectMemoTTLHours != 24 {
+	if def.Quota.PollMode != "safe" || def.Quota.MaxConcurrency != 2 || def.Quota.ProjectMemoTTLHours != 24 {
 		t.Fatalf("unexpected default quota settings: %+v", def.Quota)
 	}
 	if def.AutoSwap.Enabled || def.AutoSwap.HandoffMode != "clean-summary" || !def.AutoSwap.HaltOnTosViolation {
@@ -192,8 +192,8 @@ func TestPhase1bSafePollingSkipsIdleSuspendedVerifyAndSerializedDiskProjectMemo(
 
 	qs1 := NewQuotaService(httpSvc, store)
 	_ = qs1.Refresh(context.Background(), accs, true, nil)
-	if maxInflight.Load() != 1 {
-		t.Fatalf("expected serialized refresh (maxInflight=1), got %d", maxInflight.Load())
+	if maxInflight.Load() < 1 || maxInflight.Load() > 2 {
+		t.Fatalf("expected bounded refresh (maxInflight in 1..2), got %d", maxInflight.Load())
 	}
 	if onboardCalls.Load() != 0 {
 		t.Fatalf("passive Refresh must not silently invoke onboardUser, got %d calls", onboardCalls.Load())

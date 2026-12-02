@@ -50,6 +50,8 @@ type Paths struct {
 	Accounts         string
 	AccountsBackup   string
 	AccountsLock     string
+	QuotaCache       string
+	QuotaCacheLock   string
 	SessionLock      string
 	LogCache         string
 	Settings         string
@@ -76,6 +78,8 @@ func DefaultPaths() (Paths, error) {
 		Accounts:         filepath.Join(config, "accounts.json"),
 		AccountsBackup:   filepath.Join(config, "accounts.json.bak"),
 		AccountsLock:     filepath.Join(config, ".accounts.lock"),
+		QuotaCache:       filepath.Join(config, "quota-cache.json"),
+		QuotaCacheLock:   filepath.Join(config, ".quota-cache.lock"),
 		SessionLock:      filepath.Join(config, ".session.lock"),
 		LogCache:         filepath.Join(config, "log-cache-v1.json"),
 		Settings:         filepath.Join(config, "config.json"),

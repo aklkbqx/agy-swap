@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -41,12 +40,24 @@ var (
 )
 
 type runChildOutcome struct {
-	Trigger string        // string(Class); "" when the child exited on its own
-	Class   agyErrorClass // why the session was stopped for recovery
-	Family  string        // quota family of the error or of the running model
-	Model   string        // model key named by the error, if any
-	Label   string        // session model label when the error hit
-	WaitErr error
+	Trigger              string        // string(Class); "" when the child exited on its own
+	Class                agyErrorClass // why the session was stopped for recovery
+	Family               string        // quota family of the error or of the running model
+	Model                string        // model key named by the error, if any
+	Label                string        // session model label when the error hit
+	ActiveModelLabel     string        // last observed session model label before exit
+	ActiveModelSlug      string        // last observed resolved model slug before exit
+	ActiveModelChanged   bool          // true when the session switched models mid-run
+	ResetIn              time.Duration // parsed "Resets in <dur>" from error text, if present
+	ActualEmail          string        // conflicting applyAuthResult email on auth_mismatch
+	BlockedStatus        string        // last non-empty reason status when reactive guard blocked drain
+	BlockedReason        string        // human-readable reason reactive guard blocked drain
+	FatalLine            string        // raw fatal halt line (TOS_VIOLATION / VALIDATION_REQUIRED)
+	FatalPersisted       bool          // true once circuit_open or verify_required was persisted
+	FirstTurnCompleted   bool          // true once a resumed child completed a turn cleanly
+	ResumeFallback       bool          // true when post-resume fatal error triggered 1-shot clean fallback
+	ResumeFallbackReason string        // human-readable reason for 1-shot clean fallback
+	WaitErr              error
 }
 
 func isRealAgyBinary(execPath string) bool {
@@ -230,10 +241,31 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	signal.Notify(sigintGuard, os.Interrupt)
 	defer signal.Stop(sigintGuard)
 
-	if s.autoSwapActive && s.interactiveTTY && s.isAgyTarget && strings.TrimSpace(a.paths.Home) != "" {
+	if s.autoSwapActive && s.isAgyTarget && strings.TrimSpace(a.paths.Home) != "" {
 		pruneOldCLISwapLogs(filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "log"), 20, 24*time.Hour)
 	}
+	if s.isAgyTarget {
+		a.repairRunSessionToken(ctx)
+		if s.interactiveTTY {
+			a.warnStaleBackgroundSessions(ctx)
+		}
+		maybePrintWindowsCleanSummaryBanner(a.Err, s.interactiveTTY, s.autoSwapActive, s.isAgyTarget, runtime.GOOS, a.color)
+		a.warnLocalSessionBudget()
+	}
+	if s.autoSwapActive {
+		a.warnAutoSwapCircuitOpen()
+	}
 	return a.superviseRunNow(ctx, s)
+}
+
+func (a *Application) warnAutoSwapCircuitOpen() {
+	if a == nil || a.store == nil || a.Err == nil {
+		return
+	}
+	state := a.loadAutoSwapState()
+	if msg := formatAutoSwapCircuitOpenWarning(state, a.color); msg != "" {
+		fmt.Fprint(a.Err, msg)
+	}
 }
 
 func (a *Application) finishRunExit(ctx context.Context, command string, opts extendedOptions, waitErr error) int {
@@ -251,74 +283,94 @@ func (a *Application) finishRunExit(ctx context.Context, command string, opts ex
 }
 
 func (a *Application) runManagedChild(ctx context.Context, execPath string, args []string, watchQuota bool, launchTime time.Time, sessionEmail, sessionLogPath string) runChildOutcome {
-	cmd := exec.Command(execPath, args...)
-	if watchQuota {
-		cmd.Env = buildSupervisedAgyEnv(os.Environ(), runtime.GOOS)
+	return a.runManagedChildWith(ctx, managedLaunch{
+		ExecPath:       execPath,
+		Args:           args,
+		WatchQuota:     watchQuota,
+		LaunchTime:     launchTime,
+		SessionEmail:   sessionEmail,
+		SessionLogPath: sessionLogPath,
+	})
+}
+
+func (a *Application) runManagedChildWith(ctx context.Context, l managedLaunch) runChildOutcome {
+	return a.runManagedChildSession(ctx, l, managedRunOpts{})
+}
+
+func (a *Application) attachChildPipeDrainHooks(
+	ctx context.Context,
+	l managedLaunch,
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	trig *childTrigger,
+) func() {
+	var drainWg sync.WaitGroup
+	var drainOnce sync.Once
+	drainStop := make(chan struct{})
+	triggerDrain := func() {
+		drainOnce.Do(func() {
+			handle.signalGraceful(cmd)
+			drainWg.Add(1)
+			go func() {
+				defer drainWg.Done()
+				a.escalateChildDrain(ctx, drainStop, cmd, handle, l.SessionLogPath, logFileSize(l.SessionLogPath))
+			}()
+		})
+	}
+	trig.onFatal = func(info agyErrorInfo, line string) {
+		a.handleFatalHaltPersistence(l.SessionEmail, info.Class, line)
+		trig.markFatalPersisted()
+		triggerDrain()
+	}
+	trig.onResumeFallback = func(string) {
+		triggerDrain()
+	}
+	return func() {
+		close(drainStop)
+		drainWg.Wait()
+	}
+}
+
+func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunch, opts managedRunOpts) runChildOutcome {
+	execPath, args, watchQuota := l.ExecPath, l.Args, l.WatchQuota
+	build := func() *exec.Cmd {
+		cmd := exec.Command(execPath, args...)
+		if watchQuota {
+			cmd.Env = buildSupervisedAgyEnv(os.Environ(), runtime.GOOS)
+		}
+		return cmd
 	}
 	interactiveTTY := a.stdinTTY && a.stdoutTTY
-	handle := configureManagedChild(cmd, interactiveTTY)
-	defer handle.close()
-
-	var triggerMu sync.Mutex
-	var trigger runChildOutcome
-	setTrigger := func(info agyErrorInfo, label, family string) bool {
-		triggerMu.Lock()
-		defer triggerMu.Unlock()
-		if trigger.Class == agyErrClassNone {
-			trigger = runChildOutcome{Class: info.Class, Trigger: string(info.Class), Family: family, Model: info.Model, Label: label}
-			return true
-		}
-		if trigger.Family == "" && family != "" {
-			trigger.Family = family
-		}
-		return false
+	cmd, bridge, handle, onPTY := a.startManagedPTY(l, build)
+	if !onPTY {
+		cmd = build()
+		handle = configureManagedChild(cmd, interactiveTTY)
 	}
+	defer handle.close()
+	defer bridge.close()
+	model := &sessionModel{}
+	trig := &childTrigger{}
+	trig.armResumeFallback(opts.ResumeFallbackArmed)
 
 	var wg sync.WaitGroup
 	var outPipe, errPipe io.ReadCloser
-	var pipeErr error
-
-	cmd.Stdin = a.In
-	if watchQuota && !interactiveTTY {
-		outPipe, pipeErr = cmd.StdoutPipe()
-		if pipeErr == nil {
-			errPipe, pipeErr = cmd.StderrPipe()
+	if !onPTY {
+		outPipe, errPipe = a.wireChildStdio(cmd, watchQuota, interactiveTTY)
+		if err := cmd.Start(); err != nil {
+			return runChildOutcome{WaitErr: err}
 		}
-		if pipeErr != nil {
-			cmd.Stdout = a.Out
-			cmd.Stderr = a.Err
-			outPipe, errPipe = nil, nil
-		}
-	} else {
-		cmd.Stdout = a.Out
-		cmd.Stderr = a.Err
+		handle.attachStarted(cmd)
 	}
-
-	if err := cmd.Start(); err != nil {
-		return runChildOutcome{WaitErr: err}
-	}
-	handle.attachStarted(cmd)
+	stopPipeDrain := a.attachChildPipeDrainHooks(ctx, l, cmd, handle, trig)
 
 	retried := newRetriedErrorGate()
-	teeScan := func(r io.ReadCloser, dst io.Writer) {
-		defer wg.Done()
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || retried.admit(time.Now())) {
-				setTrigger(info, "", info.Family)
-			}
-			_, _ = io.WriteString(dst, line+"\n")
-		}
-	}
 	if outPipe != nil {
 		wg.Add(1)
-		go teeScan(outPipe, a.Out)
+		go teeScanChild(&wg, outPipe, a.Out, retried, trig)
 	}
 	if errPipe != nil {
 		wg.Add(1)
-		go teeScan(errPipe, a.Err)
+		go teeScanChild(&wg, errPipe, a.Err, retried, trig)
 	}
 
 	waitCh := make(chan error, 1)
@@ -327,40 +379,13 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 		waitCh <- cmd.Wait()
 	}()
 
-	// For interactive TTY sessions where we do not intercept stdout/stderr pipes,
-	// tail the child's dedicated --log-file or fall back to scanning Antigravity
-	// logs scoped to sessionEmail.
-	var logStop chan struct{}
-	var logDone chan struct{}
-	if watchQuota && interactiveTTY {
-		logStop = make(chan struct{})
-		logDone = make(chan struct{})
-		go func() {
-			defer close(logDone)
-			if sessionLogPath != "" {
-				a.watchChildLogFile(ctx, logStop, cmd, handle, sessionLogPath, launchTime, setTrigger)
-				return
-			}
-			ticker := time.NewTicker(500 * time.Millisecond)
-			defer ticker.Stop()
-			scanner := NewLogScanner(a.paths)
-			for {
-				select {
-				case <-logStop:
-					return
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if hit, fam := detectFreshQuotaExhaustion(scanner, sessionEmail, launchTime); hit {
-						setTrigger(agyErrorInfo{Class: agyErrClassQuota, Action: agyErrorActions[agyErrClassQuota]}, "", fam)
-						handle.signalGraceful(cmd)
-						a.escalateChildDrain(ctx, logStop, cmd, handle, "", 0)
-						return
-					}
-				}
-			}
-		}()
-	}
+	// Tail the child's dedicated --log-file for both interactive TTY and
+	// non-TTY (-p) supervised runs, or fall back to Antigravity log polling on
+	// interactive sessions without a dedicated log file.
+	monitorCtx, cancelMonitor := context.WithCancel(ctx)
+	defer cancelMonitor()
+	watchLog := interactiveTTY || strings.TrimSpace(l.SessionLogPath) != ""
+	logStop, logDone, monitorDone := a.startManagedWatchers(ctx, monitorCtx, l, cmd, handle, bridge, model, trig, watchQuota, watchLog, onPTY)
 
 	var waitErr error
 	select {
@@ -372,9 +397,19 @@ func (a *Application) runManagedChild(ctx context.Context, execPath string, args
 		close(logStop)
 		<-logDone
 	}
-	triggerMu.Lock()
-	outcome := trigger
-	triggerMu.Unlock()
+	stopPipeDrain()
+	cancelMonitor()
+	if monitorDone != nil {
+		<-monitorDone
+	}
+	outcome := trig.snapshot()
+	if bridge != nil && outcome.ResetIn <= 0 && (outcome.Class == agyErrClassQuota || outcome.Class == agyErrClassRateLimit) {
+		outcome.ResetIn = bridge.lastResetIn()
+	}
+	bridge.close()
+	if outcome.ActiveModelLabel == "" {
+		outcome.ActiveModelLabel, _ = model.get()
+	}
 	outcome.WaitErr = waitErr
 	return outcome
 }
@@ -466,27 +501,32 @@ func (a *Application) watchChildLogFile(
 	cmd *exec.Cmd,
 	handle *managedChildHandle,
 	logPath string,
+	initialOffset int64,
 	launchTime time.Time,
-	setTrigger func(info agyErrorInfo, label, family string) bool,
+	expectedEmail string,
+	model *sessionModel,
+	trig *childTrigger,
+	assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision,
 ) {
 	ticker := time.NewTicker(autoSwapPollInterval)
 	defer ticker.Stop()
 
-	var offset int64
-	var partial string
-	seenAuthLoaded := false
-	currentLabel, currentLabelFamily := "", ""
-	retried := newRetriedErrorGate()
-
-	sleepSettle := func() {
-		timer := time.NewTimer(autoSwapSettleDelay)
-		defer timer.Stop()
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	go func() {
 		select {
 		case <-stopCh:
-		case <-ctx.Done():
-		case <-timer.C:
+			cancelWatch()
+		case <-watchCtx.Done():
 		}
-	}
+	}()
+
+	offset := initialOffset
+	var partial string
+	var st childLogWatchState
+	retried := newRetriedErrorGate()
+	swarmPaused := newSwarmWorkerQuotaTracker()
+	guardCache := newReactiveGuardCache()
 
 	for {
 		select {
@@ -509,24 +549,16 @@ func (a *Application) watchChildLogFile(
 				partial = ""
 			}
 			for _, line := range lines {
-				if strings.Contains(line, "keyringAuth: loaded token") || strings.Contains(line, "applyAuthResult:") {
-					seenAuthLoaded = true
-				}
-				if containsASCIIFold(line, "label") && strings.Contains(line, "=") {
-					if m, ok := detectModel(labelPattern, line); ok {
-						currentLabel, currentLabelFamily = m.Label, m.Family
-					}
-				} else if containsASCIIFold(line, "resolving model") {
-					if m, ok := detectModel(resolvedPattern, line); ok {
-						currentLabel, currentLabelFamily = firstString(m.Label, currentLabel), m.Family
-					}
-				}
-				info, ended := supervisorTriggerForLine(line, seenAuthLoaded || time.Since(launchTime) > 5*time.Second)
-				if info.Class == agyErrClassNone || (!ended && !retried.admit(time.Now())) {
+				if !a.handleChildLogLine(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, assessRecover) {
 					continue
 				}
-				setTrigger(info, currentLabel, firstString(info.Family, currentLabelFamily))
-				sleepSettle()
+				timer := time.NewTimer(autoSwapSettleDelay)
+				select {
+				case <-stopCh:
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
 				handle.signalGraceful(cmd)
 				a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
 				return
@@ -595,16 +627,14 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 	if err != nil {
 		return err
 	}
-	targets := scopedEligibleEmails(accounts, settings, binding.Profile, "")
-	var failures map[string]string
-	if len(targets) > 0 {
-		failures = a.quota.RefreshEmails(ctx, accounts, targets)
+	a.applyQuotaSettings(settings)
+	active := ""
+	if a.credentials != nil {
+		active = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 	}
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, binding.Profile, "", "", false, false, false, true)
 	if failure := failures["store"]; failure != "" {
 		return errors.New(failure)
-	}
-	for email := range failures {
-		delete(accounts.ByEmail[email], "quota_snapshot")
 	}
 	choices := a.buildRecommendations(ctx, accounts, settings, binding.Profile, "", "")
 	if len(choices) == 0 || !choices[0].Ready {

@@ -16,6 +16,10 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	return store.AtomicWrite(path, data, mode)
 }
 
+func atomicWriteFileSyncOnly(path string, data []byte, mode os.FileMode) error {
+	return store.AtomicWriteFileSyncOnly(path, data, mode)
+}
+
 func atomicWriteJSON(path string, value any) error {
 	return store.AtomicWriteJSON(path, value)
 }

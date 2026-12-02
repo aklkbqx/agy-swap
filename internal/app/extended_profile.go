@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -65,246 +64,6 @@ func (a *Application) cmdConfig(opts extendedOptions, positional []string) int {
 	default:
 		return a.extendedError("config", opts, fmt.Errorf("unknown subcommand %q", sub))
 	}
-}
-
-func setConfigValue(settings *AppSettings, key, value string) error {
-	parseBool := func() (bool, error) {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			return false, errors.New("value must be true or false")
-		}
-		return parsed, nil
-	}
-	parseInt := func(min, max int) (int, error) {
-		parsed, err := strconv.Atoi(value)
-		if err != nil || parsed < min || parsed > max {
-			return 0, fmt.Errorf("value must be between %d and %d", min, max)
-		}
-		return parsed, nil
-	}
-	switch key {
-	case "policy.name":
-		settings.Policy.Name = value
-	case "policy.prefer_family":
-		if value != "" && !isQuotaFamily(value) {
-			return errors.New("invalid policy family")
-		}
-		settings.Policy.PreferFamily = value
-	case "policy.min_remaining_pct":
-		parsed, err := parseInt(0, 100)
-		if err != nil {
-			return err
-		}
-		settings.Policy.MinRemainingPct = parsed
-	case "policy.allow_apply":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.Policy.AllowApply = parsed
-	case "notifications.enabled":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.Notifications.Enabled = parsed
-	case "notifications.threshold":
-		parsed, err := parseInt(0, 100)
-		if err != nil {
-			return err
-		}
-		settings.Notifications.Threshold = parsed
-	case "notifications.reset":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.Notifications.Reset = parsed
-	case "notifications.auth_failure":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.Notifications.AuthFailure = parsed
-	case "notifications.stale":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.Notifications.Stale = parsed
-	case "notifications.cooldown_seconds":
-		parsed, err := parseInt(0, 604800)
-		if err != nil {
-			return err
-		}
-		settings.Notifications.CooldownSeconds = parsed
-	case "history.enabled":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.History.Enabled = parsed
-	case "history.retention_days":
-		parsed, err := parseInt(1, 3650)
-		if err != nil {
-			return err
-		}
-		settings.History.RetentionDays = parsed
-	case "history.max_bytes":
-		parsed, err := parseInt(64*1024, 256*1024*1024)
-		if err != nil {
-			return err
-		}
-		settings.History.MaxBytes = parsed
-	case "ui.split_offset", "split_offset":
-		parsed, err := parseInt(-40, 40)
-		if err != nil {
-			return err
-		}
-		settings.UI.SplitOffset = parsed
-	case "ui.language", "language":
-		trimmed := strings.ToLower(strings.TrimSpace(value))
-		if !oneOf(trimmed, "en", "th", "ja", "ko", "zh") {
-			return errors.New("ui.language must be en, th, ja, ko, or zh")
-		}
-		settings.UI.Language = trimmed
-	case "ui.motion", "motion":
-		trimmed := strings.ToLower(strings.TrimSpace(value))
-		if !oneOf(trimmed, "subtle", "off") {
-			return errors.New("ui.motion must be subtle or off")
-		}
-		settings.UI.Motion = trimmed
-	case "quota.poll_mode":
-		if !oneOf(value, "safe", "balanced", "live") {
-			return errors.New("quota.poll_mode must be safe, balanced, or live")
-		}
-		settings.Quota.PollMode = value
-	case "quota.active_min_gap_seconds":
-		parsed, err := parseInt(10, 3600)
-		if err != nil {
-			return err
-		}
-		settings.Quota.ActiveMinGapSeconds = parsed
-	case "quota.candidate_stale_seconds":
-		parsed, err := parseInt(60, 86400)
-		if err != nil {
-			return err
-		}
-		settings.Quota.CandidateStaleSeconds = parsed
-	case "quota.project_memo_ttl_hours":
-		parsed, err := parseInt(1, 168)
-		if err != nil {
-			return err
-		}
-		settings.Quota.ProjectMemoTTLHours = parsed
-	case "quota.max_concurrency":
-		parsed, err := parseInt(1, 4)
-		if err != nil {
-			return err
-		}
-		settings.Quota.MaxConcurrency = parsed
-	case "ide.reload_mode":
-		if !oneOf(value, "hub-restart", "app-restart", "manual", "rpc-fast") {
-			return errors.New("ide.reload_mode must be hub-restart, app-restart, manual, or rpc-fast")
-		}
-		settings.IDE.ReloadMode = value
-	case "ide.wait_for_idle_timeout_ms":
-		parsed, err := parseInt(1000, 120000)
-		if err != nil {
-			return err
-		}
-		settings.IDE.WaitForIdleTimeoutMs = parsed
-	case "auto_swap.enabled":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.Enabled = parsed
-	case "auto_swap.mode":
-		if !oneOf(value, "turn-boundary", "reactive-only") {
-			return errors.New("auto_swap.mode must be turn-boundary or reactive-only")
-		}
-		settings.AutoSwap.Mode = value
-	case "auto_swap.handoff_mode":
-		if !oneOf(value, "clean-summary", "resume") {
-			return errors.New("auto_swap.handoff_mode must be clean-summary or resume")
-		}
-		settings.AutoSwap.HandoffMode = value
-	case "auto_swap.tier_policy":
-		if !oneOf(value, "same-tier-first", "same-tier-only", "highest-paid") {
-			return errors.New("auto_swap.tier_policy must be same-tier-first, same-tier-only, or highest-paid")
-		}
-		settings.AutoSwap.TierPolicy = value
-	case "auto_swap.switch_out_pct":
-		parsed, err := parseInt(0, 50)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.SwitchOutPct = parsed
-	case "auto_swap.switch_in_pct":
-		parsed, err := parseInt(10, 100)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.SwitchInPct = parsed
-	case "auto_swap.min_dwell_seconds":
-		parsed, err := parseInt(300, 86400)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.MinDwellSeconds = parsed
-	case "auto_swap.max_swaps_per_hour":
-		parsed, err := parseInt(1, 4)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.MaxSwapsPerHour = parsed
-	case "auto_swap.max_swaps_per_day":
-		parsed, err := parseInt(1, 12)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.MaxSwapsPerDay = parsed
-	case "auto_swap.pace_jitter_min_ms":
-		parsed, err := parseInt(0, 30000)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.PaceJitterMinMs = parsed
-	case "auto_swap.pace_jitter_max_ms":
-		parsed, err := parseInt(0, 60000)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.PaceJitterMaxMs = parsed
-	case "auto_swap.prefer_paid_tiers":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.PreferPaidTiers = parsed
-	case "auto_swap.exclude_free_tier":
-		parsed, err := parseBool()
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.ExcludeFreeTier = parsed
-	case "auto_swap.handoff_max_bytes":
-		parsed, err := parseInt(4096, 65536)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.HandoffMaxBytes = parsed
-	case "auto_swap.max_wait_seconds":
-		parsed, err := parseInt(300, 28800)
-		if err != nil {
-			return err
-		}
-		settings.AutoSwap.MaxWaitSeconds = parsed
-	default:
-		return fmt.Errorf("unknown configuration key %q", key)
-	}
-	return nil
 }
 
 func (a *Application) cmdAlias(opts extendedOptions, positional []string) int {
@@ -878,11 +637,118 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 	return result
 }
 
+// verifyTopCandidatesLazy lazily refreshes stale/unverified candidates in
+// ranked order and stops as soon as a verified ready candidate is confirmed,
+// hoisting persistence to 1 hot-cache write instead of force-sweeping all accounts.
+func (a *Application) verifyTopCandidatesLazy(
+	ctx context.Context,
+	accounts *Accounts,
+	settings AppSettings,
+	active, profileName, family, tag string,
+	excludeProtected, preferNonActive, forceTop, clearOnFailure bool,
+) map[string]string {
+	failures := make(map[string]string)
+	if a == nil || a.quota == nil || accounts == nil || accounts.Len() == 0 {
+		return failures
+	}
+	a.applyQuotaSettings(settings)
+	ranked := rankAccounts(accounts, settings, active, profileName, family, tag)
+	ordered := orderLazyCandidateEmails(accounts, ranked, active, excludeProtected, preferNonActive)
+	if len(ordered) == 0 {
+		return failures
+	}
+	effFamily := effectiveRecommendationFamily(settings, profileName, family)
+	staleWindow := candidateStaleWindow(settings)
+	now := time.Now().UTC()
+	batch := a.quota.newRefreshBatch(accounts)
+	forced := false
+	for _, email := range ordered {
+		if ctx.Err() != nil {
+			break
+		}
+		acc := accounts.ByEmail[email]
+		if acc == nil {
+			continue
+		}
+		age, hasSnap := quotaAge(acc, now)
+		needRefresh := !hasSnap || age > staleWindow || (forceTop && !forced)
+		if needRefresh {
+			forced = true
+			if err := batch.refreshOne(ctx, email, false, false); err != nil {
+				failures[email] = err.Error()
+				if clearOnFailure {
+					delete(accounts.ByEmail[email], "quota_snapshot")
+				}
+				continue
+			}
+			now = time.Now().UTC()
+		}
+		if candidateAccountReady(accounts.ByEmail[email], settings, effFamily, staleWindow, now) {
+			if !preferNonActive || !strings.EqualFold(email, active) {
+				break
+			}
+		}
+	}
+	if flushErrs := batch.flush(ctx); flushErrs["store"] != "" {
+		failures["store"] = flushErrs["store"]
+	}
+	return failures
+}
+
+func effectiveRecommendationFamily(settings AppSettings, profileName, family string) string {
+	if family == "" {
+		if profile, ok := settings.Profiles[profileName]; ok && profile.Family != "" {
+			family = profile.Family
+		}
+	}
+	if family == "" {
+		family = settings.Policy.PreferFamily
+	}
+	return family
+}
+
+func orderLazyCandidateEmails(accounts *Accounts, ranked []recommendation, active string, excludeProtected, preferNonActive bool) []string {
+	var primary, deferred []string
+	for _, item := range ranked {
+		acc := accounts.ByEmail[item.Email]
+		if acc == nil {
+			continue
+		}
+		if _, ineligible := accountEligibility(acc); ineligible {
+			continue
+		}
+		isActive := strings.EqualFold(item.Email, active)
+		if excludeProtected && accountIsProtected(acc) && !isActive {
+			continue
+		}
+		if preferNonActive && isActive {
+			deferred = append(deferred, item.Email)
+			continue
+		}
+		primary = append(primary, item.Email)
+	}
+	return append(primary, deferred...)
+}
+
+func candidateAccountReady(account Account, settings AppSettings, family string, staleWindow time.Duration, now time.Time) bool {
+	if account == nil {
+		return false
+	}
+	if _, ineligible := accountEligibility(account); ineligible {
+		return false
+	}
+	remaining, known, _ := accountRemaining(account, family)
+	wait, waitKnown := accountCooldown(account, now, family)
+	age, ageKnown := quotaAge(account, now)
+	return known && ageKnown && age <= staleWindow && (!waitKnown || wait <= 0) && remaining > 0 && remaining >= float64(settings.Policy.MinRemainingPct)
+}
+
 func (a *Application) cmdRecommend(ctx context.Context, opts extendedOptions, positional []string) int {
 	settings, err := a.loadSettings()
 	if err != nil {
 		return a.extendedError("recommend", opts, err)
 	}
+	a.applyQuotaSettings(settings)
 	accounts, err := a.store.Load(true)
 	if err != nil {
 		return a.extendedError("recommend", opts, err)
@@ -900,16 +766,13 @@ func (a *Application) cmdRecommend(ctx context.Context, opts extendedOptions, po
 		}
 	}
 	if opts.Refresh || opts.Apply {
-		targets := scopedEligibleEmails(accounts, settings, profile, opts.Tag)
-		var failures map[string]string
-		if len(targets) > 0 {
-			failures = a.quota.RefreshEmails(ctx, accounts, targets)
+		active := ""
+		if a.credentials != nil {
+			active = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 		}
+		failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, profile, opts.Family, opts.Tag, false, false, opts.Refresh, true)
 		if failure := failures["store"]; failure != "" {
 			return a.extendedError("recommend", opts, errors.New(failure))
-		}
-		for email := range failures {
-			delete(accounts.ByEmail[email], "quota_snapshot")
 		}
 	}
 	recommendations := a.buildRecommendations(ctx, accounts, settings, profile, opts.Family, opts.Tag)

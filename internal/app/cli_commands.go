@@ -14,15 +14,16 @@ func (a *Application) applyQuotaSettings(settings AppSettings) {
 		return
 	}
 	if settings.Quota.MaxConcurrency >= 1 {
-		a.quota.maxConcurrency = settings.Quota.MaxConcurrency
+		a.quota.setConcurrency(settings.Quota.MaxConcurrency)
 	}
 	if settings.Quota.ProjectMemoTTLHours >= 1 {
-		a.quota.projectMemoTTL = time.Duration(settings.Quota.ProjectMemoTTLHours) * time.Hour
+		hours := minInt(168, settings.Quota.ProjectMemoTTLHours)
+		a.quota.setProjectMemoTTL(time.Duration(hours) * time.Hour)
 	}
 }
 
 func (a *Application) cmdList(ctx context.Context, args cliArgs) int {
-	accounts, err := a.store.Load(true)
+	accounts, err := a.loadOrSyncAccounts(true)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -86,8 +87,13 @@ func (a *Application) renderAccountListEntry(account Account, slot int, email, a
 		}
 		for _, limit := range activeLimits(account, now) {
 			observed, _ := parseUTC(getString(limit.Limit, "observed_at"))
-			source := "manual"
-			if getString(limit.Limit, "source") != "manual" {
+			var source string
+			switch getString(limit.Limit, "source") {
+			case "manual":
+				source = "manual"
+			case cooldown429Source:
+				source = "auto-swap cooldown after a rate limit"
+			default:
 				source = "local log " + firstString(limit.Limit["source_file"], "(unknown file)")
 			}
 			fmt.Fprintf(a.Out, "       ↳ %s: observed %s · source %s\n", getString(limit.Limit, "model"), observed.Format("2006-01-02 15:04:05 UTC"), source)
@@ -393,7 +399,7 @@ func reloadOverrideFromArgs(args cliArgs) string {
 func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 	stopUpdateCheck := a.startBackgroundUpdateCheck(ctx)
 	defer stopUpdateCheck()
-	accounts, err := a.store.Load(true)
+	accounts, err := a.loadOrSyncAccounts(true)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -405,22 +411,19 @@ func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 	if err != nil {
 		return a.storeError(err)
 	}
-	targets := scopedEligibleEmails(accounts, settings, "", "")
-	var failures map[string]string
-	if len(targets) > 0 {
-		failures = a.quota.RefreshEmails(ctx, accounts, targets)
+	a.applyQuotaSettings(settings)
+	// Explicit next advances the rotation; recommendation sticky policy is for reuse.
+	if settings.Policy.Name == "sticky" {
+		settings.Policy.Name = "round-robin"
 	}
+	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, true, false, false)
 	if failure := failures["store"]; failure != "" {
 		return a.storeError(errors.New(failure))
 	}
 	for email, failure := range failures {
 		fmt.Fprintf(a.Err, "Quota refresh failed for %s: %s\n", email, failure)
 	}
-	// Explicit next advances the rotation; recommendation sticky policy is for reuse.
-	if settings.Policy.Name == "sticky" {
-		settings.Policy.Name = "round-robin"
-	}
-	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 	ranked := rankAccounts(accounts, settings, active, "", args.family, "")
 	// Never rotate into protected accounts via next.
 	filtered := make([]recommendation, 0, len(ranked))
@@ -447,7 +450,7 @@ func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 }
 
 func (a *Application) cmdSwitch(ctx context.Context, args cliArgs) int {
-	accounts, err := a.store.Load(false)
+	accounts, err := a.loadOrSyncAccounts(false)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -491,7 +494,7 @@ func (a *Application) cmdSwitch(ctx context.Context, args cliArgs) int {
 }
 
 func (a *Application) cmdSetLimit(_ context.Context, args cliArgs) int {
-	accounts, err := a.store.Load(true)
+	accounts, err := a.loadOrSyncAccounts(true)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -554,7 +557,7 @@ func (a *Application) cmdSetLimit(_ context.Context, args cliArgs) int {
 func (a *Application) cmdLimits(ctx context.Context, args cliArgs) int {
 	stopUpdateCheck := a.startBackgroundUpdateCheck(ctx)
 	defer stopUpdateCheck()
-	accounts, err := a.store.Load(true)
+	accounts, err := a.loadOrSyncAccounts(true)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -582,7 +585,7 @@ func (a *Application) cmdLimits(ctx context.Context, args cliArgs) int {
 }
 
 func (a *Application) cmdRemove(ctx context.Context, args cliArgs) int {
-	accounts, err := a.store.Load(false)
+	accounts, err := a.loadOrSyncAccounts(false)
 	if err != nil {
 		return a.storeError(err)
 	}
@@ -637,7 +640,7 @@ func (a *Application) cmdStatus(ctx context.Context) int {
 		fmt.Fprintf(a.Out, "%sStatus: Not logged in%s\n", a.p.Gray, a.p.Reset)
 		return 0
 	}
-	accounts, err := a.store.Load(true)
+	accounts, err := a.loadOrSyncAccounts(true)
 	if err != nil {
 		return a.storeError(err)
 	}

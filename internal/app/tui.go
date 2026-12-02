@@ -39,8 +39,11 @@ type tuiJobEvent struct {
 }
 type tuiCredentialEvent struct{ token string }
 type tuiActivityPollEvent struct {
-	busy bool
-	now  time.Time
+	busy            bool
+	now             time.Time
+	passiveAccounts *Accounts
+	passiveVault    map[string]bool
+	passiveLimitHit bool
 }
 type tuiSwitchEvent struct {
 	email      string
@@ -82,6 +85,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	outFile, outOK := a.Out.(*os.File)
 	if !inOK || !outOK || !term.IsTerminal(int(inFile.Fd())) || !term.IsTerminal(int(outFile.Fd())) {
 		return a.cmdList(ctx, cliArgs{})
+	}
+	if a.http != nil {
+		defer a.http.CloseIdleConnections()
 	}
 	sigintGuard := make(chan os.Signal, 1)
 	signal.Notify(sigintGuard, os.Interrupt)
@@ -275,15 +281,20 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			}
 		}()
 	}
-	accountsWatch := &fileWatch{path: a.paths.Accounts}
-	accountsWatch.changed()
+	accountsWatch := newAccountsFileWatch(a.store, a.paths.Accounts)
+	accountsWatch.Changed()
+	var credWatch *MultiFileWatch
+	if a.credentials != nil && a.credentials.useFileSessionStore() {
+		credWatch = NewMultiFileWatch(a.credentials.oauthTokenPaths()...)
+		credWatch.Changed()
+	}
 	refreshCoord := newTUIRefreshCoordinator(
 		workerCtx,
 		a,
 		state,
 		events,
 		func() { a.renderTUI(state, outFile) },
-		func() { accountsWatch.changed() },
+		func() { accountsWatch.Changed() },
 	)
 	startRefreshFor := refreshCoord.startFor
 	startRefresh := refreshCoord.start
@@ -365,7 +376,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	var lastClickTime time.Time
 	var lastClickCol, lastClickRow int
 	startActiveResolve()
-	startRefreshFor(state.startupRefreshEmails(time.Now().UTC(), pollMode), false, true, true)
+	startRefreshFor(state.startupRefreshEmails(time.Now().UTC(), pollMode), false, true, false)
 	var pointerShapeFn func(string)
 	if caps.pointerShapes {
 		pointerShapeFn = func(shape string) { frames.send("\x1b]22;" + shape + "\x1b\\") }
@@ -497,6 +508,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			state.setAccountsWithVaultCache(fresh, a.warmVaultCache(ctx, fresh))
 		}
 		current = a.credentials.Current(ctx)
+		if credWatch != nil {
+			credWatch.Changed()
+		}
 		state.current = current
 		resolvedToken, resolvedEmail = "", ""
 		state.active = localActiveEmail(state.accounts, current)
@@ -570,7 +584,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		startJob:          startJob,
 		startRefresh:      startRefresh,
 		invalidateRefresh: invalidateRefresh,
-		accountsChanged:   func() { accountsWatch.changed() },
+		accountsChanged:   func() { accountsWatch.Changed() },
 		performSwitch:     performSwitch,
 		confirmSwitch:     confirmSwitch,
 		finish:            finish,
@@ -623,6 +637,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				if credentialPolling || switching {
 					continue
 				}
+				if credWatch != nil && !credWatch.Changed() {
+					continue
+				}
 				credentialPolling = true
 				go func() {
 					tok := a.credentials.Current(workerCtx)
@@ -640,31 +657,20 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				if refreshCoord.busy() || switching || a.demo || a.quota == nil {
 					continue
 				}
-				if accountsWatch.changed() {
-					startRefreshFor([]string{}, false, true, false) // another process changed the accounts
+				if accountsWatch.Changed() {
+					startRefreshFor([]string{}, false, true, false) // another process changed accounts or quota-cache
 					continue
 				}
 				if !activityPolling && now.Sub(activityPolled) >= tuiActivityPoll {
 					activityPolling = true
 					activityPolled = now
-					go func(pollTime time.Time) {
-						activity.poll(pollTime)
-						busy := activity.due(pollTime)
-						select {
-						case events <- tuiActivityPollEvent{busy: busy, now: pollTime}:
-						case <-workerCtx.Done():
-						}
-					}(now)
+					a.startTUIActivityPoll(workerCtx, activity, state.active, now, events)
 				}
-				busy := activity.due(now)
-				if due := state.dueEmailsForMode(now, tried, a.quota.BackoffUntil, busy, pollMode); len(due) > 0 {
+				if due := state.dueEmailsForMode(now, tried, a.quota.BackoffUntil, false, pollMode); len(due) > 0 {
 					for _, email := range due {
 						tried[email] = now
 					}
-					if busy {
-						activity.markRead(now)
-					}
-					startRefreshFor(due, false, true, busy)
+					startRefreshFor(due, false, true, false)
 				}
 				continue
 			case <-frameC:
@@ -696,6 +702,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			}
 		case tuiActivityPollEvent:
 			activityPolling = false
+			if value.passiveLimitHit && value.passiveAccounts != nil {
+				accountsWatch.Changed()
+				state.setAccountsWithVaultCache(value.passiveAccounts, value.passiveVault)
+				activity.markRead(value.now)
+				a.renderTUI(state, outFile)
+				armFrame()
+				continue
+			}
 			if refreshCoord.busy() || switching || a.demo || a.quota == nil || !value.busy {
 				continue
 			}
@@ -704,7 +718,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 					tried[email] = value.now
 				}
 				activity.markRead(value.now)
-				startRefreshFor(due, false, true, true)
+				startRefreshFor(due, false, true, false)
 			}
 		case tuiUpdateEvent:
 			if value.latest != "" && state.availableUpdate != value.latest {
@@ -713,7 +727,10 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			}
 		case tuiSwitchEvent:
 			switching = false
-			accountsWatch.changed()
+			accountsWatch.Changed()
+			if credWatch != nil {
+				credWatch.Changed()
+			}
 			if value.fresh != nil {
 				state.setAccountsWithVaultCache(value.fresh, value.vaultCache)
 			}
@@ -731,6 +748,11 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			state.showToast(value.message, value.kind)
 			a.renderTUI(state, outFile)
 			armFrame()
+			if value.kind != "error" && value.email != "" && !a.demo && a.quota != nil && !refreshCoord.busy() {
+				if acc, ok := state.accounts.Get(value.email); ok && accountNeedsPostSwitchVerify(acc, time.Now().UTC()) {
+					startRefreshFor([]string{value.email}, false, true, false)
+				}
+			}
 		case tuiAccountProgressEvent:
 			if !refreshCoord.applyProgress(value) {
 				continue
@@ -777,7 +799,10 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				state.doctorChecks, state.doctorHealthy = value.doctorChecks, value.doctorHealthy
 			}
 			if value.kind == "backup-import" && value.err == nil {
-				accountsWatch.changed()
+				accountsWatch.Changed()
+				if credWatch != nil {
+					credWatch.Changed()
+				}
 				fresh, loadErr := a.store.Load(false)
 				if loadErr == nil {
 					state.setAccountsWithVaultCache(fresh, a.warmVaultCache(ctx, fresh))

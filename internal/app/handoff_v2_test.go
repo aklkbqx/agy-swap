@@ -265,11 +265,17 @@ func TestCompactCheckpointDigestPreservesSubheadingsAndCodeComments(t *testing.T
 		"",
 		"## 3. Code Map",
 		"### Internal Helpers",
-		"- Should be dropped completely",
+		"- Keep code map entries under blocklist",
 		"",
 		"## 6. Next Steps",
 		"### Verification",
 		"1. Run race tests",
+		"",
+		"# Subagents",
+		"- Drop subagents dump",
+		"",
+		"# Conversation Logs",
+		"- Drop logs dump",
 	}, "\n")
 
 	digest := compactCheckpointDigest(checkpoint)
@@ -278,6 +284,9 @@ func TestCompactCheckpointDigestPreservesSubheadingsAndCodeComments(t *testing.T
 		"Wired sessions table",
 		"# shell comment",
 		"echo ok",
+		"## 3. Code Map",
+		"### Internal Helpers",
+		"Keep code map entries under blocklist",
 		"### Verification",
 		"1. Run race tests",
 	} {
@@ -287,9 +296,8 @@ func TestCompactCheckpointDigestPreservesSubheadingsAndCodeComments(t *testing.T
 	}
 	for _, forbidden := range []string{
 		"Resuming from a compaction",
-		"Code Map",
-		"Internal Helpers",
-		"Should be dropped completely",
+		"Drop subagents dump",
+		"Drop logs dump",
 	} {
 		if strings.Contains(digest, forbidden) {
 			t.Fatalf("compactCheckpointDigest should drop %q:\n%s", forbidden, digest)

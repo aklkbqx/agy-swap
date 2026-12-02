@@ -1,4 +1,4 @@
-VERSION ?= 2.28.0
+VERSION ?= 3.0.0
 BUILD_ID ?= dev
 GOCACHE ?= /tmp/agy-swap-go-cache
 TARGET_DIR ?= $(HOME)/.local/bin

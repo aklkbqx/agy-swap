@@ -84,6 +84,18 @@ func TestClassifyAgyErrorLine(t *testing.T) {
 			action: agyErrActionSwitch,
 		},
 		{
+			name:   "account verification required with 403",
+			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: Please verify your account to continue.",
+			class:  agyErrClassVerify,
+			action: agyErrActionHalt,
+		},
+		{
+			name:   "verify your account message",
+			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: verify your account before using Antigravity",
+			class:  agyErrClassVerify,
+			action: agyErrActionHalt,
+		},
+		{
 			name:   "terms of service violation",
 			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): This account has been disabled for violating the Terms of Service: TOS_VIOLATION",
 			class:  agyErrClassTOS,
@@ -122,6 +134,8 @@ func TestClassifyAgyErrorLine(t *testing.T) {
 		{name: "telemetry", line: "E1129 09:12:01.000001  1234 client.go:40] Post \"https://play.googleapis.com/log\": dial tcp: i/o timeout"},
 		{name: "llm monitor", line: "E1129 09:12:01.000001  1234 llm_monitor.go:12] agent executor error: transport error (Unavailable, HTTP 503)"},
 		{name: "info line", line: "I1129 09:12:01.000001  1234 server.go:120] model not found in cache, fetching"},
+		{name: "conversation title generation 429", line: "E1202 14:56:44.915254    3375 errorreport.go:282] conversation title generation for 35ff1bea-3410-47de-ab24-8e29c293b27c: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 2h23m20s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 2h23m20s."},
+		{name: "conversation title source noise", line: "E1202 14:56:45.451926    3375 conversation_title.go:219] Conversation title generation failed for 35ff1bea-3410-47de-ab24-8e29c293b27c: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model."},
 		{name: "empty", line: "   "},
 	}
 	for _, tc := range cases {
@@ -150,6 +164,7 @@ func TestAgyErrorClassTriggersSwap(t *testing.T) {
 		agyErrClassAuth:             true,
 		agyErrClassModelUnavailable: true,
 		agyErrClassPermission:       true,
+		agyErrClassVerify:           false,
 		agyErrClassTOS:              false,
 		agyErrClassNotProvisioned:   true,
 		agyErrClassUnknown:          true,
@@ -160,5 +175,68 @@ func TestAgyErrorClassTriggersSwap(t *testing.T) {
 		if got := class.canSwap(); got != want {
 			t.Errorf("%q.canSwap() = %v, want %v", class, got, want)
 		}
+	}
+}
+
+func TestIsRealAgyLogErrorLineIgnoresConversationTitle(t *testing.T) {
+	line := "E1202 14:56:45.451926    3375 conversation_title.go:219] Conversation title generation failed for 35ff1bea-3410-47de-ab24-8e29c293b27c: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model."
+	if isRealAgyLogErrorLine(line) {
+		t.Fatalf("isRealAgyLogErrorLine(%q) = true, want false", line)
+	}
+}
+
+func TestErrorClassVerifyRequiredHaltsAndNeverSwaps(t *testing.T) {
+	lines := []string{
+		"E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: Please verify your account",
+		"E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: Please verify your account to continue",
+		"VALIDATION_REQUIRED: verification needed",
+	}
+	for _, line := range lines {
+		info := classifyAgyErrorLine(line)
+		if info.Class != agyErrClassVerify || info.Action != agyErrActionHalt {
+			t.Fatalf("classifyAgyErrorLine(%q) = %+v, want verify_required/halt", line, info)
+		}
+		if info.Class.canSwap() {
+			t.Fatalf("verify_required must never swap")
+		}
+	}
+	perm := classifyAgyErrorLine("E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): The caller does not have permission: PERMISSION_DENIED (code 7)")
+	if perm.Class != agyErrClassPermission || !perm.Class.canSwap() {
+		t.Fatalf("generic permission denied should remain swappable permission, got %+v", perm)
+	}
+}
+
+func TestErrorClassPostResumeFatalLine(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{"400 invalid argument", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: generating and executing: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 3)", true},
+		{"bad request plain", "transport error (InvalidArgument, HTTP 400): bad request", true},
+		{"loadtrajectory failure", "E1129 09:12:01.000001  1234 errorreport.go:282] LoadTrajectory failed for conv-123: not found", true},
+		{"loadtrajectory from cascade_manager", "E1129 09:12:01.000001  1234 cascade_manager.go:95] LoadTrajectory failed for conv-123: not found", true},
+		{"loadtrajectory from server", "E1129 09:12:01.000001  1234 server.go:120] LoadTrajectory failed for conv-123: not found", true},
+		{"conversation not found from store_client", "E1129 09:12:01.000001  1234 store_client.go:84] conversation 35ff1bea-3410-47de-ab24-8e29c293b27c not found", true},
+		{"non-trajectory error from server ignored", "E1129 09:12:01.000001  1234 server.go:120] HTTP 400 INVALID_ARGUMENT", false},
+		{"non-trajectory error from store_client ignored", "E1129 09:12:01.000001  1234 store_client.go:84] HTTP 403 PERMISSION_DENIED", false},
+		{"failed to ensure trajectory", "E1129 09:12:01.000001  1234 errorreport.go:282] Failed to ensure trajectory 1b2c loaded in GetTrajectory: failed to load trajectory 1b2c: trajectory 1b2c not found in any store: file does not exist", true},
+		{"conversation id not found", "E1129 09:12:01.000001  1234 errorreport.go:282] conversation 35ff1bea-3410-47de-ab24-8e29c293b27c not found", true},
+		{"model unavailable", "E1130 12:54:13.303762  316027 errorreport.go:282] failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found", true},
+		{"permission denied", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): PERMISSION_DENIED", true},
+		{"tos violation must halt not fallback", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): TOS_VIOLATION: account suspended", false},
+		{"verify required must halt not fallback", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: verify your account", false},
+		{"info line ignored", "I1129 09:12:01.000001  1234 server.go:120] LoadTrajectory completed", false},
+		{"noise source ignored", "E1129 09:12:01.000001  1234 search_web.go:88] HTTP 400 INVALID_ARGUMENT", false},
+		{"context canceled ignored", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: context canceled", false},
+		{"quota line is not post-resume fatal", "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h.", false},
+		{"empty line", "  ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPostResumeFatalLine(tc.line); got != tc.want {
+				t.Fatalf("isPostResumeFatalLine(%q) = %v, want %v", tc.line, got, tc.want)
+			}
+		})
 	}
 }

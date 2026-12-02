@@ -236,6 +236,17 @@ func TestAutoSwapOperatorStripRespectsNoColorAndReducedMotion(t *testing.T) {
 	if !strings.Contains(out, "waiting") {
 		t.Fatalf("wait output must contain waiting text: %q", out)
 	}
+
+	if got := autoSwapReasonLabel(string(agyErrClassTOS)); !strings.Contains(strings.ToLower(got), "terms of service") {
+		t.Fatalf("TOS reason label = %q", got)
+	}
+	if got := autoSwapReasonLabel(string(agyErrClassVerify)); !strings.Contains(strings.ToLower(got), "verification") {
+		t.Fatalf("Verify reason label = %q", got)
+	}
+	fb := renderResumeFallbackNotice("b@example.invalid", "HTTP 400 INVALID_ARGUMENT", handoffBriefResult{Markdown: "brief"}, false)
+	if !strings.Contains(fb, "clean fallback") || !strings.Contains(fb, "b@example.invalid") || !strings.Contains(fb, "HTTP 400 INVALID_ARGUMENT") {
+		t.Fatalf("unexpected resume fallback UI notice: %q", fb)
+	}
 }
 
 func TestPruneOldCLISwapLogsKeepsActiveAndRecent(t *testing.T) {
@@ -327,8 +338,8 @@ func TestParseAutoSwapSessionsFromProcessSnapshot(t *testing.T) {
 
 func TestSettingsAutoSwapV2Bounds(t *testing.T) {
 	def := defaultSettings()
-	if def.AutoSwap.HandoffMaxBytes != 16384 {
-		t.Fatalf("default HandoffMaxBytes = %d, want 16384", def.AutoSwap.HandoffMaxBytes)
+	if def.AutoSwap.HandoffMaxBytes != 49152 {
+		t.Fatalf("default HandoffMaxBytes = %d, want 49152", def.AutoSwap.HandoffMaxBytes)
 	}
 	if def.AutoSwap.MaxWaitSeconds != 7200 {
 		t.Fatalf("default MaxWaitSeconds = %d, want 7200", def.AutoSwap.MaxWaitSeconds)

@@ -50,6 +50,9 @@ func TryAcquireFileLock(path string) (FileLock, error) {
 	_ = file.Chmod(0o600)
 	if err := flockRetry(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return nil, ErrLockBusy
+		}
 		return nil, err
 	}
 	return &posixFileLock{file: file}, nil

@@ -1,13 +1,18 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+var discoverSupervisedSessionsFunc = discoverSupervisedSessions
 
 // SupervisedSession describes a live Antigravity CLI process and whether it is
 // wrapped by agy-swap auto-swap supervision.
@@ -17,6 +22,9 @@ type SupervisedSession struct {
 	TTY           string `json:"tty,omitempty"`
 	CWD           string `json:"cwd,omitempty"`
 	Project       string `json:"project,omitempty"`
+	Email         string `json:"email,omitempty"`
+	LogPath       string `json:"log_path,omitempty"`
+	Stale         bool   `json:"stale,omitempty"`
 	AutoSwap      bool   `json:"auto_swap"`
 	SwapCount     int    `json:"swap_count"`
 	SupervisorBin string `json:"supervisor_bin,omitempty"`
@@ -155,6 +163,7 @@ func parseSupervisedSessions(psOutput string, cwdByPID map[int]string) []Supervi
 		}
 
 		if logPath, hasLog := hasLogFileFlag(tokens[1:]); hasLog && logPath != "" {
+			sess.LogPath = logPath
 			if m := cliSwapLogAttemptRE.FindStringSubmatch(filepath.Base(logPath)); len(m) == 3 {
 				if supPID, err := strconv.Atoi(m[1]); err == nil && sess.SupervisorPID == 0 {
 					sess.SupervisorPID = supPID
@@ -198,72 +207,261 @@ func renderAutoSwapSessionsTable(sessions []SupervisedSession, color bool) strin
 		return fmt.Sprintf("%s%s%s No running agy sessions found.\n", p.Gray, rail, p.Reset)
 	}
 
-	autoCount := 0
+	autoCount, staleCount := 0, 0
 	for _, s := range sessions {
 		if s.AutoSwap {
 			autoCount++
 		}
+		if s.Stale {
+			staleCount++
+		}
 	}
 
+	staleSuffix := ""
+	if staleCount > 0 {
+		staleSuffix = fmt.Sprintf(" · %d stale", staleCount)
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s%s%s %sActive agy sessions%s (%d total · %d auto-swap)\n",
+	fmt.Fprintf(&b, "%s%s%s %sActive agy sessions%s (%d total · %d auto-swap%s)\n",
 		p.Orange, rail, p.Reset,
 		p.Bold+p.White, p.Reset,
-		len(sessions), autoCount,
+		len(sessions), autoCount, staleSuffix,
 	)
 	for _, s := range sessions {
-		statusColor := p.Red
-		statusWord := "MANUAL"
-		if s.IsHub {
-			statusColor = p.Gray
-			statusWord = "HUB   "
-		} else if s.AutoSwap {
-			statusColor = p.Green
-			statusWord = "AUTO  "
-		}
-		tty := s.TTY
-		if tty == "" || tty == "?" || tty == "??" {
-			tty = "-"
-		}
-		project := s.Project
-		if project == "" {
-			project = "-"
-		}
-		sup := ""
-		if s.SupervisorBin != "" {
-			sup = " · " + s.SupervisorBin
-		}
-		fmt.Fprintf(&b, "%s%s%s %-8s %s%s%s  %-22s  swaps=%d  pid=%d%s\n",
-			p.Gray, rail, p.Reset,
-			tty,
-			statusColor, statusWord, p.Reset,
-			truncateVisible(project, 22, p),
-			s.SwapCount,
-			s.PID,
-			sup,
-		)
+		b.WriteString(renderSupervisedSessionRow(s, p, rail))
 	}
 	return b.String()
 }
 
+func renderSupervisedSessionRow(s SupervisedSession, p palette, rail string) string {
+	statusColor := p.Red
+	statusWord := "MANUAL"
+	if s.IsHub {
+		statusColor = p.Gray
+		statusWord = "HUB   "
+	} else if s.AutoSwap {
+		statusColor = p.Green
+		statusWord = "AUTO  "
+	}
+	tty := firstString(nilIfQuestion(s.TTY), "-")
+	project := firstString(s.Project, "-")
+	acctPart := ""
+	if s.Email != "" {
+		acctPart = "  " + s.Email
+		if s.Stale {
+			acctPart += fmt.Sprintf(" %s[STALE]%s", p.Yellow, p.Reset)
+		}
+	}
+	sup := ""
+	if s.SupervisorBin != "" {
+		sup = " · " + s.SupervisorBin
+	}
+	return fmt.Sprintf("%s%s%s %-8s %s%s%s  %-22s%s  swaps=%d  pid=%d%s\n",
+		p.Gray, rail, p.Reset,
+		tty,
+		statusColor, statusWord, p.Reset,
+		truncateVisible(project, 22, p),
+		acctPart,
+		s.SwapCount,
+		s.PID,
+		sup,
+	)
+}
+
+func nilIfQuestion(tty string) string {
+	if tty == "?" || tty == "??" {
+		return ""
+	}
+	return tty
+}
+
 func (a *Application) cmdAutoSwapSessions(opts extendedOptions) int {
-	sessions, err := discoverSupervisedSessions(a.paths.Home)
+	sessions, err := discoverSupervisedSessionsFunc(a.paths.Home)
 	if err != nil {
 		return a.extendedError("auto-swap sessions", opts, err)
 	}
-	autoCount := 0
+	if accs, loadErr := a.store.Load(false); loadErr == nil && accs != nil {
+		active := firstString(a.activeEmail(context.Background(), accs, a.credentials.Current(context.Background())), a.credentials.StoredActiveEmail())
+		applySessionStaleness(sessions, active, accs)
+	}
+	autoCount, staleCount := 0, 0
 	for _, s := range sessions {
 		if s.AutoSwap {
 			autoCount++
 		}
+		if s.Stale {
+			staleCount++
+		}
 	}
 	if opts.JSON {
 		return a.extendedResult("auto-swap sessions", opts, map[string]any{
-			"sessions":   sessions,
-			"count":      len(sessions),
-			"auto_count": autoCount,
+			"sessions":    sessions,
+			"count":       len(sessions),
+			"auto_count":  autoCount,
+			"stale_count": staleCount,
 		}, nil)
 	}
 	fmt.Fprint(a.Out, renderAutoSwapSessionsTable(sessions, a.color))
 	return 0
+}
+
+func pathsForHome(home string) Paths {
+	cfg := filepath.Join(home, ".gemini", "agy-swap")
+	return Paths{
+		Home:           home,
+		ConfigDir:      cfg,
+		Accounts:       filepath.Join(cfg, "accounts.json"),
+		AccountsBackup: filepath.Join(cfg, "accounts.json.bak"),
+		AccountsLock:   filepath.Join(cfg, ".accounts.lock"),
+		SessionLock:    filepath.Join(cfg, ".session.lock"),
+		Settings:       filepath.Join(cfg, "config.json"),
+		OAuthToken:     filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+		IDEOAuthToken:  filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
+		GoogleAccounts: filepath.Join(home, ".gemini", "google_accounts.json"),
+		JetskiToken:    filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+	}
+}
+
+func extractSessionLogEmail(logPath string) string {
+	f, err := os.Open(strings.TrimSpace(logPath))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	var text strings.Builder
+	info, statErr := f.Stat()
+	if statErr == nil && info.Size() > 1024*1024 {
+		head := make([]byte, 64*1024)
+		if n, _ := f.Read(head); n > 0 {
+			text.Write(head[:n])
+			text.WriteByte('\n')
+		}
+		_, _ = f.Seek(info.Size()-1024*1024, io.SeekStart)
+	}
+	if tail, readErr := io.ReadAll(io.LimitReader(f, 1024*1024)); readErr == nil {
+		text.Write(tail)
+	}
+	last := ""
+	for _, line := range strings.Split(text.String(), "\n") {
+		if email := parseApplyAuthResultEmail(line); email != "" {
+			last = email
+		}
+	}
+	return last
+}
+
+func findSupervisorLogPath(home string, supPID int) string {
+	if strings.TrimSpace(home) == "" || supPID <= 0 {
+		return ""
+	}
+	logDir := filepath.Join(home, ".gemini", "antigravity-cli", "log")
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return ""
+	}
+	prefix := fmt.Sprintf("cli-swap-%d-", supPID)
+	bestPath := ""
+	bestAttempt := -1
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		if m := cliSwapLogAttemptRE.FindStringSubmatch(name); len(m) == 3 {
+			if attempt, convErr := strconv.Atoi(m[2]); convErr == nil && attempt >= bestAttempt {
+				bestAttempt = attempt
+				bestPath = filepath.Join(logDir, name)
+			}
+		}
+	}
+	return bestPath
+}
+
+func populateSupervisedSessionStatus(home string, sessions []SupervisedSession) {
+	if len(sessions) == 0 {
+		return
+	}
+	for i := range sessions {
+		logPath := firstString(sessions[i].LogPath, findSupervisorLogPath(home, sessions[i].SupervisorPID))
+		if logPath != "" {
+			sessions[i].LogPath = logPath
+			if sessions[i].Email == "" {
+				sessions[i].Email = extractSessionLogEmail(logPath)
+			}
+		}
+	}
+	if strings.TrimSpace(home) == "" {
+		return
+	}
+	paths := pathsForHome(home)
+	accs, _ := NewStore(paths).Load(false)
+	creds := &Credentials{paths: paths}
+	active := creds.StoredActiveEmail()
+	if active == "" && accs != nil {
+		if tok := creds.readOAuthToken(); tok != "" {
+			active = localActiveEmail(accs, tok)
+		}
+	}
+	applySessionStaleness(sessions, active, accs)
+}
+
+func applySessionStaleness(sessions []SupervisedSession, activeEmail string, accounts *Accounts) {
+	active := normalizeEmail(activeEmail)
+	for i := range sessions {
+		if sessions[i].IsHub || sessions[i].Email == "" {
+			continue
+		}
+		email := normalizeEmail(sessions[i].Email)
+		sessions[i].Email = email
+		saved := true
+		if accounts != nil {
+			_, saved = accounts.Get(email)
+		}
+		sessions[i].Stale = !saved || (active != "" && !strings.EqualFold(email, active))
+	}
+}
+
+func (a *Application) warnStaleBackgroundSessions(ctx context.Context) {
+	sessions, err := discoverSupervisedSessionsFunc(a.paths.Home)
+	if err != nil || len(sessions) == 0 {
+		return
+	}
+	accs, _ := a.store.Load(false)
+	active := ""
+	if accs != nil {
+		active = a.activeEmail(ctx, accs, a.credentials.Current(ctx))
+	}
+	if active == "" {
+		active = a.credentials.StoredActiveEmail()
+	}
+	applySessionStaleness(sessions, active, accs)
+	selfPID := os.Getpid()
+	var conflicts []SupervisedSession
+	for _, s := range sessions {
+		if s.IsHub || s.PID == selfPID || s.SupervisorPID == selfPID || s.Email == "" || !s.Stale {
+			continue
+		}
+		conflicts = append(conflicts, s)
+	}
+	if len(conflicts) == 0 {
+		return
+	}
+	fmt.Fprint(a.Err, formatStaleBackgroundSessionsWarning(conflicts, accs, a.color))
+}
+
+func formatStaleBackgroundSessionsWarning(conflicts []SupervisedSession, accounts *Accounts, color bool) string {
+	p := makePalette(color)
+	rail := operatorRailGlyph(color)
+	parts := make([]string, 0, len(conflicts))
+	for _, s := range conflicts {
+		tag := s.Email
+		if accounts != nil {
+			if _, saved := accounts.Get(s.Email); !saved {
+				tag += " [deleted]"
+			}
+		}
+		parts = append(parts, fmt.Sprintf("pid=%d (%s)", s.PID, tag))
+	}
+	return fmt.Sprintf("%s%s%s ! Background agy session(s) hold another/deleted account: %s\n",
+		p.Yellow, rail, p.Reset, strings.Join(parts, ", "))
 }

@@ -28,8 +28,9 @@ func (a *Application) cmdVerify(ctx context.Context, args cliArgs) int {
 		return 1
 	}
 	if a.quota != nil {
+		a.applyQuotaSettings(settings)
 		stop := a.spinner("Checking Antigravity access...")
-		failures := a.quota.refreshSelected(ctx, accounts, true, nil, email)
+		failures := a.quota.refreshSingleForVerify(ctx, accounts, email)
 		stop()
 		if _, ok := accountEligibility(accounts.ByEmail[email]); !ok {
 			if failure := failures[email]; failure != "" {

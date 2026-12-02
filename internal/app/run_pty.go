@@ -1,0 +1,403 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/term"
+)
+
+// sessionModel is the model the running session last selected, as seen in
+// its log file. Shared between the log watcher and the pre-compact monitor.
+type sessionModel struct {
+	mu     sync.Mutex
+	label  string
+	family string
+}
+
+// set records a model change. Empty values keep what was seen before.
+func (m *sessionModel) set(label, family string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if label != "" {
+		m.label = label
+	}
+	if family != "" {
+		m.family = family
+	}
+}
+
+func (m *sessionModel) get() (string, string) {
+	if m == nil {
+		return "", ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.label, m.family
+}
+
+// managedLaunch describes one supervised agy child.
+type managedLaunch struct {
+	ExecPath         string
+	Args             []string
+	WatchQuota       bool
+	LaunchTime       time.Time
+	SessionEmail     string
+	SessionLogPath   string
+	InitialLogOffset int64
+	// PTY asks for the child to run on its own pseudo-terminal so the
+	// supervisor can type into it. Falls back to the shared terminal when the
+	// platform or stdin cannot do that.
+	PTY   bool
+	Relay *stdinRelay
+	// Monitor runs while a PTY child is alive. It must return once stop closes.
+	Monitor func(ctx context.Context, stop <-chan struct{}, sess *monitorSession)
+	// CanRecover optionally checks whether draining a triggered child can
+	// actually lead to a recovery relaunch before signaling termination.
+	CanRecover func(ctx context.Context, info agyErrorInfo, label, family string) bool
+	// AssessRecover is the richer form of CanRecover that also captures why
+	// recovery was blocked so superviseRunNow can report it after child exit.
+	AssessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision
+}
+
+func (l managedLaunch) recoverAssessor() func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
+	if l.AssessRecover != nil {
+		return l.AssessRecover
+	}
+	if l.CanRecover != nil {
+		return func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
+			return reactiveSwapDecision{Feasible: l.CanRecover(ctx, info, label, family)}
+		}
+	}
+	return nil
+}
+
+// monitorSession is what a Monitor can see and do in the running child.
+type monitorSession struct {
+	bridge     *ptyBridge
+	model      *sessionModel
+	logPath    string
+	args       []string
+	launchTime time.Time
+	email      string
+	// requestSwap stops the child for the given reason and waits for it to
+	// drain. It returns false when another trigger already stopped it.
+	requestSwap func(info agyErrorInfo, label, family string) bool
+}
+
+// startManagedPTY tries to start the child on a pseudo-terminal. On failure
+// the caller must build a fresh command: a failed start may leave stdio set.
+func (a *Application) startManagedPTY(l managedLaunch, build func() *exec.Cmd) (*exec.Cmd, *ptyBridge, *managedChildHandle, bool) {
+	if !l.PTY || !l.WatchQuota || !a.stdinTTY || !a.stdoutTTY {
+		return nil, nil, nil, false
+	}
+	stdin, ok := a.In.(*os.File)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	cmd := build()
+	bridge, handle, err := startPTYChildWithRelay(cmd, stdin, a.Out, l.Relay)
+	if err != nil {
+		return nil, nil, nil, false
+	}
+	return cmd, bridge, handle, true
+}
+
+const minAgyPTYVersion = "1.5.20"
+
+var (
+	errInjectLogMismatch   = errors.New("agy log did not confirm the injected command")
+	agySemverExtractRE     = regexp.MustCompile(`(?i)v?([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)`)
+	handleUserInputMarker  = `HandleUserInput called with text: "`
+	probeAgyPTYVersionFunc = probeAgyPTYVersion
+)
+
+func checkAgyPTYVersionString(raw string) (bool, string) {
+	m := agySemverExtractRE.FindStringSubmatch(strings.TrimSpace(raw))
+	if len(m) < 2 {
+		return false, "unrecognized agy version"
+	}
+	cmp, err := compareVersions(m[1], minAgyPTYVersion)
+	if err != nil || cmp < 0 {
+		return false, fmt.Sprintf("agy %s < %s", m[1], minAgyPTYVersion)
+	}
+	return true, m[1]
+}
+
+func probeAgyPTYVersion(ctx context.Context, execPath string) (string, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(probeCtx, execPath, "--version").Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// shouldEnableSessionPTY decides whether a supervised run gets the PTY bridge.
+// Side-effect-free checks run first; the agy version probe runs last because
+// it executes the binary.
+func (a *Application) shouldEnableSessionPTY(ctx context.Context, s *runNowSession) bool {
+	if s == nil || !s.autoSwapActive || !s.interactiveTTY || !s.isAgyTarget || runtime.GOOS == "windows" {
+		return false
+	}
+	if !isProactiveCompactMode(s.settings.AutoSwap.Mode) {
+		return false
+	}
+	if !isRealAgyBinary(s.execPath) || !readerIsTerminalFile(a.In) {
+		return false
+	}
+	raw, err := probeAgyPTYVersionFunc(ctx, s.execPath)
+	if err != nil {
+		return false
+	}
+	ok, _ := checkAgyPTYVersionString(raw)
+	return ok
+}
+
+func readerIsTerminalFile(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	return ok && term.IsTerminal(int(f.Fd()))
+}
+
+func confirmInjectedCommandInLog(ctx context.Context, logPath string, offset int64, command string, deadline time.Duration) error {
+	if strings.TrimSpace(logPath) == "" {
+		return errInjectLogMismatch
+	}
+	if deadline <= 0 {
+		deadline = 2 * time.Second
+	}
+	timer := time.NewTimer(deadline)
+	defer timer.Stop()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+
+	var carry string
+	var lastMismatch string
+	sawMismatch := false
+	pos := offset
+	checkChunk := func(text string) bool {
+		for _, line := range strings.Split(text, "\n") {
+			if got, ok := extractHandleUserInputText(line); ok {
+				if got == command {
+					return true
+				}
+				lastMismatch = got
+				sawMismatch = true
+			}
+		}
+		return false
+	}
+	for {
+		raw, next := readLogChunkFrom(logPath, pos, 512*1024)
+		pos = next
+		if len(raw) > 0 {
+			carry += string(raw)
+			if nl := strings.LastIndexByte(carry, '\n'); nl >= 0 {
+				complete := carry[:nl+1]
+				carry = carry[nl+1:]
+				if checkChunk(complete) {
+					return nil
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			if checkChunk(carry) {
+				return nil
+			}
+			if sawMismatch {
+				return fmt.Errorf("%w: got %q, want %q", errInjectLogMismatch, lastMismatch, command)
+			}
+			return errInjectLogMismatch
+		case <-ticker.C:
+		}
+	}
+}
+
+func extractHandleUserInputText(line string) (string, bool) {
+	idx := strings.Index(line, handleUserInputMarker)
+	if idx < 0 {
+		return "", false
+	}
+	rest := line[idx+len(handleUserInputMarker):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+// logTurnTracker incrementally tails a child session's log file to track
+// whether an agent turn is currently open or has completed.
+type logTurnTracker struct {
+	mu           sync.Mutex
+	logPath      string
+	offset       int64
+	partial      string
+	openStreams  map[string]int64
+	seq          int64
+	sawCompleted bool
+}
+
+func newLogTurnTracker(logPath string, initialOffset int64) *logTurnTracker {
+	return &logTurnTracker{
+		logPath:     logPath,
+		offset:      initialOffset,
+		openStreams: map[string]int64{},
+	}
+}
+
+func (t *logTurnTracker) state() ptyTurnState {
+	if t == nil || strings.TrimSpace(t.logPath) == "" {
+		return ptyTurnUnknown
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	chunk, nextOffset := readLogChunkFrom(t.logPath, t.offset, 512*1024)
+	if len(chunk) > 0 {
+		t.offset = nextOffset
+		text := t.partial + string(chunk)
+		lines := strings.Split(text, "\n")
+		if chunk[len(chunk)-1] != '\n' {
+			t.partial = lines[len(lines)-1]
+			lines = lines[:len(lines)-1]
+		} else {
+			t.partial = ""
+		}
+		for _, line := range lines {
+			if m := ideTurnSendRE.FindStringSubmatch(line); len(m) == 2 {
+				t.seq++
+				t.openStreams[m[1]] = t.seq
+				continue
+			}
+			if m := ideTurnCompleteRE.FindStringSubmatch(line); len(m) == 2 {
+				delete(t.openStreams, m[1])
+				t.sawCompleted = true
+				continue
+			}
+			if m := ideTurnExitedRE.FindStringSubmatch(line); len(m) == 2 {
+				delete(t.openStreams, m[1])
+				t.sawCompleted = true
+				continue
+			}
+			if containsASCIIFold(line, "agent executor error:") || containsASCIIFold(line, "resource_exhausted") || containsASCIIFold(line, "resourceexhausted, http 429") {
+				latestID := ""
+				var latestSeq int64
+				for id, seq := range t.openStreams {
+					if seq > latestSeq {
+						latestSeq = seq
+						latestID = id
+					}
+				}
+				if latestID != "" {
+					delete(t.openStreams, latestID)
+					t.sawCompleted = true
+				}
+			}
+		}
+	}
+	if len(t.openStreams) > 0 {
+		return ptyTurnActive
+	}
+	if t.sawCompleted {
+		return ptyTurnIdle
+	}
+	return ptyTurnUnknown
+}
+
+func (a *Application) startManagedWatchers(
+	ctx context.Context,
+	monitorCtx context.Context,
+	l managedLaunch,
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	bridge *ptyBridge,
+	model *sessionModel,
+	trig *childTrigger,
+	watchQuota, interactiveTTY, onPTY bool,
+) (logStop chan struct{}, logDone <-chan struct{}, monitorDone <-chan struct{}) {
+	if watchQuota && interactiveTTY {
+		logStop = make(chan struct{})
+		done := make(chan struct{})
+		logDone = done
+		go func() {
+			defer close(done)
+			assess := l.recoverAssessor()
+			if l.SessionLogPath != "" {
+				a.watchChildLogFile(ctx, logStop, cmd, handle, l.SessionLogPath, l.InitialLogOffset, l.LaunchTime, l.SessionEmail, model, trig, assess)
+				return
+			}
+			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, assess)
+		}()
+	}
+	if onPTY && l.Monitor != nil && logStop != nil {
+		if bridge != nil && l.SessionLogPath != "" {
+			tracker := newLogTurnTracker(l.SessionLogPath, l.InitialLogOffset)
+			bridge.setTurnState(tracker.state)
+		}
+		done := make(chan struct{})
+		monitorDone = done
+		sess := &monitorSession{
+			bridge:     bridge,
+			model:      model,
+			logPath:    l.SessionLogPath,
+			args:       append([]string(nil), l.Args...),
+			launchTime: l.LaunchTime,
+			email:      l.SessionEmail,
+			requestSwap: func(info agyErrorInfo, label, family string) bool {
+				if !trig.set(info, label, family) {
+					return false
+				}
+				offset := logFileSize(l.SessionLogPath)
+				handle.signalGraceful(cmd)
+				a.escalateChildDrain(monitorCtx, logStop, cmd, handle, l.SessionLogPath, offset)
+				return true
+			},
+		}
+		go func() {
+			defer close(done)
+			l.Monitor(monitorCtx, logStop, sess)
+		}()
+	}
+	return logStop, logDone, monitorDone
+}
+
+func formatWindowsCleanSummaryBanner(color bool) string {
+	p := makePalette(color)
+	return fmt.Sprintf("  %sNote: PTY pre-compact is unavailable on Windows; auto-swap uses clean-summary handoffs only.%s\n", p.Yellow, p.Reset)
+}
+
+func maybePrintWindowsCleanSummaryBanner(w io.Writer, interactiveTTY, autoSwapActive, isAgyTarget bool, goos string, color bool) {
+	if w == nil || goos != "windows" || !interactiveTTY || !autoSwapActive || !isAgyTarget {
+		return
+	}
+	fmt.Fprint(w, formatWindowsCleanSummaryBanner(color))
+}
+
+// logFileSize is the current end of the session log, where a drain started
+// outside the log watcher begins looking for the flush marker.
+func logFileSize(path string) int64 {
+	if path == "" {
+		return 0
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}

@@ -179,6 +179,7 @@ type tuiState struct {
 	quitRequested bool
 	vault         AccountVault
 	vaultCache    map[string]bool
+	preWarmTried  map[string]time.Time
 	frameViews    map[string]tuiAccountView
 }
 
@@ -249,7 +250,7 @@ func (s *tuiState) accountNeedsAttention(email string) (bool, string) {
 				}
 				present, cached := s.vaultCache[ref]
 				if !cached {
-					_, present = s.vault.Get(context.Background(), ref)
+					present = vaultHas(context.Background(), s.vault, ref)
 					s.vaultCache[ref] = present
 				}
 				if !present {
@@ -405,8 +406,7 @@ func (a *Application) warmVaultCache(ctx context.Context, accounts *Accounts) ma
 		tokenData := getString(account, "token_data")
 		if ref != "" && tokenData == "" {
 			if _, seen := cache[ref]; !seen {
-				_, present := a.vault.Get(ctx, ref)
-				cache[ref] = present
+				cache[ref] = vaultHas(ctx, a.vault, ref)
 			}
 		}
 	}

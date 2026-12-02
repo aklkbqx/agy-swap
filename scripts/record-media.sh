@@ -20,7 +20,14 @@ if [ -z "$VERSION" ]; then
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agy-media-XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
+# Commands such as `doctor` print the demo home. A short, fixed link keeps the
+# recording machine's temp folders and user name out of the published clips.
+DEMO_LINK="/tmp/agy-swap-demo"
+if [ -e "$DEMO_LINK" ] && [ ! -L "$DEMO_LINK" ]; then
+  echo "error: $DEMO_LINK exists and is not a symlink; remove it before recording." >&2
+  exit 1
+fi
+trap 'rm -rf "$WORK_DIR"; [ -L "$DEMO_LINK" ] && rm -f "$DEMO_LINK"' EXIT
 BIN_DIR="$WORK_DIR/bin"
 LOG="$WORK_DIR/invocations.log"
 mkdir -p "$BIN_DIR" "$WORK_DIR/home" "$WORK_DIR/docs/assets" "$WORK_DIR/dist/media" "$WORK_DIR/site/public/media"
@@ -32,12 +39,15 @@ go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o "$BIN_DIR/agy-
 
 # NewDemo seeds accounts.json and refuses to overwrite an existing one, so
 # every call gets a fresh demo home. The log proves the tapes ran this
-# wrapper and not an agy-swap installed elsewhere on PATH.
+# wrapper and not an agy-swap installed elsewhere on PATH. The demo sees only
+# system folders on PATH, so it never reports binaries from the owner's home.
 cat >"$BIN_DIR/agy-swap" <<EOF
 #!/usr/bin/env bash
 demo_home="\$(mktemp -d "$WORK_DIR/home/run-XXXXXX")"
+ln -sfn "\$demo_home" "$DEMO_LINK"
 status=0
-HOME="\$demo_home" "$BIN_DIR/agy-swap-demo" "\$@" || status=\$?
+HOME="$DEMO_LINK" PATH="$BIN_DIR:/usr/bin:/bin:/usr/sbin:/sbin" \\
+  env -u AGY_SWAP_AGY_BIN "$BIN_DIR/agy-swap-demo" "\$@" || status=\$?
 echo "\$status \$*" >>"$LOG"
 exit "\$status"
 EOF
@@ -56,7 +66,10 @@ export TZ="UTC"
 poster_at() {
   case "$1" in
     switch) echo 1.0 ;;
-    dashboard) echo 7.2 ;;
+    dashboard) echo 9.5 ;;
+    cli) echo "" ;;
+    profiles) echo "" ;;
+    doctor) echo "" ;;
     *) echo "" ;;
   esac
 }

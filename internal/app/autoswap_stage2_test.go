@@ -105,6 +105,13 @@ func TestAutoSwapCLIStatusIncludesSessionsAndLatestHandoff(t *testing.T) {
 	if err := os.WriteFile(handoffPath, []byte(strings.Repeat("H", 512)), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// A newer Tier-2 context bundle must be excluded so status reports the brief, not -context.md.
+	contextPath := filepath.Join(handoffDir, "handoff-demo-1795870630000000000-context.md")
+	if err := os.WriteFile(contextPath, []byte(strings.Repeat("C", 1024)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newer := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(contextPath, newer, newer)
 
 	if code := a.Run(context.Background(), []string{"auto-swap", "status", "--json"}); code != 0 {
 		t.Fatalf("auto-swap status --json failed: code=%d err=%s", code, errOut.String())
@@ -195,5 +202,182 @@ func TestLogScannerSkipsOldDeadCLISwapLogsButKeepsRecentOrAlive(t *testing.T) {
 	}
 	if seen[filepath.Clean(deadOld)] {
 		t.Fatalf("expected old dead cli-swap log %q (4h) to be skipped", deadOld)
+	}
+}
+
+func TestAutoSwapDifferentFamilyWithinRapidWindowDoesNotTripCircuit(t *testing.T) {
+	origSleep := autoSwapPaceSleep
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	defer func() { autoSwapPaceSleep = origSleep }()
+
+	a, _, _ := newPhaseTestApp(t)
+	baseNow := time.Now().UTC().Truncate(time.Second)
+	accs := NewAccounts()
+	accs.Set("acct-a@example.invalid", seedDualFamilyAccount("acct-a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 1, true, 1, baseNow))
+	accs.Set("acct-b@example.invalid", seedDualFamilyAccount("acct-b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 90, true, 0, baseNow))
+	accs.Set("acct-c@example.invalid", seedDualFamilyAccount("acct-c@example.invalid", "g1-ultra-tier", "Google AI Ultra", 90, true, 90, baseNow))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.MinDwellSeconds = 300
+	settings.Quota.CandidateStaleSeconds = 3600
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if !a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["acct-a@example.invalid"], "token_data"), "acct-a@example.invalid") {
+		t.Fatal("failed to activate acct-a")
+	}
+
+	res := a.resolveOrAttemptAutoSwap(context.Background(), "acct-a@example.invalid", "", "gemini", baseNow)
+	if !res.Swapped || res.TargetEmail != "acct-b@example.invalid" {
+		t.Fatalf("expected initial gemini swap to acct-b@example.invalid, got %+v", res)
+	}
+	if st := a.loadAutoSwapState(); st.LastSwapFamily != "gemini" {
+		t.Fatalf("expected LastSwapFamily=gemini, got %q", st.LastSwapFamily)
+	}
+
+	resDiff := a.resolveOrAttemptAutoSwap(context.Background(), "acct-b@example.invalid", "", "claude", baseNow.Add(15*time.Second))
+	if resDiff.Status == "circuit_open" || a.loadAutoSwapState().CircuitOpen {
+		t.Fatalf("different-family 429 within rapid window must not trip circuit breaker: res=%+v state=%+v", resDiff, a.loadAutoSwapState())
+	}
+	if resDiff.Status != "dwell_wait" {
+		t.Fatalf("expected dwell_wait for different-family 429 within dwell, got %+v", resDiff)
+	}
+
+	resSame := a.resolveOrAttemptAutoSwap(context.Background(), "acct-b@example.invalid", "", "gemini", baseNow.Add(15*time.Second))
+	if resSame.Status != "circuit_open" || !a.loadAutoSwapState().CircuitOpen {
+		t.Fatalf("same-family 429 within rapid window must still trip circuit breaker: res=%+v state=%+v", resSame, a.loadAutoSwapState())
+	}
+}
+
+func TestAutoSwapStage2ReconcileActiveSessionSyncsLocalIdentity(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	accs := NewAccounts()
+	accA := seedFamilyQuotaAccount("acct-a@example.invalid", "g1-pro-tier", "Google AI Pro", 90, 90, now)
+	accA["installation_id"] = "11111111-1111-4111-8111-111111111111"
+	accA["installation_uuid"] = "22222222-2222-4222-8222-222222222222"
+	accs.Set("acct-a@example.invalid", accA)
+	accB := seedFamilyQuotaAccount("acct-b@example.invalid", "g1-pro-tier", "Google AI Pro", 90, 90, now)
+	accB["installation_id"] = "33333333-3333-4333-8333-333333333333"
+	accB["installation_uuid"] = "44444444-4444-4444-8444-444444444444"
+	accs.Set("acct-b@example.invalid", accB)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+
+	// Activate acct-a on disk, then drift one surface (IDE token) to acct-b and stale local installation_id.
+	if !a.credentials.ApplyWithoutReload(ctx, getString(accA, "token_data"), "acct-a@example.invalid") {
+		t.Fatal("failed to activate acct-a")
+	}
+	if err := os.MkdirAll(filepath.Join(a.paths.Home, ".gemini", "antigravity-cli"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncAccountIdentityFiles(a.paths.Home, "99999999-9999-4999-8999-999999999999", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	if err := os.MkdirAll(filepath.Dir(a.paths.IDEOAuthToken), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.paths.IDEOAuthToken, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a.reconcileActiveSession(ctx)
+
+	gotID, err := os.ReadFile(filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "installation_id"))
+	if err != nil {
+		t.Fatalf("read installation_id: %v", err)
+	}
+	if strings.TrimSpace(string(gotID)) != "11111111-1111-4111-8111-111111111111" {
+		t.Fatalf("reconcileActiveSession must sync installation_id to intended account, got %q", strings.TrimSpace(string(gotID)))
+	}
+}
+
+func TestAutoSwapStage2DoctorWarnsCrossAccountResumeExcludeFreeTierFalse(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC()
+	accs := NewAccounts()
+	accs.Set("pro@example.invalid", seedFamilyQuotaAccount("pro@example.invalid", "g1-pro-tier", "Google AI Pro", 90, 90, now))
+	accs.Set("free@example.invalid", seedFamilyQuotaAccount("free@example.invalid", "free-tier", "Free", 90, 90, now))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.HandoffMode = "resume"
+	settings.AutoSwap.AllowCrossAccountResume = true
+	settings.AutoSwap.ExcludeFreeTier = false
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	var checks []doctorCheck
+	a.collectSafetyPostureChecks(accs, func(name, status, message string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Message: message})
+	})
+	var postureMsg string
+	for _, c := range checks {
+		if c.Name == "safety_posture" {
+			if c.Status != "warning" {
+				t.Fatalf("safety_posture status = %q, want warning", c.Status)
+			}
+			postureMsg = c.Message
+		}
+	}
+	for _, want := range []string{"exclude_free_tier", "Free-tier", "free@example.invalid", "auto-blocked"} {
+		if !strings.Contains(postureMsg, want) {
+			t.Fatalf("safety_posture warning %q missing %q", postureMsg, want)
+		}
+	}
+
+	// Turning exclude_free_tier=true removes the free-tier warning (while keeping base cross-account warning).
+	if _, err := a.store.UpdateSettings(func(s *AppSettings) error {
+		s.AutoSwap.ExcludeFreeTier = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checks = nil
+	a.collectSafetyPostureChecks(accs, func(name, status, message string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Message: message})
+	})
+	for _, c := range checks {
+		if c.Name == "safety_posture" && strings.Contains(c.Message, "exclude_free_tier") {
+			t.Fatalf("safety_posture should not warn on exclude_free_tier when true: %q", c.Message)
+		}
+	}
+}
+
+func TestAutoSwapStage2TripCircuitLockedAndMarkVerifyRequired(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	accs := NewAccounts()
+	accs.Set("a@example.invalid", seedFamilyQuotaAccount("a@example.invalid", "g1-pro-tier", "Google AI Pro", 90, 90, now))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tripAutoSwapCircuitLocked(now, "child log TOS_VIOLATION on a@example.invalid")
+	st := a.loadAutoSwapState()
+	if !st.CircuitOpen || !strings.Contains(st.CircuitReason, "TOS_VIOLATION") {
+		t.Fatalf("expected persisted CircuitOpen=true, got %+v", st)
+	}
+
+	if ok := a.markAccountVerifyRequired("a@example.invalid", "VALIDATION_REQUIRED: Please verify your account", now); !ok {
+		t.Fatal("markAccountVerifyRequired returned false, want true")
+	}
+	reloaded, err := a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, exists := reloaded.Get("a@example.invalid")
+	if !exists {
+		t.Fatal("account missing after markAccountVerifyRequired")
+	}
+	elig, ineligible := accountEligibility(acc)
+	if !ineligible || elig == nil || elig.Suspended || elig.Reason != "VALIDATION_REQUIRED" {
+		t.Fatalf("account eligibility = (%+v, %v), want verify_required/VALIDATION_REQUIRED", elig, ineligible)
 	}
 }

@@ -81,6 +81,7 @@ func TestTheProjectIsLookedUpAgainAfterAFailureOrFifteenMinutes(t *testing.T) {
 	if _, err := quota.Fetch(context.Background(), account); err != nil {
 		t.Fatal(err)
 	}
+	// Transient 500 retains the 24h project memo.
 	c.summaryStatus.Store(500)
 	if _, err := quota.Fetch(context.Background(), account); err == nil {
 		t.Fatal("a failed summary must fail the read")
@@ -89,8 +90,20 @@ func TestTheProjectIsLookedUpAgainAfterAFailureOrFifteenMinutes(t *testing.T) {
 	if _, err := quota.Fetch(context.Background(), account); err != nil {
 		t.Fatal(err)
 	}
+	if c.loads.Load() != 1 {
+		t.Fatalf("after transient 500: %d project lookups, want 1 (retained)", c.loads.Load())
+	}
+	// Permanent 403 invalidates the project memo so the next read re-runs loadCodeAssist.
+	c.summaryStatus.Store(403)
+	if _, err := quota.Fetch(context.Background(), account); err == nil {
+		t.Fatal("a 403 summary must fail the read")
+	}
+	c.summaryStatus.Store(0)
+	if _, err := quota.Fetch(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
 	if c.loads.Load() != 2 {
-		t.Fatalf("after a failure: %d project lookups, want 2", c.loads.Load())
+		t.Fatalf("after permanent 403: %d project lookups, want 2", c.loads.Load())
 	}
 	now = now.Add(quotaProjectMemo + time.Second)
 	if _, err := quota.Fetch(context.Background(), account); err != nil {

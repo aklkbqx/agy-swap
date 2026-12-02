@@ -54,12 +54,20 @@ func autoSwapReasonLabel(trigger string) string {
 		return "Model unavailable"
 	case agyErrClassPermission:
 		return "Permission denied"
+	case agyErrClassVerify:
+		return "Verification required"
+	case agyErrClassTOS:
+		return "Terms of service violation"
 	case agyErrClassTransient:
 		return "Upstream error"
 	case agyErrClassUnknown:
 		return "Agent error"
 	case agyErrClassNotProvisioned:
 		return "Not provisioned"
+	case agyErrClassProactive:
+		return "Low quota, compacted"
+	case agyErrClassAuthMismatch:
+		return "Account mismatch"
 	}
 	return "Quota reached"
 }
@@ -126,6 +134,8 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 		actionWord = "refreshed session"
 	case "retried":
 		actionWord = "restarted on"
+	case "restored":
+		actionWord = "restored session"
 	}
 
 	details := make([]string, 0, 2)
@@ -146,9 +156,10 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 		p.Green, actionWord, targetEmail, p.Reset,
 		suffix,
 	)
-	if handoffMode == "resume" {
-		fmt.Fprintf(&b, "%s%s%s handoff=resume · relaunching (%.1fs)...\n",
+	if handoffMode == "resume" || handoffMode == "relaunch" {
+		fmt.Fprintf(&b, "%s%s%s handoff=%s · relaunching (%.1fs)...\n",
 			p.Blue, rail, p.Reset,
+			handoffMode,
 			elapsed.Seconds(),
 		)
 		return b.String()
@@ -159,9 +170,14 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 	if brief.ActiveWork {
 		statusWord = "RESUME"
 	}
-	fmt.Fprintf(&b, "%s%s%s handoff %s · %d steps (%d active) · %d files · %.1f KB · %.1fs -> relaunching...\n",
+	modeLabel := ""
+	if handoffMode == "clean+checkpoint" {
+		modeLabel = " (clean+checkpoint)"
+	}
+	fmt.Fprintf(&b, "%s%s%s handoff %s%s · %d steps (%d active) · %d files · %.1f KB · %.1fs -> relaunching...\n",
 		p.Blue, rail, p.Reset,
 		statusWord,
+		modeLabel,
 		brief.StepCount,
 		brief.ActiveStepCount,
 		brief.EditedFileCount,
@@ -171,12 +187,43 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 	return b.String()
 }
 
+func renderResumeFallbackNotice(targetEmail, reason string, brief handoffBriefResult, color bool) string {
+	p := makePalette(color)
+	rail := operatorRailGlyph(color)
+	kb := float64(len(brief.Markdown)) / 1024.0
+	target := firstString(strings.TrimSpace(targetEmail), "current account")
+	why := firstString(strings.TrimSpace(reason), "early exit before first turn")
+	return fmt.Sprintf(
+		"%s%s%s %sagy-swap%s %s· clean fallback%s\n%s%s%s %sresumed session failed (%s)%s · retrying %s with 2-tier brief (%.1f KB) -> relaunching...\n",
+		p.Orange, rail, p.Reset,
+		p.Bold+p.White, p.Reset,
+		p.Gray, p.Reset,
+		p.Blue, rail, p.Reset,
+		p.Yellow, why, p.Reset,
+		target,
+		kb,
+	)
+}
+
 func renderAutoSwapSkippedLine(status, reason string, color bool) string {
 	p := makePalette(color)
 	rail := operatorRailGlyph(color)
 	return fmt.Sprintf("%s%s%s %sagy-swap: auto-swap skipped (%s): %s%s\n",
 		p.Red, rail, p.Reset,
 		p.Red, status, reason, p.Reset,
+	)
+}
+
+func formatAutoSwapCircuitOpenWarning(state AutoSwapState, color bool) string {
+	if !state.CircuitOpen {
+		return ""
+	}
+	p := makePalette(color)
+	rail := operatorRailGlyph(color)
+	reason := firstString(state.CircuitReason, "safety halt")
+	return fmt.Sprintf("%s%s%s %s! Auto-swap paused (circuit breaker OPEN: %s)%s · run 'agy-swap auto-swap reset'\n",
+		p.Red, rail, p.Reset,
+		p.Red, reason, p.Reset,
 	)
 }
 
@@ -218,6 +265,14 @@ func (u *autoSwapTransitionUI) Switched(mode, targetEmail, tierLabel string, pct
 	}
 	u.ClearWait()
 	_, _ = io.WriteString(u.w, renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel, pct, known, elapsed, brief, handoffMode, u.color))
+}
+
+func (u *autoSwapTransitionUI) ResumeFallback(targetEmail, reason string, brief handoffBriefResult) {
+	if u == nil || u.w == nil {
+		return
+	}
+	u.ClearWait()
+	_, _ = io.WriteString(u.w, renderResumeFallbackNotice(targetEmail, reason, brief, u.color))
 }
 
 func (u *autoSwapTransitionUI) Skipped(status, reason string) {

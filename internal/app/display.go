@@ -282,40 +282,38 @@ func tierBadge(account Account, p palette) string {
 }
 
 type quotaGroupHealth struct {
-	id       string
-	label    string
-	bucket   string
-	fraction float64
-	resetAt  time.Time
-	found    bool
+	id                  string
+	label               string
+	bucket              string
+	fraction            float64
+	resetAt             time.Time
+	found               bool
+	fiveHourResetPassed bool
+	weeklyResetPassed   bool
+	reboundedToWeekly   bool
+	stale               bool
 }
 
 func quotaGroupHealths(account Account) []quotaGroupHealth {
-	groups := quotaGroups(account)
-	result := make([]quotaGroupHealth, 0, len(groups))
-	for _, rawGroup := range groups {
-		group := getMap(rawGroup)
-		health := quotaGroupHealth{
-			id:    strings.ToLower(cleanText(getString(group, "id"))),
-			label: quotaGroupLabel(group),
-		}
-		for _, rawBucket := range getSlice(group["buckets"]) {
-			bucket := getMap(rawBucket)
-			fraction, ok := getFloat(bucket["remaining_fraction"])
-			if !ok {
-				continue
-			}
-			fraction = max(0, min(1, fraction))
-			if !health.found || fraction < health.fraction {
-				health.found = true
-				health.fraction = fraction
-				health.bucket = cleanText(getString(bucket, "name"))
-				health.resetAt, _ = parseUTC(getString(bucket, "reset_at"))
-			}
-		}
-		if health.found {
-			result = append(result, health)
-		}
+	return quotaGroupHealthsAt(account, time.Time{})
+}
+
+func quotaGroupHealthsAt(account Account, now time.Time) []quotaGroupHealth {
+	states := effectivePoolResetStates(account, now)
+	result := make([]quotaGroupHealth, 0, len(states))
+	for _, st := range states {
+		result = append(result, quotaGroupHealth{
+			id:                  st.ID,
+			label:               st.Label,
+			bucket:              st.limitingName,
+			fraction:            st.Limiting.fraction,
+			resetAt:             st.Limiting.resetAt,
+			found:               true,
+			fiveHourResetPassed: st.FiveHourResetPassed,
+			weeklyResetPassed:   st.WeeklyResetPassed,
+			reboundedToWeekly:   st.ReboundedToWeekly,
+			stale:               st.Stale,
+		})
 	}
 	return result
 }
@@ -370,7 +368,7 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		}
 		return fmt.Sprintf("[%s] %sVerification required%s · agy-swap verify %s%s", tier, p.Yellow, p.Reset, getString(account, "email"), protectedTag)
 	}
-	groups := quotaGroupHealths(account)
+	groups := quotaGroupHealthsAt(account, now)
 	if best, ok := bestAvailableQuotaGroup(groups); ok {
 		color := p.Green
 		if best.fraction <= .1 {
@@ -394,6 +392,8 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		reset := ""
 		if !limited.resetAt.IsZero() && limited.resetAt.After(now) {
 			reset = fmt.Sprintf(" · %s resets in %s", limited.bucket, formatDuration(limited.resetAt.Sub(now).Seconds()))
+		} else if limited.weeklyResetPassed || limited.fiveHourResetPassed {
+			reset = " · reset passed"
 		}
 		return fmt.Sprintf("[%s] %sLimited%s%s%s", tier, p.Red, p.Reset, reset, protectedTag)
 	}

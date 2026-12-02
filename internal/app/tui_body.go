@@ -35,10 +35,10 @@ func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
 	return a.tuiHorizonCompactBody(state, g, plan)
 }
 
-func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width int) string {
+func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width, longestEmail int) string {
 	p := a.p
 	muted := p.muted()
-	m := tuiLedgerRowMetricsFor(width)
+	m := tuiLedgerRowMetricsFor(width, longestEmail)
 	accountSpan := m.nameW
 	if m.showEmail {
 		accountSpan += 1 + m.emailW
@@ -49,7 +49,7 @@ func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width int) stri
 		fitVisible(muted+tuiT(lang, "col_account")+p.Reset, accountSpan, p) + "  " +
 		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, m.tierW, p) + "  " +
 		fitVisible(muted+tuiT(lang, "col_gemini")+p.Reset, m.poolCellW, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_cg")+p.Reset, m.poolCellW, p) + "  " +
+		fitVisible(muted+tightSlashLabel(tuiT(lang, "col_cg"), m.poolCellW)+p.Reset, m.poolCellW, p) + "  " +
 		fitVisible(muted+tuiT(lang, "col_reset")+p.Reset, m.resetW, p) + "  " +
 		muted + padState + p.Reset
 	return fitVisible(row, width, p)
@@ -217,7 +217,7 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	// Account Ledger Header & Column Titles
 	countLabel := fmt.Sprintf("%s · %d %s", tuiT(lang, "col_accounts"), len(state.visibleEmails()), tuiT(lang, "col_saved"))
 	lines = append(lines, frameRow(rowSpread(p.Gray+p.Bold+countLabel+p.Reset, muted+tuiT(lang, "filter_hint")+p.Reset, g.contentWidth, p), g, p))
-	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth), g, p))
+	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth, tuiLedgerLongestEmail(state)), g, p))
 
 	availLedger := maxInt(1, g.bodyRows-len(lines))
 	listRows, hits := a.tuiHorizonTabularRowsHits(state, g.contentWidth, availLedger, true)
@@ -239,19 +239,33 @@ func (a *Application) tuiHorizonCompactBody(state *tuiState, g tuiGeometry, _ tu
 	var lines []string
 
 	if email, account, ok := state.selectedAccount(); ok && g.bodyRows >= 8 {
-		view := a.tuiAccountView(state, email, a.renderTime())
+		now := a.renderTime()
+		view := a.tuiAccountView(state, email, now)
 		tier := accountTierBadgeForWidth(account, 8)
 		rightTag := p.Blue + tier + " · " + tuiT(lang, "status_active") + p.Reset
 		if !view.active {
 			rightTag = view.status.colorOf(a) + view.status.localized(lang) + p.Reset
 		}
-		header := rowSpread(p.Blue+"● "+p.Reset+p.White+p.Bold+view.name+p.Reset, rightTag, g.contentWidth, p)
+		leftHead := tuiStatusGlyph(view, p) + " " + p.White + p.Bold + view.name + p.Reset
+		if age, hasAge := quotaAge(account, now); hasAge && age > tuiStaleQuotaAge {
+			stale := p.Yellow + formatDuration(age.Seconds()) + " ago" + p.Reset
+			combined := rightTag + muted + " · " + p.Reset + stale
+			if visibleWidth(leftHead)+2+visibleWidth(combined) <= g.contentWidth {
+				rightTag = combined
+			} else if visibleWidth(leftHead)+2+visibleWidth(stale) <= g.contentWidth {
+				rightTag = stale
+			}
+		}
+		header := rowSpread(leftHead, rightTag, g.contentWidth, p)
 		lines = append(lines, frameRow(header, g, p))
 	}
 
-	bayBudget := 4
-	if g.bodyRows < 12 {
+	bayBudget := 5
+	switch {
+	case g.bodyRows < 12:
 		bayBudget = 2
+	case g.bodyRows < 16:
+		bayBudget = 4
 	}
 	for _, r := range a.tuiHorizonCompactBay(state, g.contentWidth, bayBudget) {
 		lines = append(lines, frameRow(r, g, p))

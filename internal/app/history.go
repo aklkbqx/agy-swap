@@ -296,6 +296,7 @@ func (a *Application) cmdForecast(ctx context.Context, opts extendedOptions, pos
 		target = "all"
 	}
 	if opts.Refresh {
+		a.applyQuotaSettings(settings)
 		a.quota.Refresh(ctx, accounts, true, nil)
 	}
 	resolvedTarget := ""
@@ -438,56 +439,95 @@ func (a *Application) watchOnce(ctx context.Context, opts extendedOptions) (map[
 			return nil, errors.New("account not found")
 		}
 	}
-	failures := a.quota.refreshSelected(ctx, accounts, opts.Refresh, nil, selected)
-	state := a.loadNotificationState()
+	a.applyQuotaSettings(settings)
 	now := time.Now().UTC()
+	var failures map[string]string
+	if opts.Refresh {
+		failures = a.quota.refreshSelected(ctx, accounts, true, nil, selected)
+	} else {
+		due := a.watchDueEmails(ctx, accounts, settings, selected, now)
+		if len(due) > 0 {
+			failures = a.quota.RefreshEmails(ctx, accounts, due)
+		}
+	}
+	state := a.loadNotificationState()
+	now = time.Now().UTC()
 	summaries := make([]map[string]any, 0, accounts.Len())
 	for _, email := range accounts.Order {
 		if selected != "" && email != selected {
 			continue
 		}
-		account := accounts.ByEmail[email]
-		_, needsVerify := accountEligibility(account)
-		remaining, group, reset, known := snapshotMinimum(account)
-		summary := map[string]any{"email": email, "remaining_pct": remaining, "group": group, "known": known}
-		if needsVerify {
-			summary["verify_required"] = true
-		}
-		if known {
-			summary["reset_at"] = isoTime(reset)
-		}
-		key := email + ":" + group
-		threshold := settings.Notifications.Threshold
-		if opts.Threshold >= 0 {
-			threshold = opts.Threshold
-		}
-		if known && !needsVerify {
-			previous, previouslyKnown := state.Last[key]
-			if settings.Notifications.Enabled && settings.Notifications.Reset && previouslyKnown && previous <= float64(threshold) && remaining > float64(threshold) {
-				a.notifyIfDue(&state, key+":reset", "agy-swap quota reset", fmt.Sprintf("%s: %s is %.1f%% available again", email, group, remaining), time.Duration(settings.Notifications.CooldownSeconds)*time.Second)
-			}
-			state.Last[key] = remaining
-			if age, ageOK := quotaAge(account, now); settings.Notifications.Enabled && settings.Notifications.Stale && ageOK && age > 2*opts.Interval {
-				summary["stale"] = true
-				a.notifyIfDue(&state, key+":stale", "agy-swap quota stale", fmt.Sprintf("%s: %s data is %s old", email, group, formatDuration(age.Seconds())), time.Duration(settings.Notifications.CooldownSeconds)*time.Second)
-			}
-		}
-		if failure := failures[email]; failure != "" {
-			summary["error"] = failure
-			if settings.Notifications.Enabled && settings.Notifications.AuthFailure && !strings.HasPrefix(failure, eligibilityErrorPrefix) && (strings.Contains(failure, "401") || strings.Contains(strings.ToLower(failure), "oauth") || strings.Contains(strings.ToLower(failure), "token") || strings.Contains(strings.ToLower(failure), "auth")) {
-				a.notifyIfDue(&state, email+":auth", "agy-swap authentication", email+": "+failure, time.Duration(settings.Notifications.CooldownSeconds)*time.Second)
-			}
-		}
-		if known && !needsVerify {
-			_ = a.appendHistory("quota", email, map[string]any{"remaining_pct": remaining, "group": group, "reset_at": isoTime(reset)})
-		}
-		if settings.Notifications.Enabled && known && !needsVerify && remaining <= float64(threshold) {
-			a.notifyIfDue(&state, key+":low", "agy-swap quota warning", fmt.Sprintf("%s: %.1f%% remaining", email, remaining), time.Duration(settings.Notifications.CooldownSeconds)*time.Second)
-		}
+		summary := a.watchAccountSummary(email, accounts.ByEmail[email], settings, opts, failures[email], &state, now)
 		summaries = append(summaries, summary)
 	}
 	a.saveNotificationState(state)
 	return map[string]any{"observed_at": isoTime(now), "accounts": summaries, "errors": failures}, nil
+}
+
+func (a *Application) watchAccountSummary(email string, account Account, settings AppSettings, opts extendedOptions, failure string, state *runtimeNotificationState, now time.Time) map[string]any {
+	_, needsVerify := accountEligibility(account)
+	remaining, group, reset, known := snapshotMinimum(account)
+	summary := map[string]any{"email": email, "remaining_pct": remaining, "group": group, "known": known}
+	if needsVerify {
+		summary["verify_required"] = true
+	}
+	if known {
+		summary["reset_at"] = isoTime(reset)
+	}
+	key := email + ":" + group
+	threshold := settings.Notifications.Threshold
+	if opts.Threshold >= 0 {
+		threshold = opts.Threshold
+	}
+	cooldown := time.Duration(settings.Notifications.CooldownSeconds) * time.Second
+	if known && !needsVerify {
+		previous, previouslyKnown := state.Last[key]
+		if settings.Notifications.Enabled && settings.Notifications.Reset && previouslyKnown && previous <= float64(threshold) && remaining > float64(threshold) {
+			a.notifyIfDue(state, key+":reset", "agy-swap quota reset", fmt.Sprintf("%s: %s is %.1f%% available again", email, group, remaining), cooldown)
+		}
+		state.Last[key] = remaining
+		if age, ageOK := quotaAge(account, now); settings.Notifications.Enabled && settings.Notifications.Stale && ageOK && age > 2*opts.Interval {
+			summary["stale"] = true
+			a.notifyIfDue(state, key+":stale", "agy-swap quota stale", fmt.Sprintf("%s: %s data is %s old", email, group, formatDuration(age.Seconds())), cooldown)
+		}
+		_ = a.appendHistory("quota", email, map[string]any{"remaining_pct": remaining, "group": group, "reset_at": isoTime(reset)})
+		if settings.Notifications.Enabled && remaining <= float64(threshold) {
+			a.notifyIfDue(state, key+":low", "agy-swap quota warning", fmt.Sprintf("%s: %.1f%% remaining", email, remaining), cooldown)
+		}
+	}
+	if failure != "" {
+		summary["error"] = failure
+		lower := strings.ToLower(failure)
+		if settings.Notifications.Enabled && settings.Notifications.AuthFailure && !strings.HasPrefix(failure, eligibilityErrorPrefix) && (strings.Contains(failure, "401") || strings.Contains(lower, "oauth") || strings.Contains(lower, "token") || strings.Contains(lower, "auth")) {
+			a.notifyIfDue(state, email+":auth", "agy-swap authentication", email+": "+failure, cooldown)
+		}
+	}
+	return summary
+}
+
+func (a *Application) watchDueEmails(ctx context.Context, accounts *Accounts, settings AppSettings, selected string, now time.Time) []string {
+	if accounts == nil || accounts.Len() == 0 {
+		return nil
+	}
+	mode := settings.Quota.PollMode
+	if strings.TrimSpace(mode) == "" {
+		mode = "safe"
+	}
+	active := ""
+	if a.credentials != nil {
+		active = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
+	}
+	var due []string
+	for _, email := range accounts.Order {
+		if selected != "" && email != selected {
+			continue
+		}
+		isActive := strings.EqualFold(email, active)
+		if !quotaDueAtForMode(accounts.ByEmail[email], isActive, time.Time{}, a.quota.BackoffUntil(email), mode).After(now) {
+			due = append(due, email)
+		}
+	}
+	return due
 }
 
 func (a *Application) cmdWatch(ctx context.Context, opts extendedOptions, positional []string) int {
@@ -562,24 +602,27 @@ func (a *Application) syncAccountLocalIdentity(email string) {
 	syncAccountIdentityFiles(a.paths.Home, installID, installUUID)
 }
 
-func (a *Application) applyAccount(ctx context.Context, token, email string) bool {
-	return a.applyAccountWithMode(ctx, token, email, "")
+type ideReloadPlan struct {
+	mode        string
+	waitTimeout time.Duration
+	email       string
+	isGCPTos    bool
 }
 
-func (a *Application) applyAccountWithMode(ctx context.Context, token, email, overrideMode string) bool {
+func (a *Application) applyAccountCore(ctx context.Context, token, email, overrideMode string) (bool, *ideReloadPlan) {
 	prevEmail := a.credentials.StoredActiveEmail()
 	prevRefresh := tokenRefreshToken(a.credentials.readOAuthToken())
 	// Sync per-account local installation UUIDs before writing session files and
 	// reloading IDE hubs so freshly restarted hubs pick up the target account's IDs.
 	a.syncAccountLocalIdentity(email)
 	if !a.credentials.ApplyWithoutReload(ctx, token, email) {
-		return false
+		return false, nil
 	}
 	a.recordSwitch(email)
 
 	changed := !strings.EqualFold(prevEmail, email) || (prevRefresh != "" && prevRefresh != tokenRefreshToken(token))
 	if !changed && strings.TrimSpace(overrideMode) == "" {
-		return true
+		return true, nil
 	}
 	settings, _ := a.loadSettings()
 	mode := strings.TrimSpace(overrideMode)
@@ -591,6 +634,50 @@ func (a *Application) applyAccountWithMode(ctx context.Context, token, email, ov
 		waitTimeout = 30 * time.Second
 	}
 	isGCPTos := oauthAuthMethod(decodeToken(token)) != "consumer"
-	a.reloadIDEForSwitch(ctx, mode, waitTimeout, email, isGCPTos)
+	return true, &ideReloadPlan{
+		mode:        mode,
+		waitTimeout: waitTimeout,
+		email:       email,
+		isGCPTos:    isGCPTos,
+	}
+}
+
+func (a *Application) applyAccount(ctx context.Context, token, email string) bool {
+	return a.applyAccountWithMode(ctx, token, email, "")
+}
+
+func (a *Application) applyAccountWithMode(ctx context.Context, token, email, overrideMode string) bool {
+	ok, plan := a.applyAccountCore(ctx, token, email, overrideMode)
+	if !ok || plan == nil {
+		return ok
+	}
+	a.reloadIDEForSwitch(ctx, plan.mode, plan.waitTimeout, plan.email, plan.isGCPTos)
+	return true
+}
+
+// applyAccountWithAsyncIDE applies account credentials, local identity, and
+// history synchronously, then runs any IDE reload on a detached bounded context
+// in the background so CLI auto-swap never stalls on IDE idle waits.
+func (a *Application) applyAccountWithAsyncIDE(ctx context.Context, token, email, overrideMode string) bool {
+	ok, plan := a.applyAccountCore(ctx, token, email, overrideMode)
+	if !ok || plan == nil {
+		return ok
+	}
+	if !a.shouldRunAsyncIDEReload() {
+		return true
+	}
+	timeout := plan.waitTimeout + 10*time.Second
+	if timeout < 15*time.Second {
+		timeout = 15 * time.Second
+	}
+	onDone := asyncIDEReloadDoneHook
+	go func(p ideReloadPlan) {
+		if onDone != nil {
+			defer onDone()
+		}
+		reloadCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		a.reloadIDEForSwitchInternal(reloadCtx, p.mode, p.waitTimeout, p.email, p.isGCPTos, false)
+	}(*plan)
 	return true
 }
