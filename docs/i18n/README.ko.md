@@ -1,19 +1,34 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
+  <img alt="agy/swap v3.0.0: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
+</picture>
+
 # agy-swap (한국어)
 
 브라우저에서 로그아웃하지 않고 터미널에서 Google Antigravity 계정을 전환합니다.
 
-Gemini, Claude/GPT, Gemini 4 Argon의 5시간 및 주간 할당량을 확인한 뒤 `Enter`를 눌러 `agy` CLI와 Antigravity IDE를 함께 전환할 수 있습니다(macOS 및 Linux 지원, Windows는 CLI만 전환).
+Gemini, Claude/GPT, Gemini 4 Argon의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로 `agy` CLI와 Antigravity IDE를 함께 전환하고(macOS 및 Linux 지원, Windows는 CLI만 전환), 긴 작업 중에는 감독형 `auto-swap`으로 할당량 소진 전에 다음 계정으로 안전하게 이어갈 수 있습니다.
 
-[English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **한국어** · [한국어 웹사이트](https://agy-swap.aklkbqx.com/ko/) · [가이드 (영어)](https://agy-swap.aklkbqx.com/guides/)
+[![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1C2230?labelColor=0D1017&style=flat-square)](#설치-방법)
+[![Website](https://img.shields.io/badge/Website-agy--swap.aklkbqx.com-2457C5?labelColor=0D1017&style=flat-square)](https://agy-swap.aklkbqx.com/ko/)
+
+[English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **한국어** · [한국어 웹사이트](https://agy-swap.aklkbqx.com/ko/) · [가이드 (영어)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
 ![agy-swap 계정 전환 데모](../assets/switch.gif)
 
-## 주요 기능
+## 한눈에 보기
 
-- 브라우저 재인증 없이 `agy` CLI와 (macOS 및 Linux의) Antigravity IDE 및 Jetski 세션을 한 번에 전환합니다.
-- `Gemini`, `Claude/GPT`, Pro 주간 `Gemini 4 Argon` 풀의 남은 할당량과 로컬 리셋 시각, `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 상태를 표시합니다.
-- 다른 폴더에서 실행 중인 `agy`의 백그라운드 토큰 갱신이 현재 활성 계정을 덮어쓰지 않도록 보호합니다(`--sync-session`).
-- 스크립트 전환(`next --family claude`), 수동 대기 시간(`limit`), 디렉터리 바인딩(`profile` / `bind`), Starship·tmux·zsh용 `statusline`, AES-GCM 암호화 `backup`, SHA-512 검증 `install-agy`를 지원합니다.
+| 필요한 작업 | agy-swap 동작 |
+| :--- | :--- |
+| CLI와 IDE를 한 번에 전환 | macOS와 Linux에서 `agy` CLI, Antigravity IDE, Jetski를 제자리에서 함께 갱신합니다(Windows는 CLI만 지원). 파일 잠금, 롤백 보호, 비동기 IDE 허브 리로드를 제공합니다 |
+| 긴 작업 전 할당량 확인 | `Gemini`, `Claude/GPT`의 5시간·주간 풀과 Pro 주간 `Gemini 4 Argon` 잔량, 로컬 리셋 카운트다운, `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 상태를 보여줍니다 |
+| 긴 CLI 세션을 0%에서 끊지 않고 유지 | `agy-swap run --auto-swap`이 유휴 턴 경계에서 사전 압축 후 개인정보가 가려진 인수인계 요약을 만들고 다음 여유 계정으로 이어갑니다 |
+| 프로젝트별·다중 터미널 운영 | `profile` / `bind`로 저장소별 정책을 묶고, `--sync-session`으로 백그라운드 갱신 덮어쓰기를 막으며, 다른 터미널의 전환도 자동으로 동기화합니다 |
+| 기본 계정 및 토큰 보호 | `account protect`로 주 계정을 자동 순환에서 제외하고 계정별 HTTP 전송과 로컬 ID를 분리하며, `VERIFY`나 약관 중단 시 서킷 브레이커로 즉시 멈춥니다 |
+| 스크립트 자동화 및 진단 | `next --family claude`, `recommend`, Starship/tmux/zsh용 `statusline`, `doctor`, AES-GCM 암호화 `backup`, `--json` 출력을 지원합니다 |
 
 ## 설치 방법
 
@@ -40,33 +55,67 @@ go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
 ## 처음 실행하기
 
 ```bash
-agy-swap install-agy   # 공식 agy CLI가 없을 때 설치
-agy-swap add           # Google 로그인 후 계정 저장
-agy-swap               # TUI를 열고 계정을 고른 뒤 Enter -> Switch 선택
+agy-swap install-agy          # 선택: 공식 agy CLI 설치 (SHA-512 검증)
+agy-swap add                  # Google 로그인 후 계정 저장
+agy-swap                      # TUI를 열고 할당량 확인 후 Enter로 전환
+agy-swap run --auto-swap      # 선택: 감독형 자동 계정 전환으로 agy 실행
 ```
 
-## 자주 쓰는 명령어
+## v3.0 주요 변경 사항
+
+- 터미널 대시보드를 112열 Obsidian 콘솔로 전면 재설계하여 다중 풀 계기판, 단일 행 계정 표, 좁은 창/ASCII 폴백, `L` 키 5개 언어 실시간 전환(EN/TH/JA/KO/ZH), 유휴 `0fps` 및 `M` 모션 제어를 제공합니다.
+- 감독형 `auto-swap`이 macOS와 Linux 대화형 세션에서 턴 경계(`turn-boundary`) 사전 압축을 지원하며(입력을 시작하면 즉시 중단), 시간 초과나 Windows에서는 반응형 전환으로 폴백하고 `~/.gemini/agy-swap/handoffs/`에 `0600` 권한의 48 KB 요약과 최대 192 KB 상세 컨텍스트를 생성합니다.
+- 동일 계정 일시 오류 복구 시 `--resume`으로 기존 대화를 이어가고, Pro/Ultra 요금제에서는 옵트인 교차 계정 `--resume`과 첫 턴 실패 시 클린 요약 폴백을 지원합니다.
+- `account protect`, `VERIFY`/약관 중단 시 페일클로즈 서킷 브레이커, 계정별 HTTP 격리, 비동기 IDE 허브 리로드, `agy-swap sessions` / `auto-swap sessions`를 추가했습니다.
+
+## 대화형 콘솔과 자동 전환
+
+![키보드 가이드 및 명령 팔레트](../assets/dashboard.gif)
+
+`↑`/`↓` 또는 `1`-`9`로 이동, `Enter`로 전환, `/`로 검색, `r`로 새로고침, `L`로 언어 전환, `M`으로 모션 토글, `Ctrl+K`(또는 `:`)로 명령 팔레트, `?`로 단축키 가이드를 열 수 있으며 마우스 클릭·스크롤·구분선 드래그도 지원합니다.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/autoswap-flow-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/autoswap-flow-light.svg" />
+  <img alt="감독형 auto-swap 인수인계 흐름과 안전 브레이크" src="../assets/autoswap-flow-dark.svg" width="100%" />
+</picture>
+
+```bash
+agy-swap account protect me@gmail.com   # 주 계정을 자동 순환 대상에서 제외
+agy-swap auto-swap enable               # 대화형 agy 실행 시 자동 위임 (임시 해제: AGY_SWAP_NO_AUTO=1)
+agy-swap run --auto-swap                # 감독형 세션 직접 실행
+agy-swap auto-swap status               # 전환 한도, 등급 정책, 쿨다운, 서킷 브레이커 확인
+agy-swap auto-swap sessions             # 실행 중인 감독형 터미널 세션 목록 확인
+```
+
+## 자주 쓰는 CLI, 프로필, 진단
 
 ```bash
 agy-swap list                          # 저장된 계정 상태 및 할당량 목록 확인
+agy-swap recommend                     # 가장 안전한 다음 계정 추천 이유 확인
 agy-swap switch 2                      # 이메일, 별칭 또는 번호로 계정 전환
 agy-swap next --family claude          # 할당량 갱신 후 여유 있는 다음 계정으로 전환
+agy-swap profile list                  # 워크스페이스 프로필 목록 확인
 agy-swap limits --refresh              # 5시간, 주간 및 Argon 할당량 세부 창 확인
-agy-swap limit set 1 6h --group claude # 특정 계정에 수동 대기 시간 설정 또는 해제
-agy-swap verify dev@company.com        # VERIFY 상태 계정의 Google 인증 페이지 열기 (TUI는 w 키)
+agy-swap limit set 1 6h --group claude # 수동 대기 시간 설정 또는 해제
 agy-swap statusline install            # Starship, tmux, zsh 프롬프트에 상태줄 추가
-agy-swap doctor                        # 로컬 파일, 인증 정보 및 프록시 연결 상태 점검
+agy-swap doctor                        # 로컬 저장소, 래퍼, IDE 동기화 및 안전 상태 점검
+agy-swap verify dev@company.com        # VERIFY 상태 계정의 Google 인증 페이지 열기
 ```
 
 ![터미널에서 실행하는 CLI 명령어](../assets/cli.gif)
 
-macOS 또는 Linux에서 두 개의 `agy` CLI 터미널을 서로 다른 Google 계정으로 동시에 실행하려면 별도의 `HOME` 디렉터리, `antigravity-keyring-unavailable` 파일, `AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1` 설정을 사용합니다. 자세한 명령은 [docs/reference.md](../reference.md#run-two-agy-cli-sessions-on-different-accounts-at-once)에서 확인할 수 있습니다.
+![프로필 및 할당량 창](../assets/profiles.gif)
+
+![진단 및 계정 확인](../assets/doctor.gif)
+
+독립 `HOME` 동시 실행(`AGY_SWAP_SKIP_SYNC=1`), IDE 리로드 모드, 전체 환경 변수는 [docs/reference.md](../reference.md)를 참고하세요.
 
 ## 보안 및 토큰 저장
 
-- `agy-swap`은 공식 `agy` CLI와 Antigravity IDE를 위한 로컬 세션 전환 도구이며 서드파티 API 라우터나 OAuth 프록시가 아닙니다. 프롬프트와 모델 추론은 `agy-swap`을 거치지 않고 공식 클라이언트에서 직접 처리됩니다.
+- `agy-swap`은 공식 `agy` CLI와 Antigravity IDE를 위한 로컬 세션 전환 도구이며 API 라우터나 OAuth 프록시가 아닙니다. 프롬프트와 모델 추론은 `agy-swap`을 거치지 않고 공식 클라이언트에서 직접 처리됩니다.
 - Google 자체의 다중 계정 및 결제 정책은 그대로 적용되므로 한도 우회 목적의 다중 계정 사용 시 위험이 전혀 없다고 보장할 수 없습니다.
-- 저장된 계정 토큰은 본인만 읽을 수 있는 `vault.json`(권한 `0600`, 암호화되지 않음)에 저장되며, macOS Keychain, Windows 자격 증명 관리자 또는 Linux Secret Service를 사용하려면 `AGY_SWAP_VAULT=keychain`을 설정하세요.
-- `agy-swap`은 로컬에서만 동작하며 사용 텔레메트리나 충돌 보고를 전송하지 않습니다. 대화형 TUI 및 네트워크 명령 실행 시에만 캐시된 일일 버전 확인(`GET https://agy-swap.aklkbqx.com/version.json`, 버전·OS·아키텍처·설치 경로만 전송)을 수행하며, `AGY_SWAP_NO_UPDATE_CHECK=1` 또는 `DO_NOT_TRACK=1`로 끌 수 있습니다.
+- 저장된 계정 토큰은 본인만 읽을 수 있는 `vault.json`(Unix 권한 `0600` 미암호화, Windows는 DPAPI 암호화)에 저장되며, macOS Keychain, Windows 자격 증명 관리자 또는 Linux Secret Service를 사용하려면 `AGY_SWAP_VAULT=keychain`을 설정하세요. 자동 전환 인수인계 파일도 `0600` 권한으로 저장되며 이메일과 로컬 식별자를 가립니다.
+- `agy-swap`은 로컬에서만 동작하며 사용 텔레메트리나 충돌 보고를 전송하지 않습니다. 대화형 TUI 및 네트워크 명령 실행 시에만 캐시된 일일 버전 확인(`/version.json`, 버전·OS·아키텍처·설치 경로만 전송)을 수행하며, `AGY_SWAP_NO_UPDATE_CHECK=1` 또는 `DO_NOT_TRACK=1`로 끌 수 있습니다.
 
 자세한 내용은 [SECURITY.md](../../SECURITY.md)와 [docs/reference.md](../reference.md)에 정리되어 있습니다.

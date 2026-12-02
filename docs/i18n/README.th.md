@@ -1,19 +1,34 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
+  <img alt="agy/swap v3.0.0: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
+</picture>
+
 # agy-swap (ภาษาไทย)
 
 สลับบัญชี Google Antigravity จากเทอร์มินัลโดยไม่ต้องออกจากระบบในเบราว์เซอร์
 
-ดูโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ Gemini, Claude/GPT และ Gemini 4 Argon แล้วกด `Enter` เพื่อสลับทั้ง `agy` CLI และ Antigravity IDE (บน macOS และ Linux ส่วน Windows สลับเฉพาะ CLI)
+เช็กโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ Gemini, Claude/GPT และ Gemini 4 Argon แล้วกด `Enter` เพื่อสลับทั้ง `agy` CLI และ Antigravity IDE (บน macOS และ Linux ส่วน Windows สลับเฉพาะ CLI) หรือใช้โหมด `auto-swap` เพื่อให้สลับและส่งต่องานต่อให้อัตโนมัติก่อนโควตาหมด
 
-[English](../../README.md) · **ไทย** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [한국어](README.ko.md) · [เว็บไซต์ภาษาไทย](https://agy-swap.aklkbqx.com/th/) · [คู่มือ (EN)](https://agy-swap.aklkbqx.com/guides/)
+[![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1C2230?labelColor=0D1017&style=flat-square)](#การติดตั้ง)
+[![Website](https://img.shields.io/badge/Website-agy--swap.aklkbqx.com-2457C5?labelColor=0D1017&style=flat-square)](https://agy-swap.aklkbqx.com/th/)
+
+[English](../../README.md) · **ไทย** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [한국어](README.ko.md) · [เว็บไซต์ภาษาไทย](https://agy-swap.aklkbqx.com/th/) · [คู่มือ (EN)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
 ![สลับบัญชีใน agy-swap](../assets/switch.gif)
 
-## ทำอะไรได้บ้าง
+## ภาพรวมการใช้งาน
 
-- สลับทั้ง `agy` CLI และ Antigravity IDE รวมถึง Jetski (บน macOS และ Linux) ในคราวเดียวโดยไม่ต้องเข้าเบราว์เซอร์ใหม่
-- แสดงโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ `Gemini`, `Claude/GPT` และ `Gemini 4 Argon` พร้อมเวลารีเซ็ตตามเครื่องและป้าย `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, `VERIFY`
-- Session guard (`--sync-session`) เก็บโทเคนที่ `agy` รีเฟรชเบื้องหลังกลับเข้า vault ตามบัญชีเดิมโดยไม่ทับบัญชีที่กำลังใช้งานอยู่
-- รองรับการหมุนบัญชีในสคริปต์ (`next --family claude`), ตั้งพักชั่วคราว (`limit`), ผูกโฟลเดอร์ (`profile` / `bind`), `statusline` บน Starship/tmux/zsh, สำรองข้อมูลเข้ารหัส AES-GCM และติดตั้ง `agy` ทางการ (`install-agy`) พร้อมตรวจ SHA-512
+| สิ่งที่คุณต้องการทำ | สิ่งที่ agy-swap จัดการให้ |
+| :--- | :--- |
+| สลับทั้ง CLI และ IDE พร้อมกัน | อัปเดต `agy` CLI, Antigravity IDE และ Jetski ในเครื่องทันทีบน macOS และ Linux (Windows เฉพาะ CLI) พร้อมล็อกไฟล์ ระบบย้อนกลับ และรีโหลด IDE hub แบบไม่บล็อกการทำงาน |
+| เช็กโควตาก่อนเริ่มงานยาว | แสดงโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ `Gemini`, `Claude/GPT` และ `Gemini 4 Argon` พร้อมเวลารีเซ็ตตามเครื่องและสถานะ `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, `VERIFY` |
+| รันงาน CLI ต่อเนื่องแม้โควตาใกล้หมด | `agy-swap run --auto-swap` บีบอัดบริบทตอนว่างก่อนโควตาเหลือ 0% สร้างสรุปส่งต่อแบบปิดบังข้อมูลส่วนตัว และทำงานต่อบนบัญชีถัดไปที่พร้อมใช้ |
+| แยกโปรเจกต์หรือเปิดหลายเทอร์มินัล | ผูกโฟลเดอร์โปรเจกต์ด้วย `profile` / `bind` กันโทเคนจากหน้าต่างอื่นมาทับ (`--sync-session`) และซิงก์บัญชีที่สลับแล้วข้ามเทอร์มินัล |
+| ปกป้องบัญชีหลักและข้อมูลส่วนตัว | ล็อกบัญชีหลักไม่ให้ถูกหมุนอัตโนมัติด้วย `account protect` แยก HTTP transport และ ID ต่อบัญชี และหยุดอัตโนมัติเมื่อเจอ `VERIFY` หรือข้อจำกัดการใช้งาน |
+| สคริปต์และแสดงผลบนพรอมต์ | หมุนบัญชี (`next --family claude`), อธิบายบัญชีที่แนะนำ (`recommend`), ติดตั้ง `statusline` (Starship, tmux, zsh), ตรวจระบบ (`doctor`), สำรองข้อมูลเข้ารหัส AES-GCM และส่งออก `--json` |
 
 ## การติดตั้ง
 
@@ -40,33 +55,93 @@ go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
 ## เริ่มต้นใช้งาน
 
 ```bash
-agy-swap install-agy   # ติดตั้ง Google Antigravity CLI หากยังไม่มี
-agy-swap add           # เข้าสู่ระบบ Google และบันทึกบัญชี
-agy-swap               # เปิด TUI เลือกบัญชี กด Enter แล้วเลือก Switch
+agy-swap install-agy          # ตัวเลือกเสริม: ติดตั้ง Google Antigravity CLI ทางการ (ตรวจ SHA-512)
+agy-swap add                  # เข้าสู่ระบบ Google และบันทึกบัญชี
+agy-swap                      # เปิดคอนโซล TUI ดูโควตา กด Enter เพื่อสลับบัญชี
+agy-swap run --auto-swap      # ตัวเลือกเสริม: รัน agy พร้อมระบบสลับบัญชีและส่งต่องานอัตโนมัติ
 ```
 
-## คำสั่งที่ใช้บ่อย
+## อะไรใหม่ใน v3.0
+
+- ออกแบบหน้าจอ TUI ใหม่ทั้งหมดเป็นคอนโซล Obsidian กว้างสูงสุด 112 คอลัมน์ พร้อมแถบแสดงโควตาหลายพูล ตารางบัญชีอ่านง่าย รองรับหน้าจอแคบและโหมด ASCII สลับภาษาในหน้าจอได้สดๆ 5 ภาษาด้วยปุ่ม `L` (อังกฤษ ไทย ญี่ปุ่น เกาหลี จีนตัวย่อ) และคง `0fps` ตอนไม่ได้ใช้งานพร้อมปุ่ม `M` ปรับแอนิเมชัน
+- ระบบ `auto-swap` บีบอัดบริบทตอนว่างระหว่างรอบคำสั่ง (`turn-boundary`) บน macOS และ Linux ก่อนโควตาหมดโดยไม่ล้างข้อความที่คุณกำลังพิมพ์ พร้อมสลับกลับไปแบบ reactive เมื่อหมดเวลาหรืออยู่บน Windows และสร้างสรุปส่งต่อ 48 KB คู่กับบริบทส่วนตัวสูงสุด 192 KB ที่สิทธิ์ `0600` ใน `~/.gemini/agy-swap/handoffs/`
+- รองรับการเปิดบทสนทนาเดิมต่ออัตโนมัติ (`--resume`) เมื่อกู้คืนในบัญชีเดิม และเปิดเลือกใช้ `--resume` ข้ามบัญชีบนแพ็กเกจ Pro/Ultra พร้อม fallback กลับไปใช้สรุปส่งต่ออัตโนมัติหากรอบแรกไม่สำเร็จ
+- เพิ่มความปลอดภัยระดับบัญชีและหลายเทอร์มินัลด้วย `account protect`, circuit breaker ที่หยุดทันทีเมื่อเจอ `VERIFY` หรือข้อจำกัด ToS, การแยก HTTP transport ต่อบัญชี, รีโหลด IDE hub แบบไม่บล็อก และคำสั่ง `agy-swap sessions` / `auto-swap sessions`
+
+## คอนโซล TUI แบบโต้ตอบ
+
+พิมพ์ `agy-swap` เพื่อดูทุกบัญชี กรองรายการ สลับเซสชัน ตรวจสุขภาพระบบ หรือตั้งค่าได้ทั้งคีย์บอร์ดและเมาส์ (คลิก เลื่อน ลากเส้นแบ่ง)
+
+![คีย์ลัดและ Command Palette](../assets/dashboard.gif)
+
+| ปุ่ม | การทำงาน |
+| :--- | :--- |
+| `↑` / `↓` หรือ `1`-`9` | เลื่อนเลือกบัญชีหรือกระโดดตามเลขลำดับ |
+| `Enter` | สลับบัญชีของ CLI และ IDE (พร้อมหน้าต่างยืนยัน) |
+| `/` | กรองบัญชีด้วยชื่อ อีเมล ชื่อเล่น หรือแท็ก |
+| `r` | รีเฟรชโควตาล่าสุด |
+| `n` | สลับไปบัญชีถัดไปที่พร้อมใช้งาน |
+| `w` | เปิดลิงก์ยืนยันตัวตน Google สำหรับบัญชีสถานะ `VERIFY` |
+| `L` | สลับภาษา TUI ทันทีระหว่าง EN, TH, JA, KO และ ZH |
+| `M` | เปิดหรือปิดแอนิเมชัน (ค่าเริ่มต้นคือ `0fps` ตอนว่าง) |
+| `Ctrl+K` หรือ `:` | เปิด Command Palette ค้นหาคำสั่งทั้งหมด |
+| `?` | เปิดหน้าคู่มือคีย์ลัดทั้งหมด |
+
+## โหมดสลับบัญชีอัตโนมัติ (Supervised auto-swap)
+
+เมื่อรันงาน `agy` ต่อเนื่องจนโควตาใกล้หมด `agy-swap run --auto-swap` จะช่วยสรุปบริบท ปิดบังข้อมูลส่วนตัว และย้ายไปบัญชีถัดไปที่พร้อมให้ทำงานต่อได้
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/autoswap-flow-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/autoswap-flow-light.svg" />
+  <img alt="ขั้นตอนการทำงานของ supervised auto-swap และระบบเบรกความปลอดภัย" src="../assets/autoswap-flow-dark.svg" width="100%" />
+</picture>
+
+```bash
+agy-swap account protect me@gmail.com   # ปกป้องบัญชีหลักไม่ให้ถูกหมุนอัตโนมัติ
+agy-swap auto-swap enable               # เปิดให้คำสั่ง agy ใช้งาน auto-swap อัตโนมัติ (ปิดชั่วคราวด้วย AGY_SWAP_NO_AUTO=1)
+agy-swap run --auto-swap                # รันเซสชันแบบมีตัวช่วยสลับบัญชีโดยตรง
+agy-swap auto-swap status               # ตรวจโควตารอบการสลับ นโยบายแพ็กเกจ คูลดาวน์ และสถานะ circuit breaker
+agy-swap auto-swap sessions             # ดูหน้าต่างเทอร์มินัลที่รัน auto-swap อยู่ทั้งหมด
+```
+
+## คำสั่ง CLI, โปรไฟล์, โควตา และการตรวจระบบ
 
 ```bash
 agy-swap list                          # แสดงบัญชี สถานะ และแถบโควตา
+agy-swap recommend                     # อธิบายบัญชีถัดไปที่เหมาะที่สุด
 agy-swap switch 2                      # สลับบัญชีด้วยอีเมล ชื่อเล่น หรือเลขลำดับ
 agy-swap next --family claude          # รีเฟรชและสลับไปบัญชีถัดไปที่ยังมีโควตา Claude/GPT
-agy-swap limits --refresh              # ดูหน้าต่างโควตา 5 ชั่วโมง รายสัปดาห์ และ Argon
-agy-swap limit set 1 6h --group claude # ตั้งหรือล้างเวลาพักบัญชีด้วยตนเอง
-agy-swap verify dev@company.com        # เปิดหน้ายืนยัน Google เมื่อบัญชีขึ้น VERIFY (หรือกด w ใน TUI)
 agy-swap statusline install            # แสดงโควตาบนพรอมต์ Starship, tmux หรือ zsh
-agy-swap doctor                        # ตรวจไฟล์ระบบ ข้อมูลเข้าสู่ระบบ และพร็อกซี
+agy-swap sessions                      # ตรวจเซสชัน agy ในเครื่องและ session budget บน macOS
 ```
 
 ![คำสั่ง CLI ในเทอร์มินัล](../assets/cli.gif)
 
-หากต้องการรัน `agy` CLI สองหน้าต่างคนละบัญชีพร้อมกันบน macOS หรือ Linux ให้แยกโฟลเดอร์ `HOME` พร้อมไฟล์ `antigravity-keyring-unavailable` และกำหนด `AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1` ตามรายละเอียดใน [docs/reference.md](../reference.md#run-two-agy-cli-sessions-on-different-accounts-at-once)
+```bash
+agy-swap profile list                  # ดูโปรไฟล์บัญชีที่ตั้งไว้สำหรับแต่ละงาน
+agy-swap bind work                     # ผูกโฟลเดอร์ปัจจุบันเข้ากับโปรไฟล์
+agy-swap limits --refresh              # ดูหน้าต่างโควตา 5 ชั่วโมง รายสัปดาห์ และ Argon
+agy-swap limit set 1 6h --group claude # ตั้งหรือล้างเวลาพักบัญชีด้วยตนเอง
+```
+
+![โปรไฟล์และหน้าต่างโควตา](../assets/profiles.gif)
+
+```bash
+agy-swap doctor                        # ตรวจ vault, wrapper, การซิงก์ IDE และสถานะความปลอดภัย
+agy-swap verify dev@company.com        # เปิดหน้ายืนยัน Google เมื่อบัญชีขึ้น VERIFY
+agy-swap backup export                 # สำรอง vault แบบเข้ารหัส AES-GCM
+```
+
+![การตรวจสุขภาพระบบและยืนยันบัญชี](../assets/doctor.gif)
+
+ดูวิธีรันหลายหน้าต่าง CLI แยก `HOME` (`AGY_SWAP_SKIP_SYNC=1`), โหมดรีโหลด IDE และตัวแปรสภาพแวดล้อมทั้งหมดได้ที่ [docs/reference.md](../reference.md)
 
 ## ความปลอดภัยและการเก็บโทเคน
 
-- `agy-swap` เป็นตัวสลับไฟล์เซสชันในเครื่องสำหรับ `agy` CLI และ Antigravity IDE ตัวทางการ ไม่ใช่ API router หรือ OAuth proxy จากภายนอก ดังนั้น prompt และการประมวลผลโมเดลจะไม่วิ่งผ่าน `agy-swap`
+- `agy-swap` เป็นตัวสลับไฟล์เซสชันในเครื่องสำหรับ `agy` CLI และ Antigravity IDE ตัวทางการ ไม่ใช่ API router หรือ OAuth proxy ดังนั้น prompt และการประมวลผลโมเดลจะไม่วิ่งผ่าน `agy-swap`
 - กฎเรื่องการมีหลายบัญชีและการชำระเงินของ Google เองยังมีผลอยู่ จึงไม่สามารถรับปากว่าจะไม่มีความเสี่ยงต่อบัญชีหากใช้หลายบัญชีเพื่อเลี่ยงข้อจำกัดแพ็กเกจ
-- โทเคนที่บันทึกไว้เก็บอยู่ในไฟล์ `vault.json` (สิทธิ์ `0600` และไม่ได้เข้ารหัส) ซึ่งอ่านได้เฉพาะผู้ใช้ของคุณ หรือกำหนด `AGY_SWAP_VAULT=keychain` เพื่อเก็บใน macOS Keychain, Windows Credential Manager หรือ Linux Secret Service แทน
-- `agy-swap` ทำงานในเครื่องและไม่มีการส่ง telemetry หรือข้อมูลการใช้งาน มีเพียงการเช็กเวอร์ชันล่าสุดวันละ 1 ครั้งแบบแคชเฉพาะคำสั่งที่ใช้งานต่อเนื่องหรือเครือข่าย (ส่งเฉพาะเลขเวอร์ชัน ระบบปฏิบัติการ สถาปัตยกรรม และช่องทางติดตั้ง ไม่ส่งบัญชีหรือรหัสเครื่อง) ซึ่งปิดได้ด้วย `AGY_SWAP_NO_UPDATE_CHECK=1` หรือ `DO_NOT_TRACK=1`
+- โทเคนที่บันทึกไว้เก็บใน `vault.json` (สิทธิ์ `0600` ไม่ได้เข้ารหัสบน Unix และเข้ารหัสด้วย DPAPI บน Windows) หรือกำหนด `AGY_SWAP_VAULT=keychain` เพื่อเก็บใน macOS Keychain, Windows Credential Manager หรือ Linux Secret Service แทน ส่วนสรุปส่งต่อของ auto-swap เก็บที่สิทธิ์ `0600` และตัดอีเมลกับรหัสเครื่องออกก่อนส่งต่อ
+- `agy-swap` ทำงานในเครื่องและไม่ส่ง telemetry หรือรายงานข้อผิดพลาด มีเพียงการเช็กเวอร์ชันล่าสุดวันละ 1 ครั้งแบบแคชผ่าน `/version.json` (ส่งเฉพาะเลขเวอร์ชัน ระบบปฏิบัติการ สถาปัตยกรรม และช่องทางติดตั้ง) ซึ่งปิดได้ด้วย `AGY_SWAP_NO_UPDATE_CHECK=1` หรือ `DO_NOT_TRACK=1`
 
 ดูรายละเอียดทั้งหมดใน [SECURITY.md](../../SECURITY.md) และ [docs/reference.md](../reference.md)

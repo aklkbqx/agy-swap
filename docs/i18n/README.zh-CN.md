@@ -1,19 +1,34 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
+  <img alt="agy/swap v3.0.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
+</picture>
+
 # agy-swap (简体中文)
 
 在终端直接切换 Google Antigravity 账号，无需打开浏览器退出再登录。
 
-实时查看 Gemini、Claude/GPT 与 Gemini 4 Argon 的 5 小时和每周配额，按 `Enter` 即可同步切换 `agy` CLI 与 Antigravity IDE（支持 macOS 和 Linux；Windows 仅切换 CLI）。
+实时查看 Gemini、Claude/GPT 与 Gemini 4 Argon 的 5 小时和每周配额，按 `Enter` 同步切换 `agy` CLI 与 Antigravity IDE（支持 macOS 和 Linux；Windows 仅切换 CLI），或启用受监管的 `auto-swap` 在配额耗尽前自动整理上下文并衔接下一个账号。
 
-[English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · **简体中文** · [한국어](README.ko.md) · [中文主页](https://agy-swap.aklkbqx.com/zh/) · [专题指南 (英文)](https://agy-swap.aklkbqx.com/guides/)
+[![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%C2%B7%20Linux%20%C2%B7%20Windows-1C2230?labelColor=0D1017&style=flat-square)](#安装方式)
+[![Website](https://img.shields.io/badge/Website-agy--swap.aklkbqx.com-2457C5?labelColor=0D1017&style=flat-square)](https://agy-swap.aklkbqx.com/zh/)
+
+[English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · **简体中文** · [한국어](README.ko.md) · [中文主页](https://agy-swap.aklkbqx.com/zh/) · [专题指南 (英文)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
 ![在 agy-swap 中切换账号](../assets/switch.gif)
 
-## 核心能力
+## 功能速览
 
-- 一次切换即可更新 `agy` CLI 与（macOS 和 Linux 上的）Antigravity IDE 及 Jetski 会话，无需打开浏览器。
-- 实时显示 `Gemini`、`Claude/GPT` 与 Pro 每周 `Gemini 4 Argon` 配额池的剩余容量、本地重置时间以及 `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 标签。
-- 会话守卫（`--sync-session`）可回收其他终端后台刷新的令牌回对应的 vault 记录，防止覆盖当前活跃账号。
-- 支持脚本轮换（`next --family claude`）、冷却期控制（`limit`）、目录绑定（`profile` / `bind`）、Starship/tmux/zsh `statusline`、AES-GCM 加密 `backup` 以及校验 SHA-512 的 `install-agy`。
+| 常见场景 | agy-swap 的处理方式 |
+| :--- | :--- |
+| 同步切换 CLI 与 IDE | 在 macOS 和 Linux 上原地更新 `agy` CLI、Antigravity IDE 及 Jetski（Windows 仅切换 CLI），具备文件锁、回滚保护与异步 IDE 重载 |
+| 开始长任务前检查配额 | 显示 `Gemini`、`Claude/GPT` 的 5 小时与每周额度及 Pro 每周 `Gemini 4 Argon` 池，附带本地重置倒计时与 `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 状态 |
+| 长会话触顶时自动续跑 | `agy-swap run --auto-swap` 在配额归零前对空闲会话做回合边界压缩，生成脱敏交接摘要并切到下一个可用账号继续任务 |
+| 多仓库与多终端并行 | 用 `profile` / `bind` 按目录绑定策略，用 `--sync-session` 防止后台刷新覆盖当前账号，并跨终端同步已切换的活跃账号 |
+| 保护主账号与本地凭证 | 通过 `account protect` 将主账号移出自动轮换，按账号隔离 HTTP 传输与本地 ID，遇到 `VERIFY` 或条款限制立即触发熔断停止 |
+| 脚本自动化与诊断 | 支持 `next --family claude`、`recommend`、Starship/tmux/zsh `statusline`、`doctor`、AES-GCM 加密 `backup` 以及 `--json` 输出 |
 
 ## 安装方式
 
@@ -40,33 +55,67 @@ go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
 ## 快速上手
 
 ```bash
-agy-swap install-agy   # 可选：安装官方 agy CLI
-agy-swap add           # 通过浏览器登录并保存 Google 账号
-agy-swap               # 打开终端界面，选中账号后按 Enter -> Switch
+agy-swap install-agy          # 可选：安装官方 agy CLI (SHA-512 校验)
+agy-swap add                  # 通过浏览器登录并保存 Google 账号
+agy-swap                      # 打开终端界面，查看配额后按 Enter 切换
+agy-swap run --auto-swap      # 可选：启用受监管的自动配额切换运行 agy
 ```
 
-## 常用命令
+## v3.0 重点更新
+
+- 全新重写的 112 列 Obsidian 终端控制台，整合多配额池仪表区与单行账号表格，支持窄窗口与 ASCII 回退、按 `L` 实时切换五种界面语言（EN/TH/JA/KO/ZH）以及默认空闲 `0fps` 与 `M` 动效开关。
+- 受监管 `auto-swap` 支持在 macOS 和 Linux 的交互会话中于回合边界（`turn-boundary`）提前压缩空闲上下文（若开始输入会立即中止，不清空输入内容），超时或 Windows 自动回退到响应式切换，并在 `~/.gemini/agy-swap/handoffs/` 生成 `0600` 权限的 48 KB 脱敏摘要加最高 192 KB 私有上下文。
+- 同账号临时错误恢复后自动使用 `--resume` 继续原会话；Pro/Ultra 付费账号支持按需开启跨账号 `--resume`，首轮失败时自动回退到已准备的脱敏摘要。
+- 强化账号安全与多终端稳定性：新增 `account protect`、遇到 `VERIFY` 或条款中断立即触发熔断、按账号隔离 HTTP 传输、异步 IDE hub 重载以及 `agy-swap sessions` / `auto-swap sessions`。
+
+## 交互控制台与自动切换
+
+![快捷键指南与命令面板](../assets/dashboard.gif)
+
+使用 `↑`/`↓` 或 `1`-`9` 选择，`Enter` 切换，`/` 搜索过滤，`r` 刷新配额，`L` 切换界面语言，`M` 开关动效，`Ctrl+K`（或 `:`）打开命令面板，`?` 查看全部快捷键，同时支持鼠标点击、滚轮和分隔线拖拽。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/autoswap-flow-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="../assets/autoswap-flow-light.svg" />
+  <img alt="受监管 auto-swap 交接流程与安全熔断机制" src="../assets/autoswap-flow-dark.svg" width="100%" />
+</picture>
+
+```bash
+agy-swap account protect me@gmail.com   # 将主账号排除在自动轮换之外
+agy-swap auto-swap enable               # 自动接管交互式 agy 运行 (临时关闭: AGY_SWAP_NO_AUTO=1)
+agy-swap run --auto-swap                # 显式以受监管模式运行 agy
+agy-swap auto-swap status               # 查看切换预算、套餐策略、冷却与熔断状态
+agy-swap auto-swap sessions             # 查看所有活跃的受监管终端会话
+```
+
+## 常用 CLI、配置与诊断
 
 ```bash
 agy-swap list                          # 查看已保存账号的状态和配额
+agy-swap recommend                     # 解释最安全的下一个推荐账号
 agy-swap switch 2                      # 按邮箱、别名或序号切换账号
 agy-swap next --family claude          # 刷新配额并轮换到下一个可用账号
+agy-swap profile list                  # 查看工作区账号配置
 agy-swap limits --refresh              # 查看 5 小时、每周与 Argon 配额窗口
 agy-swap limit set 1 6h --group claude # 设置或清除手动冷却时间
-agy-swap verify dev@company.com        # 打开 Google 账号验证页面 (TUI 中按 w)
 agy-swap statusline install            # 为 Starship、tmux 或 zsh 配置状态栏
-agy-swap doctor                        # 检查本地存储、凭证状态与网络连通性
+agy-swap doctor                        # 检查本地存储、封装脚本、IDE 同步与安全状态
+agy-swap verify dev@company.com        # 打开 Google 账号验证页面
 ```
 
 ![终端中的 CLI 命令](../assets/cli.gif)
 
-如果需要在 macOS 或 Linux 上同时运行两个使用不同 Google 账号的 `agy` CLI 终端，请为第二个终端设置独立的 `HOME`、`antigravity-keyring-unavailable` 标记以及 `AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1`，完整步骤见 [docs/reference.md](../reference.md#run-two-agy-cli-sessions-on-different-accounts-at-once)。
+![工作区配置与配额窗口](../assets/profiles.gif)
+
+![健康诊断与账号验证](../assets/doctor.gif)
+
+多终端独立 `HOME` 并行（`AGY_SWAP_SKIP_SYNC=1`）、IDE 重载模式及全部环境变量说明见 [docs/reference.md](../reference.md)。
 
 ## 安全与凭证存储
 
-- `agy-swap` 是面向官方 `agy` CLI 与 Antigravity IDE 的本地会话切换工具，不是第三方 API 路由或 OAuth 代理。提示词和模型推理从不经过 `agy-swap`，所有请求仍由官方客户端直接发出。
+- `agy-swap` 是面向官方 `agy` CLI 与 Antigravity IDE 的本地会话切换工具，不是 API 路由或 OAuth 代理。提示词和模型推理从不经过 `agy-swap`，所有请求仍由官方客户端直接发出。
 - Google 自身的多账号与计费规则仍然适用，因此无法承诺在多账号绕过限额时零风险。
-- 已保存的账号令牌默认存储在仅当前用户可读的 `vault.json` 文件（权限 `0600`，未加密）中；设置 `AGY_SWAP_VAULT=keychain` 可改为保存到 macOS Keychain、Windows 凭据管理器或 Linux Secret Service。
-- `agy-swap` 完全在本地运行，不发送任何使用遥测或崩溃报告。仅在交互界面及联网命令期间每 24 小时执行一次带缓存的新版本检查（`GET https://agy-swap.aklkbqx.com/version.json`，仅发送版本号、系统、架构和安装渠道），可通过 `AGY_SWAP_NO_UPDATE_CHECK=1` 或 `DO_NOT_TRACK=1` 关闭。
+- 已保存的账号令牌默认存储在仅当前用户可读的 `vault.json`（Unix 权限 `0600` 未加密，Windows 使用 DPAPI 加密）；设置 `AGY_SWAP_VAULT=keychain` 可改为保存到 macOS Keychain、Windows 凭据管理器或 Linux Secret Service。自动切换生成的交接摘要同样为 `0600` 权限，并已去除邮箱与本地标识。
+- `agy-swap` 完全在本地运行，不发送使用遥测或崩溃报告。仅在交互界面及联网命令期间每 24 小时执行一次带缓存的版本检查（`/version.json`，仅发送版本号、系统、架构和安装渠道），可通过 `AGY_SWAP_NO_UPDATE_CHECK=1` 或 `DO_NOT_TRACK=1` 关闭。
 
 详细说明见 [SECURITY.md](../../SECURITY.md) 与 [docs/reference.md](../reference.md)。

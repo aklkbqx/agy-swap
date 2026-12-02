@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 252" width="960" height="252" role="img" aria-labelledby="title desc">
+  <title id="title">How agy-swap supervised auto-swap works</title>
+  <desc id="desc">Four-step flow: live quota check hits threshold, idle turn-boundary pre-compact prepares a checkpoint, redacted 0600 handoff brief strips emails and IDs, and the session switches to the next ready account while VERIFY or ToS halts trip a fail-closed circuit breaker.</desc>
+  <style>
+    .frame { fill: #F5F7FB; stroke: #D7DFEC; stroke-width: 1; }
+    .card { fill: #FFFFFF; stroke: #D7DFEC; stroke-width: 1; }
+    .card-active { fill: #EEF4FF; stroke: #2457C5; stroke-width: 1; }
+    .brake-bar { fill: #FFFFFF; stroke: #D7DFEC; stroke-width: 1; }
+    .chip { fill: #EEF1F7; stroke: #D7DFEC; stroke-width: 1; }
+    .ink { fill: #0B1220; }
+    .muted { fill: #4A5568; }
+    .quiet { fill: #5A6578; }
+    .cobalt { fill: #2457C5; }
+    .cobalt-text { fill: #1D479F; }
+    .sage { fill: #3D6B54; }
+    .amber { fill: #7D6227; }
+    .coral { fill: #9A4A45; }
+    .rail { stroke: #C4CFE0; stroke-width: 1.5; fill: none; }
+    .meter-track { fill: #E2E7F0; }
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
+
+    .drain-bar { transform-box: fill-box; transform-origin: left center; animation: drain-quota 8s ease-in-out infinite; }
+    .compact-bar { transform-box: fill-box; transform-origin: left center; animation: compact-fill 8s ease-in-out infinite; }
+    .brief-line { animation: brief-scan 8s ease-in-out infinite; }
+    .resume-bar { transform-box: fill-box; transform-origin: left center; animation: resume-ready 8s ease-in-out infinite; }
+    .pulse-1 { animation: hop-1 8s linear infinite; }
+    .pulse-2 { animation: hop-2 8s linear infinite; }
+    .pulse-3 { animation: hop-3 8s linear infinite; }
+
+    @keyframes drain-quota {
+      0%, 10% { transform: scaleX(0.78); fill: #7D6227; }
+      24%, 92% { transform: scaleX(0.12); fill: #9A4A45; }
+      100% { transform: scaleX(0.78); fill: #7D6227; }
+    }
+    @keyframes compact-fill {
+      0%, 24% { transform: scaleX(0.32); opacity: 0.72; }
+      46%, 92% { transform: scaleX(1); opacity: 1; }
+      100% { transform: scaleX(0.32); opacity: 0.72; }
+    }
+    @keyframes brief-scan {
+      0%, 46% { opacity: 0.65; }
+      58%, 92% { opacity: 1; }
+      100% { opacity: 0.65; }
+    }
+    @keyframes resume-ready {
+      0%, 66% { transform: scaleX(0.38); opacity: 0.72; }
+      80%, 96% { transform: scaleX(0.92); opacity: 1; }
+      100% { transform: scaleX(0.38); opacity: 0.72; }
+    }
+    @keyframes hop-1 {
+      0%, 18% { opacity: 0; transform: translateX(0px); }
+      22% { opacity: 1; transform: translateX(0px); }
+      30% { opacity: 1; transform: translateX(26px); }
+      33%, 100% { opacity: 0; transform: translateX(26px); }
+    }
+    @keyframes hop-2 {
+      0%, 42% { opacity: 0; transform: translateX(0px); }
+      46% { opacity: 1; transform: translateX(0px); }
+      54% { opacity: 1; transform: translateX(26px); }
+      57%, 100% { opacity: 0; transform: translateX(26px); }
+    }
+    @keyframes hop-3 {
+      0%, 64% { opacity: 0; transform: translateX(0px); }
+      68% { opacity: 1; transform: translateX(0px); }
+      76% { opacity: 1; transform: translateX(26px); }
+      79%, 100% { opacity: 0; transform: translateX(26px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .drain-bar { animation: none !important; transform: scaleX(0.14) !important; fill: #9A4A45 !important; }
+      .compact-bar { animation: none !important; transform: scaleX(1) !important; opacity: 1 !important; }
+      .brief-line { animation: none !important; opacity: 1 !important; }
+      .resume-bar { animation: none !important; transform: scaleX(0.92) !important; opacity: 1 !important; }
+      .pulse-1, .pulse-2, .pulse-3 { animation: none !important; opacity: 0 !important; }
+    }
+  </style>
+
+  <rect class="frame" x="0.5" y="0.5" width="959" height="251" rx="12" />
+
+  <text class="mono cobalt-text" x="24" y="30" font-size="11.5" font-weight="500">agy-swap run --auto-swap</text>
+  <text class="mono quiet" x="936" y="30" font-size="11" text-anchor="end">macOS/Linux: turn-boundary pre-compact · Windows: reactive fallback</text>
+  <line x1="24" y1="42" x2="936" y2="42" stroke="#E2E7F0" stroke-width="1" />
+
+  <g transform="translate(0, 108)">
+    <line class="rail" x1="226" y1="0" x2="258" y2="0" />
+    <path d="M254 -4 L260 0 L254 4" fill="none" stroke="#2457C5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    <circle class="cobalt pulse-1" cx="228" cy="0" r="3" />
+
+    <line class="rail" x1="464" y1="0" x2="496" y2="0" />
+    <path d="M492 -4 L498 0 L492 4" fill="none" stroke="#2457C5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    <circle class="cobalt pulse-2" cx="466" cy="0" r="3" />
+
+    <line class="rail" x1="702" y1="0" x2="734" y2="0" />
+    <path d="M730 -4 L736 0 L730 4" fill="none" stroke="#2457C5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    <circle class="cobalt pulse-3" cx="704" cy="0" r="3" />
+  </g>
+
+  <g transform="translate(24, 56)">
+    <rect class="card" x="0" y="0" width="202" height="106" rx="8" />
+    <text class="mono quiet" x="14" y="21" font-size="10.5">01 · QUOTA LOW</text>
+    <text class="sans ink" x="14" y="42" font-size="13.5" font-weight="600">Account A drains</text>
+    <rect class="meter-track" x="14" y="54" width="174" height="6" rx="3" />
+    <rect class="drain-bar" x="14" y="54" width="174" height="6" rx="3" />
+    <text class="mono muted" x="14" y="77" font-size="10.5">Live local-hub check</text>
+    <text class="mono quiet" x="14" y="93" font-size="10.5">triggers pre_compact_pct</text>
+  </g>
+
+  <g transform="translate(262, 56)">
+    <rect class="card" x="0" y="0" width="202" height="106" rx="8" />
+    <text class="mono quiet" x="14" y="21" font-size="10.5">02 · PRE-COMPACT</text>
+    <text class="sans ink" x="14" y="42" font-size="13.5" font-weight="600">Clean turn boundary</text>
+    <rect class="meter-track" x="14" y="54" width="174" height="6" rx="3" />
+    <rect class="cobalt compact-bar" x="14" y="54" width="174" height="6" rx="3" />
+    <text class="mono muted" x="14" y="77" font-size="10.5">Compacts idle session</text>
+    <text class="mono quiet" x="14" y="93" font-size="10.5">aborts if you start typing</text>
+  </g>
+
+  <g transform="translate(500, 56)">
+    <rect class="card" x="0" y="0" width="202" height="106" rx="8" />
+    <text class="mono quiet" x="14" y="21" font-size="10.5">03 · TWO-TIER BRIEF</text>
+    <text class="sans ink" x="14" y="42" font-size="13.5" font-weight="600">Private 0600 handoff</text>
+    <g class="brief-line">
+      <rect class="cobalt" x="14" y="54" width="112" height="5" rx="2.5" />
+      <rect class="sage" x="132" y="54" width="56" height="5" rx="2.5" />
+    </g>
+    <text class="mono muted" x="14" y="77" font-size="10.5">48 KB brief + 192 KB ctx</text>
+    <text class="mono quiet" x="14" y="93" font-size="10.5">emails &amp; local IDs stripped</text>
+  </g>
+
+  <g transform="translate(738, 56)">
+    <rect class="card-active" x="0" y="0" width="198" height="106" rx="8" />
+    <circle class="cobalt" cx="18" cy="17.5" r="3" />
+    <text class="mono cobalt-text" x="27" y="21" font-size="10.5">04 · ACTIVE HANDOFF</text>
+    <text class="sans ink" x="14" y="42" font-size="13.5" font-weight="600">Account B continues</text>
+    <rect class="meter-track" x="14" y="54" width="170" height="6" rx="3" />
+    <rect class="sage resume-bar" x="14" y="54" width="170" height="6" rx="3" />
+    <text class="mono muted" x="14" y="77" font-size="10.5">Next ready account (92%)</text>
+    <text class="mono quiet" x="14" y="93" font-size="10.5">active /model preserved</text>
+  </g>
+
+  <g transform="translate(24, 180)">
+    <rect class="brake-bar" x="0" y="0" width="912" height="52" rx="8" />
+    <circle class="coral" cx="18" cy="26" r="3.5" />
+    <text class="sans ink" x="30" y="22" font-size="12.5" font-weight="600">Fail-closed safety brakes</text>
+    <text class="mono muted" x="30" y="38" font-size="10.5">VERIFY or ToS halt opens the circuit breaker and stops rotation.</text>
+
+    <g transform="translate(566, 14)">
+      <rect class="chip" x="0" y="0" width="106" height="24" rx="4" />
+      <text class="mono quiet" x="53" y="15.5" font-size="10.5" text-anchor="middle">account protect</text>
+
+      <rect class="chip" x="114" y="0" width="98" height="24" rx="4" />
+      <text class="mono quiet" x="163" y="15.5" font-size="10.5" text-anchor="middle">429 cooldown</text>
+
+      <rect class="chip" x="220" y="0" width="112" height="24" rx="4" />
+      <text class="mono quiet" x="276" y="15.5" font-size="10.5" text-anchor="middle">hourly/daily cap</text>
+    </g>
+  </g>
+</svg>
