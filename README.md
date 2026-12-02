@@ -160,7 +160,7 @@ For IDE reload modes (`hub-restart`, `app-restart`, `manual`, `rpc-fast`), paral
 
 - `agy-swap` is a local session switcher, not an API router or OAuth proxy. Prompts and model inference never pass through `agy-swap`; every request still runs through the official `agy` CLI or Antigravity IDE.
 - Switching updates local session files (`~/.gemini` and your OS keychain mirror) and reads quota from Google's endpoint. Google's own multi-account, billing, and acceptable-use rules still apply, so `agy-swap` cannot promise zero account risk.
-- Saved tokens live in `vault.json` (`0600`, unencrypted on Unix; DPAPI-encrypted on Windows). Set `AGY_SWAP_VAULT=keychain` to store them in macOS Keychain, Windows Credential Manager, or Linux Secret Service instead. Private handoff briefs and staged artifacts use `0600` permissions and redact consumer emails and local identifiers.
+- Saved tokens live in `vault.json` (`0600`, not encrypted on Unix; DPAPI-encrypted on Windows). Set `AGY_SWAP_VAULT=keychain` to store them in macOS Keychain, Windows Credential Manager, or Linux Secret Service instead. Private handoff briefs and staged artifacts use `0600` permissions and redact consumer emails and local identifiers.
 - `agy-swap` collects no usage telemetry and sends no crash reports. Eligible interactive and networked commands run a cached daily `/version.json` check (sending only tool version, OS, architecture, and install channel); disable it with `AGY_SWAP_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1`.
 
 Full security details, network endpoints, and vulnerability reporting live in [SECURITY.md](SECURITY.md) and [agy-swap.aklkbqx.com/security/](https://agy-swap.aklkbqx.com/security/).

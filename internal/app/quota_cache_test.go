@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,8 +82,8 @@ func TestLoadQuotaCacheFailOpenOnMissingEmptyAndCorrupt(t *testing.T) {
 		t.Fatalf("missing file: cache=%+v err=%v", cache, err)
 	}
 
-	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err != nil {
-		t.Fatal(err)
+	if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0o700); mkErr != nil {
+		t.Fatal(mkErr)
 	}
 	for name, content := range map[string]string{
 		"0-byte":       "",
@@ -91,8 +92,8 @@ func TestLoadQuotaCacheFailOpenOnMissingEmptyAndCorrupt(t *testing.T) {
 		"wrong-schema": `{"schema":999,"accounts":{"a@example.com":{}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := os.WriteFile(cachePath, []byte(content), 0o600); err != nil {
-				t.Fatal(err)
+			if writeErr := os.WriteFile(cachePath, []byte(content), 0o600); writeErr != nil {
+				t.Fatal(writeErr)
 			}
 			got, loadErr := s.LoadQuotaCache()
 			if loadErr != nil || got == nil || len(got.Accounts) != 0 {
@@ -116,8 +117,8 @@ func TestLoadQuotaCacheFailOpenOnMissingEmptyAndCorrupt(t *testing.T) {
 		},
 	}
 	raw, _ := json.Marshal(partial)
-	if err := os.WriteFile(cachePath, raw, 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(cachePath, raw, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	got, err := s.LoadQuotaCache()
 	if err != nil {
@@ -355,13 +356,13 @@ func TestStoreSaveSplitsColdAndHotAndLoadHydratesTransparently(t *testing.T) {
 
 	// Write a newer snapshot (t2 > log observed_at) ONLY to quota-cache.json.
 	// Store.Load(false) must hydrate t2 AND clear superseded source="log" limit!
-	if err := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
+	if saveErr := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
 		"alpha@example.com": {
 			Snapshot:    makeTestQuotaSnapshot(t2, 0.85, nil),
 			HasSnapshot: true,
 		},
-	}); err != nil {
-		t.Fatalf("SaveQuotaCache t2 failed: %v", err)
+	}); saveErr != nil {
+		t.Fatalf("SaveQuotaCache t2 failed: %v", saveErr)
 	}
 
 	loaded2, err := s.Load(false)
@@ -441,8 +442,8 @@ func TestStoreSaveHonorsIntentionalRewindWithoutClobberingConcurrentPeer(t *test
 		t.Fatal(err)
 	}
 	loaded.ByEmail["a@example.com"]["quota_snapshot"] = makeTestQuotaSnapshot(t1, 0.10, nil)
-	if err := s.Save(loaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(loaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	reloaded, err := s.Load(false)
 	if err != nil {
@@ -453,14 +454,14 @@ func TestStoreSaveHonorsIntentionalRewindWithoutClobberingConcurrentPeer(t *test
 	}
 
 	// Case 2: Concurrent peer writes newer t3 via SaveQuotaCache while cold caller only renames account -> t3 MUST survive.
-	if err := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
+	if saveErr := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
 		"a@example.com": {Snapshot: makeTestQuotaSnapshot(t3, 0.90, nil), HasSnapshot: true},
-	}); err != nil {
-		t.Fatal(err)
+	}); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	reloaded.ByEmail["a@example.com"]["name"] = "A Renamed"
-	if err := s.Save(reloaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(reloaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	final, err := s.Load(false)
 	if err != nil {
@@ -480,14 +481,14 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 	t1 := time.Date(2026, 5, 10, 10, 0, 0, 0, time.UTC)
 
 	// Saving an empty store when quota-cache.json does not exist must not create one.
-	if err := s.Save(NewAccounts()); err != nil {
-		t.Fatalf("empty Store.Save failed: %v", err)
+	accounts := NewAccounts()
+	if saveErr := s.Save(accounts); saveErr != nil {
+		t.Fatalf("empty Store.Save failed: %v", saveErr)
 	}
-	if _, err := os.Stat(s.QuotaCachePath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected no quota-cache.json for empty store, stat err=%v", err)
+	if _, statErr := os.Stat(s.QuotaCachePath()); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no quota-cache.json for empty store, stat err=%v", statErr)
 	}
 
-	accounts := NewAccounts()
 	accounts.Set("keep@example.com", Account{
 		"email":          "keep@example.com",
 		"name":           "Keep",
@@ -499,8 +500,8 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 		"quota_snapshot": makeTestQuotaSnapshot(t1, 0.10, nil),
 		"backoff_until":  isoTime(t1.Add(30 * time.Minute)),
 	})
-	if err := s.Save(accounts); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(accounts); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 
 	// Delete drop@example.com and save -> quota-cache.json must prune drop@example.com.
@@ -509,8 +510,8 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded.Delete("drop@example.com")
-	if err := s.Save(loaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(loaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	cache, err := s.LoadQuotaCache()
 	if err != nil {
@@ -529,8 +530,8 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded2.Set("drop@example.com", Account{"email": "drop@example.com", "name": "Drop Fresh"})
-	if err := s.Save(loaded2); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(loaded2); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	reloaded, err := s.Load(false)
 	if err != nil {
@@ -544,8 +545,8 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 	// Deleting all remaining accounts empties quota-cache.json.
 	reloaded.Delete("keep@example.com")
 	reloaded.Delete("drop@example.com")
-	if err := s.Save(reloaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(reloaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	emptyCache, err := s.LoadQuotaCache()
 	if err != nil {

@@ -263,7 +263,7 @@ func (v *fileAccountVault) Get(_ context.Context, ref string) (string, bool) {
 	if !ok || val == "" {
 		return "", false
 	}
-	if plain, ok := v.cachedPlain[ref]; ok && plain != "" {
+	if plain, cached := v.cachedPlain[ref]; cached && plain != "" {
 		return plain, true
 	}
 	plain, ok := v.unprotectValue(val)

@@ -748,9 +748,7 @@ func TestQuotaRefreshStreamsAccountsProgressivelyAndSkipsCancelledSave(t *testin
 	beforeAccFP := StatFingerprint(f.a.paths.Accounts)
 	coord.invalidate()
 	close(releaseSlow)
-	select {
-	case <-time.After(80 * time.Millisecond):
-	}
+	<-time.After(80 * time.Millisecond)
 
 	if !beforeAccFP.Equal(StatFingerprint(f.a.paths.Accounts)) {
 		t.Fatal("cancelled refresh unexpectedly rewrote cold accounts.json")

@@ -30,8 +30,8 @@ func TestAtomicWriteFileSyncOnly(t *testing.T) {
 		}
 	}
 
-	if err := AtomicWriteFileSyncOnly(target, []byte(`{"schema":1,"accounts":{}}`), 0o600); err != nil {
-		t.Fatalf("replace AtomicWriteFileSyncOnly failed: %v", err)
+	if writeErr := AtomicWriteFileSyncOnly(target, []byte(`{"schema":1,"accounts":{}}`), 0o600); writeErr != nil {
+		t.Fatalf("replace AtomicWriteFileSyncOnly failed: %v", writeErr)
 	}
 	got, err = os.ReadFile(target)
 	if err != nil || string(got) != `{"schema":1,"accounts":{}}` {
@@ -67,8 +67,8 @@ func TestTryAcquireFileLockReturnsErrLockBusy(t *testing.T) {
 		t.Fatalf("expected ErrLockBusy, got %v", err)
 	}
 
-	if err := lock1.Close(); err != nil {
-		t.Fatalf("close lock1 failed: %v", err)
+	if closeErr := lock1.Close(); closeErr != nil {
+		t.Fatalf("close lock1 failed: %v", closeErr)
 	}
 	lock3, err := TryAcquireFileLock(lockPath)
 	if err != nil {

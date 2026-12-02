@@ -20,12 +20,8 @@ func (r *stdinRelay) close() {}
 
 func (r *stdinRelay) waitParked(time.Duration) {}
 
-// startPTYChild is not available on Windows; supervised runs keep the shared
-// console and reactive clean-summary recovery only.
-func startPTYChild(cmd *exec.Cmd, stdin *os.File, out io.Writer) (*ptyBridge, *managedChildHandle, error) {
-	return startPTYChildWithRelay(cmd, stdin, out, nil)
-}
-
+// startPTYChildWithRelay is not available on Windows; supervised runs keep the
+// shared console and reactive clean-summary recovery only.
 func startPTYChildWithRelay(_ *exec.Cmd, _ *os.File, _ io.Writer, _ *stdinRelay) (*ptyBridge, *managedChildHandle, error) {
 	return nil, nil, errPTYUnsupported
 }

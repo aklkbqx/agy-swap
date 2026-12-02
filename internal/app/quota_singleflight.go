@@ -158,8 +158,7 @@ func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 	norm := normalizeEmail(email)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	switch {
-	case err == nil:
+	if err == nil {
 		had := false
 		if _, ok := q.backoffs[email]; ok {
 			delete(q.backoffs, email)
@@ -176,29 +175,28 @@ func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 			}
 		}
 		return time.Time{}, had
-	default:
-		ra, hasRA := retryAfterDuration(err)
-		if !backsOff(err) && (!hasRA || ra <= 0) {
-			return time.Time{}, false
-		}
-		if q.backoffs == nil {
-			q.backoffs = map[string]*quotaBackoffState{}
-		}
-		key := norm
-		if key == "" {
-			key = email
-		}
-		state, ok := q.backoffs[key]
-		if !ok {
-			state = &quotaBackoffState{}
-			q.backoffs[key] = state
-		}
-		state.until = state.backoff.failWithRetryAfter(q.clock(), ra, rand.Float64)
-		if q.persistedBackoffs != nil && norm != "" {
-			q.persistedBackoffs[norm] = state.until
-		}
-		return state.until, true
 	}
+	ra, hasRA := retryAfterDuration(err)
+	if !backsOff(err) && (!hasRA || ra <= 0) {
+		return time.Time{}, false
+	}
+	if q.backoffs == nil {
+		q.backoffs = map[string]*quotaBackoffState{}
+	}
+	key := norm
+	if key == "" {
+		key = email
+	}
+	state, ok := q.backoffs[key]
+	if !ok {
+		state = &quotaBackoffState{}
+		q.backoffs[key] = state
+	}
+	state.until = state.backoff.failWithRetryAfter(q.clock(), ra, rand.Float64)
+	if q.persistedBackoffs != nil && norm != "" {
+		q.persistedBackoffs[norm] = state.until
+	}
+	return state.until, true
 }
 
 func accountBackoffUntil(account Account) time.Time {

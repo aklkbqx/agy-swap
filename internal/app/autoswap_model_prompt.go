@@ -216,10 +216,6 @@ func defaultModelMismatchChoice(hasWait bool) modelMismatchChoice {
 
 const mismatchCatalogFreshSkipWindow = 5 * time.Minute
 
-func (a *Application) refreshModelCatalogsForMismatch(ctx context.Context, excludeEmail string) {
-	_ = a.refreshModelCatalogsForMismatchFor(ctx, excludeEmail, "")
-}
-
 func (a *Application) refreshModelCatalogsForMismatchFor(ctx context.Context, excludeEmail, requiredModel string) int {
 	if a.quota == nil || a.store == nil {
 		return 0

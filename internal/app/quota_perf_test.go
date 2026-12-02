@@ -128,8 +128,8 @@ func TestQuotaGeminiAbsentFromModelsAndStrictlyGatedH2Mux(t *testing.T) {
 	}
 	beforeModels := modelCalls.Load()
 	// Next fetch within 6h with fresh catalog must fire summary alone (c=1).
-	if _, err := qs.Fetch(context.Background(), acc); err != nil {
-		t.Fatalf("cached-absent Fetch failed: %v", err)
+	if _, fetchErr := qs.Fetch(context.Background(), acc); fetchErr != nil {
+		t.Fatalf("cached-absent Fetch failed: %v", fetchErr)
 	}
 	if modelCalls.Load() != beforeModels {
 		t.Fatalf("expected 0 fetchAvailableModels calls while gemini_absent_in_models & catalog fresh, got +%d", modelCalls.Load()-beforeModels)
@@ -474,9 +474,7 @@ func TestQuotaHotCacheOnlyBatchedVaultAndSingleflight(t *testing.T) {
 		_ = qsB.RefreshEmails(context.Background(), accs2, []string{"a@example.invalid"})
 	}()
 	<-waiterStarted
-	select {
-	case <-time.After(60 * time.Millisecond):
-	}
+	<-time.After(60 * time.Millisecond)
 	close(releaseSummary)
 	wg.Wait()
 	delaySummary.Store(false)
@@ -1064,9 +1062,7 @@ func TestQuotaMultiAccountSingleflightFlushesBeforeRelease(t *testing.T) {
 		defer close(peerDone)
 		_ = qsPeer.RefreshEmails(context.Background(), accsPeer, []string{"a@example.invalid"})
 	}()
-	select {
-	case <-time.After(60 * time.Millisecond):
-	}
+	<-time.After(60 * time.Millisecond)
 	close(releaseA)
 	select {
 	case <-peerDone:

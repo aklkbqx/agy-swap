@@ -110,9 +110,10 @@ func parseStatuslineQuotaBucketKey(key string, resetAt, now time.Time) (groupID,
 		bucketID = groupID + "-" + window
 	}
 	bucketName = window
-	if window == "weekly" {
+	switch window {
+	case "weekly":
 		bucketName = "Weekly"
-	} else if window == "5h" {
+	case "5h":
 		bucketName = "5-Hour"
 	}
 	return groupID, groupName, bucketID, bucketName, window, true

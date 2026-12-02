@@ -182,23 +182,33 @@ func (q *QuotaService) fetchCloudOrHub(ctx context.Context, account Account, all
 	return snap, false, err
 }
 
-func (q *QuotaService) fetchSummaryAndMaybeModels(ctx context.Context, access, authMethod, project string, multiplex bool) (summary map[string]any, summaryErr error, models map[string]any, modelsErr error, modelsLoaded bool) {
+type quotaSummaryAndModels struct {
+	summary      map[string]any
+	summaryErr   error
+	models       map[string]any
+	modelsErr    error
+	modelsLoaded bool
+}
+
+func (q *QuotaService) fetchSummaryAndMaybeModels(ctx context.Context, access, authMethod, project string, multiplex bool) quotaSummaryAndModels {
+	var res quotaSummaryAndModels
 	if !multiplex {
-		summary, summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
-		return summary, summaryErr, nil, nil, false
+		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
+		return res
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		summary, summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
+		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
 	}()
 	go func() {
 		defer wg.Done()
-		models, modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": project})
+		res.models, res.modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": project})
 	}()
 	wg.Wait()
-	return summary, summaryErr, models, modelsErr, true
+	res.modelsLoaded = true
+	return res
 }
 
 func (q *QuotaService) resolveGeminiGroup(account Account, groups []any, notes []string, now time.Time, forceModels, tierChanged, modelsLoaded bool, loadModels func() (map[string]any, error)) ([]any, []string) {
@@ -247,7 +257,9 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		delete(account, "gemini_from_models")
 	}
 	preProvenModels := forceModels || !modelCatalogFresh(account, now) || q.diagnostics != nil || (!tierChanged && cachedGeminiFromModelsValid(account, now))
-	summary, err, models, modelsErr, modelsLoaded := q.fetchSummaryAndMaybeModels(ctx, access, authMethod, memo.project, remembered && preProvenModels)
+	fetched := q.fetchSummaryAndMaybeModels(ctx, access, authMethod, memo.project, remembered && preProvenModels)
+	summary, err := fetched.summary, fetched.summaryErr
+	models, modelsErr, modelsLoaded := fetched.models, fetched.modelsErr, fetched.modelsLoaded
 	if err != nil {
 		if shouldForgetProject(err) {
 			q.forgetProject(account, email)

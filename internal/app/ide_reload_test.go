@@ -37,8 +37,8 @@ func setupFakeLocalHub(t *testing.T, handler http.HandlerFunc) (home string, ser
 
 	home = t.TempDir()
 	daemonDir := filepath.Join(home, ".gemini", "antigravity", "daemon")
-	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
-		t.Fatal(err)
+	if mkErr := os.MkdirAll(daemonDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
 	}
 	raw, err := json.Marshal(map[string]any{
 		"pid":       os.Getpid(),

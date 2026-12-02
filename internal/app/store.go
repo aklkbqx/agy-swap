@@ -142,10 +142,7 @@ func (s *Store) saveUnlocked(accounts *Accounts) error {
 	}
 	accounts.Revision = stat.ModTime().UnixNano()
 	accounts.revisionHash = contentRevision(payload)
-	if cacheErr := s.syncQuotaCacheFromSave(accounts); cacheErr != nil {
-		return cacheErr
-	}
-	return nil
+	return s.syncQuotaCacheFromSave(accounts)
 }
 
 func validateAccounts(accounts *Accounts) error {
