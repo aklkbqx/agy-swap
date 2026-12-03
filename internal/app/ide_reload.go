@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/config"
+	"github.com/aklkbqx/agy-swap/v3/internal/config"
 )
 
 // ideHubDescriptor describes a live local `agy --hub` server discovered from

@@ -10,12 +10,12 @@ Requirements: Go 1.27.4 or later (with the default `GOTOOLCHAIN=auto`, an older 
 
 ```bash
 # Install directly from module source
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.0.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.0.1 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 

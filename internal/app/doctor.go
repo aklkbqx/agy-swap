@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/config"
+	"github.com/aklkbqx/agy-swap/v3/internal/config"
 )
 
 const maxDoctorWorktreeScan = 64

@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.0.1
+
+### Changes
+
+- Move the Go module path to `github.com/aklkbqx/agy-swap/v3` so Go 3.x releases stamp clean module provenance and `go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest` resolves `v3.x` builds directly.
+- Derive the Go module major-version suffix dynamically during source-build fallback updates in `agy-swap update`.
+- Website update: update Go source install commands, release metadata, and localized documentation to `v3.0.1` and `/v3`.
+
 ## 3.0.0
 
 ### Changes

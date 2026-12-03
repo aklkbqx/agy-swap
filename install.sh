@@ -2,7 +2,7 @@
 # Install the native agy-swap binary. No Python runtime is required.
 set -euo pipefail
 
-VERSION="${AGY_SWAP_VERSION:-3.0.0}"
+VERSION="${AGY_SWAP_VERSION:-3.0.1}"
 VERSION="${VERSION#v}"
 TARGET_DIR="${AGY_SWAP_TARGET_DIR:-${HOME}/.local/bin}"
 TARGET_FILE="${TARGET_DIR}/agy-swap"
@@ -139,7 +139,7 @@ if ! download_file "${RELEASE_BASE}/checksums.txt" "${tmp_dir}/checksums.txt" ||
   printf "  1) Supply your corporate Root CA bundle or a release mirror:\n" >&2
   printf "     %bAGY_SWAP_CA_BUNDLE=/path/to/ca.pem AGY_SWAP_RELEASE_MIRROR=https://... bash install.sh%b\n" "$BOLD" "$NC" >&2
   printf "  2) Or compile directly with Go (bypasses GitHub releases):\n" >&2
-  printf "     %bgo install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest%b\n\n" "$BOLD" "$NC" >&2
+  printf "     %bgo install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest%b\n\n" "$BOLD" "$NC" >&2
   exit 1
 fi
 

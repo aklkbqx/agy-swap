@@ -1,4 +1,4 @@
-module github.com/aklkbqx/agy-swap/v2
+module github.com/aklkbqx/agy-swap/v3
 
 go 1.27.4
 

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/daemon/providers"
+	"github.com/aklkbqx/agy-swap/v3/internal/daemon/providers"
 )
 
 // HCForeground models the `foreground` process descriptor returned by `hc get <addr> --json`.

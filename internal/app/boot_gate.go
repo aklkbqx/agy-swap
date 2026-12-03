@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/store"
+	"github.com/aklkbqx/agy-swap/v3/internal/store"
 )
 
 const (

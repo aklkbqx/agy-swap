@@ -284,7 +284,7 @@ func TestTieredCrossAccountCleanHandoffWritesTier2ContextAndRedactsEmails(t *tes
 	// 0-user-turn transcript (only assistant/tool/command output) to verify FallbackPrompt + Tier-2 context bundle.
 	writeTranscriptFixture(t, a.paths.Home, convID, "transcript_full.jsonl", []string{
 		`{"type":"PLANNER_RESPONSE","content":"Checked account owner@example.com and a@example.invalid; running tests now.","tool_calls":[{"id":"call-1","name":"run_command","args":{"CommandLine":"go test ./internal/app"}}]}`,
-		`{"type":"GENERIC","tool_call_id":"call-1","output":"Command exited with code 1\n--- FAIL: TestAlpha (owner@example.com)\nFAIL\tgithub.com/aklkbqx/agy-swap/v2/internal/app"}`,
+		`{"type":"GENERIC","tool_call_id":"call-1","output":"Command exited with code 1\n--- FAIL: TestAlpha (owner@example.com)\nFAIL\tgithub.com/aklkbqx/agy-swap/v3/internal/app"}`,
 	})
 	a.recordConversationOwner(convID, "a@example.invalid", now)
 

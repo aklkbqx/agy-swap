@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.0.0' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.0.1' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -111,7 +111,7 @@ try {
   Write-Host "`nError during installation: $_" -ForegroundColor Red
   Write-Host "If you are behind a corporate proxy or VPN with custom SSL inspection, try:" -ForegroundColor Yellow
   Write-Host "  `$env:AGY_SWAP_INSECURE='1'; irm https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 | iex" -ForegroundColor Gray
-  Write-Host "  or compile via Go: go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest" -ForegroundColor Gray
+  Write-Host "  or compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
   exit 1
 } finally {
   if ($overrodeCertCallback) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCallback }

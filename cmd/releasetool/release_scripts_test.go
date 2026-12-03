@@ -520,7 +520,7 @@ gh)
 go)
   case "$1" in
   env) case "$2" in GOHOSTOS) echo darwin;; GOHOSTARCH) echo arm64;; esac;;
-  list) echo "github.com/aklkbqx/agy-swap/v2 v$STUB_PROXY_VERSION";;
+  list) echo "github.com/aklkbqx/agy-swap/v3 v$STUB_PROXY_VERSION";;
   install) printf '#!/bin/sh\necho "agy-swap v%s-dev"\n' "$STUB_PROXY_VERSION" > "$GOBIN/agy-swap"; chmod +x "$GOBIN/agy-swap";;
   version) echo "$3: $STUB_PROXY_GO";;
   run) [ "$STUB_BUILDS_OK" = 1 ];;
@@ -545,7 +545,7 @@ func runReleaseEvidence(t *testing.T, extra ...string) (string, error) {
 			t.Fatal(err)
 		}
 	}
-	writeTestFile(t, filepath.Join(root, "go.mod"), "module github.com/aklkbqx/agy-swap/v2\n\ngo 1.27.2\n")
+	writeTestFile(t, filepath.Join(root, "go.mod"), "module github.com/aklkbqx/agy-swap/v3\n\ngo 1.27.2\n")
 	writeTestFile(t, filepath.Join(root, "dist", "release", "agy-swap_v2.0.0_darwin_arm64"), "asset")
 	for _, name := range []string{"gh", "go", "curl", "brew", "docker", "git"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(evidenceStubs), 0o755); err != nil {

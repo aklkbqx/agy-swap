@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/app"
+	"github.com/aklkbqx/agy-swap/v3/internal/app"
 )
 
-var version = "3.0.0"
+var version = "3.0.1"
 
 func main() {
 	home, err := os.UserHomeDir()

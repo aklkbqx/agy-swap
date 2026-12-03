@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.0: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.0.1: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap
@@ -47,7 +47,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 
 ```bash
 # Build from source (Go 1.27.4+)
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 
 Behind a corporate TLS proxy or internal mirror? See [docs/reference.md](docs/reference.md#install-and-restricted-networks) or the [install page](https://agy-swap.aklkbqx.com/install.html).

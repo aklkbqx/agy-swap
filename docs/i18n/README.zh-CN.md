@@ -47,7 +47,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 
 ```bash
 # 从源码安装 (Go 1.27.4+)
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 
 企业 TLS 检查代理与内部镜像配置见 [中文安装指南](https://agy-swap.aklkbqx.com/zh/install.html) 和 [docs/reference.md](../reference.md#install-and-restricted-networks)。

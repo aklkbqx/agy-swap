@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/client"
+	"github.com/aklkbqx/agy-swap/v3/internal/client"
 )
 
 type releaseAsset struct {
@@ -824,7 +824,15 @@ func (a *Application) tryGoToolchainFallback(ctx context.Context, latest, curren
 	buildCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 
-	pkg := "github.com/" + githubRepo + "/v2/cmd/agy-swap@v" + latest
+	moduleSuffix := "/v3"
+	if major := strings.SplitN(strings.TrimPrefix(latest, "v"), ".", 2)[0]; major != "" {
+		if major == "0" || major == "1" {
+			moduleSuffix = ""
+		} else {
+			moduleSuffix = "/v" + major
+		}
+	}
+	pkg := "github.com/" + githubRepo + moduleSuffix + "/cmd/agy-swap@v" + latest
 	cmd := exec.CommandContext(buildCtx, goBin, "install", "-trimpath", "-ldflags", goFallbackLdflags(latest), pkg)
 	cmd.Env = append(os.Environ(), "GOBIN="+tmpDir)
 	if runtime.GOOS == "darwin" {

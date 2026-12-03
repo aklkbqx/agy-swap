@@ -93,7 +93,7 @@ func newFakeSite(t *testing.T) (*fakeSite, *httptest.Server) {
 		"install.html":        "<h1>Install</h1>",
 		"robots.txt":          "User-agent: *\n",
 		"sitemap.xml":         "<lastmod>2026-10-12</lastmod>",
-		"llms.txt":            "go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest\n",
+		"llms.txt":            "go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest\n",
 		"version.json":        "{\"version\":\"2.0.0\"}\n",
 		"404.html":            "<title>Page not found</title>",
 		"assets/main-abc.js":  "console.log(1)",

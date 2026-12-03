@@ -47,7 +47,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 
 ```bash
 # 소스에서 설치 (Go 1.27.4+)
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 
 사내 TLS 프록시 및 미러 설정은 [한국어 설치 안내](https://agy-swap.aklkbqx.com/ko/install.html)와 [docs/reference.md](../reference.md#install-and-restricted-networks)를 참고하세요.

@@ -47,7 +47,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 
 ```bash
 # ติดตั้งจากซอร์สโค้ด (Go 1.27.4+)
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 
 ดูวิธีติดตั้งหลังพร็อกซีองค์กรได้ที่ [คู่มือติดตั้งภาษาไทย](https://agy-swap.aklkbqx.com/th/install.html) และ [docs/reference.md](../reference.md#install-and-restricted-networks)

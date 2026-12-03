@@ -47,7 +47,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 
 ```bash
 # ソースからインストール (Go 1.27.4+)
-go install github.com/aklkbqx/agy-swap/v2/cmd/agy-swap@latest
+go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 
 企業プロキシやミラー設定の詳細は [インストール手順](https://agy-swap.aklkbqx.com/ja/install.html) と [docs/reference.md](../reference.md#install-and-restricted-networks) を参照してください。

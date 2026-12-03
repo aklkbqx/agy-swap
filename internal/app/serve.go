@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/daemon"
-	"github.com/aklkbqx/agy-swap/v2/internal/daemon/providers"
+	"github.com/aklkbqx/agy-swap/v3/internal/daemon"
+	"github.com/aklkbqx/agy-swap/v3/internal/daemon/providers"
 )
 
 type serveOptions struct {

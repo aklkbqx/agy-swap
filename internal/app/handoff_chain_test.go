@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/config"
+	"github.com/aklkbqx/agy-swap/v3/internal/config"
 )
 
 func TestPostCompactActiveWorkNoStall(t *testing.T) {

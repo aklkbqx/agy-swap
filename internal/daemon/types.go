@@ -3,7 +3,7 @@ package daemon
 import (
 	"context"
 
-	"github.com/aklkbqx/agy-swap/v2/internal/daemon/providers"
+	"github.com/aklkbqx/agy-swap/v3/internal/daemon/providers"
 )
 
 const (

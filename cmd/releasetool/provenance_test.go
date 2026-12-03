@@ -67,7 +67,7 @@ func TestRepositoryReleaseFloor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if module != "github.com/aklkbqx/agy-swap/v2" {
+	if module != "github.com/aklkbqx/agy-swap/v3" {
 		t.Fatalf("module path %q cannot resolve v2 tags with go install", module)
 	}
 	if version.Compare(toolchain, "go1.27.4") < 0 {
@@ -140,7 +140,7 @@ func TestCheckBuildInfo(t *testing.T) {
 	stamped := func(goVersion, path, mainVersion string) *debug.BuildInfo {
 		return &debug.BuildInfo{GoVersion: goVersion, Main: debug.Module{Path: path, Version: mainVersion}}
 	}
-	module := "github.com/aklkbqx/agy-swap/v2"
+	module := "github.com/aklkbqx/agy-swap/v3"
 	if err := checkBuildInfo(stamped("go1.27.2", module, "v2.11.5"), module, "2.11.5", "go1.27.2"); err != nil {
 		t.Fatalf("release build rejected: %v", err)
 	}
