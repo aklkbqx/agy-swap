@@ -250,7 +250,7 @@ env:GOHOSTOS) echo darwin;;
 env:GOHOSTARCH) echo arm64;;
 build:*)
   while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then shift; printf '#!/bin/sh\necho "agy-swap v2.0.0 (test)"\n' > "$1"; chmod +x "$1"; break; fi
+    if [ "$1" = -o ]; then shift; printf '#!/bin/sh\necho "${GO_STUB_VERSION_OUTPUT:-agy-swap v2.0.0}"\n' > "$1"; chmod +x "$1"; break; fi
     shift
   done;;
 run:./cmd/releasetool)
@@ -266,7 +266,7 @@ esac
 	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "test", f.dist)
+	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "release-v2.0.0", f.dist)
 	cmd.Dir = "../.."
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "HOMEBREW_TAP_DIR="+f.tap, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -285,7 +285,7 @@ env:GOHOSTOS) echo darwin;;
 env:GOHOSTARCH) echo arm64;;
 build:*)
   while [ "$#" -gt 0 ]; do
-    if [ "$1" = -o ]; then shift; printf '#!/bin/sh\necho "agy-swap v2.0.0 (test)"\n' > "$1"; chmod +x "$1"; break; fi
+    if [ "$1" = -o ]; then shift; printf '#!/bin/sh\necho "${GO_STUB_VERSION_OUTPUT:-agy-swap v2.0.0}"\n' > "$1"; chmod +x "$1"; break; fi
     shift
   done;;
 run:./cmd/releasetool)
@@ -311,7 +311,7 @@ func runRecordedReleaseBuild(t *testing.T, fail string) (string, error) {
 		t.Fatal(err)
 	}
 	log := filepath.Join(f.root, "go.log")
-	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "test", f.dist)
+	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "release-v2.0.0", f.dist)
 	cmd.Dir = "../.."
 	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GO_STUB_LOG="+log, "GO_STUB_FAIL="+fail, "HOMEBREW_TAP_DIR="+f.tap, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
 	out, err := cmd.CombinedOutput()
@@ -347,6 +347,48 @@ func TestReleaseBuildStopsWhenSourceIsNotReleasable(t *testing.T) {
 	}
 	if strings.Contains(log, "\nbuild ") {
 		t.Fatalf("assets compiled from unverified source:\n%s", log)
+	}
+}
+
+func TestReleaseBuildRejectsNonReleaseBuildID(t *testing.T) {
+	for _, badID := range []string{"dev", "2c0d389", "test", "release-v1.9.9"} {
+		t.Run(badID, func(t *testing.T) {
+			f := newTapFixture(t)
+			cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", badID, f.dist)
+			cmd.Dir = "../.."
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("build-release.sh accepted non-release build_id %q:\n%s", badID, out)
+			}
+			if !strings.Contains(string(out), "release-v2.0.0") {
+				t.Fatalf("expected error explaining release build ID, got:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestReleaseBuildRejectsSuffixedVersionOutput(t *testing.T) {
+	f := newTapFixture(t)
+	bin := filepath.Join(f.root, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(recordingGoStub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "release-v2.0.0", f.dist)
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(),
+		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GO_STUB_LOG="+filepath.Join(f.root, "go.log"),
+		"GO_STUB_VERSION_OUTPUT=agy-swap v2.0.0-2c0d389",
+	)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("build-release.sh accepted binary reporting suffixed version:\n%s", out)
+	}
+	if !strings.Contains(string(out), "agy-swap v2.0.0-2c0d389") {
+		t.Fatalf("expected error quoting unexpected version output, got:\n%s", out)
 	}
 }
 
@@ -613,7 +655,7 @@ func TestReleaseBuildStagesBeforeReplacingPreviousAssets(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(bin, "go"), []byte(recordingGoStub), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "test", f.dist)
+			cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "release-v2.0.0", f.dist)
 			cmd.Dir = "../.."
 			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GO_STUB_LOG="+filepath.Join(f.root, "go.log"), "GO_STUB_FAIL="+fail)
 			out, err := cmd.CombinedOutput()

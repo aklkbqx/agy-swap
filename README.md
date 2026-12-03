@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.1: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.0.2: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap

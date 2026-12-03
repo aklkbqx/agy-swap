@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.0.2
+
+### Changes
+
+- Restore `agy-swap update` upgrades from all previous releases and Windows `install.ps1` installs by enforcing clean release build IDs (`release-vX.Y.Z`) and verifying exact `agy-swap vX.Y.Z` version output before staging release assets.
+- Include the actual reported version string when update candidate self-tests detect a version mismatch.
+- Remove retired Argon sample buckets from demo fixtures and align the README banners with the terminal console layout.
+- Website update: align documentation guides and 404 pages with the Cobalt dark/light theme, remove retired Argon copy and demo frames, clean public section links, and sync metadata to `v3.0.2`.
+
 ## 3.0.1
 
 ### Changes

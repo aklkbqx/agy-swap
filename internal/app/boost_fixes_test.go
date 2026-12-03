@@ -31,6 +31,25 @@ func TestVerifyUpdateBinaryAcceptsGoInstallBuild(t *testing.T) {
 	}
 }
 
+func TestVerifyUpdateBinaryReportsActualOutputOnMismatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "agy-swap")
+	script := "#!/bin/sh\necho 'agy-swap v3.0.1-2c0d389'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := verifyUpdateBinary(context.Background(), bin, "3.0.1")
+	if err == nil {
+		t.Fatal("expected verifyUpdateBinary to reject commit-suffixed version")
+	}
+	if !strings.Contains(err.Error(), "candidate did not report agy-swap v3.0.1") || !strings.Contains(err.Error(), "agy-swap v3.0.1-2c0d389") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestExtendedCommandParsingWithFlagsAndHelp(t *testing.T) {
 	if !isExtendedCommand([]string{"--no-color", "profile", "list"}) {
 		t.Fatal("expected --no-color profile list to be recognized as extended command")

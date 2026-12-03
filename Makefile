@@ -1,4 +1,4 @@
-VERSION ?= 3.0.1
+VERSION ?= 3.0.2
 BUILD_ID ?= dev
 GOCACHE ?= /tmp/agy-swap-go-cache
 TARGET_DIR ?= $(HOME)/.local/bin
@@ -48,7 +48,7 @@ bump:
 	go run ./cmd/releasetool bump $(if $(VERSION),$(VERSION),patch) .
 
 release-assets:
-	GOVULNCHECK_VERSION=$(GOVULNCHECK_VERSION) ./scripts/build-release.sh $(VERSION) $(BUILD_ID) dist/release
+	GOVULNCHECK_VERSION=$(GOVULNCHECK_VERSION) ./scripts/build-release.sh $(VERSION) release-v$(VERSION) dist/release
 
 publish-homebrew-tap:
 	./scripts/update-homebrew-tap.sh $(VERSION) dist/release --publish

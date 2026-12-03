@@ -7,7 +7,13 @@ if ! printf '%s\n' "$version" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-
   echo 'Expected a stable X.Y.Z version' >&2
   exit 2
 fi
-case "$build_id" in *[!a-zA-Z0-9._-]*|'') echo 'Invalid build ID' >&2; exit 2;; esac
+case "$build_id" in
+  release|"release-v$version") ;;
+  *)
+    echo "Invalid release build ID '$build_id': expected 'release' or 'release-v$version'" >&2
+    exit 2
+    ;;
+esac
 if [ "$(go env GOHOSTOS)" != darwin ]; then
   echo 'Run on the macOS release builder: Darwin assets require Security.framework and cgo.' >&2
   exit 1
@@ -53,7 +59,12 @@ go run ./cmd/releasetool verify-version "$version" install.sh
 go run ./cmd/releasetool verify-version "$version" install.ps1
 # Generates the local formula only. Publishing the tap is a separate opt-in step.
 ./scripts/update-homebrew-tap.sh "$version" "$stage/assets"
-"$stage/assets/agy-swap_v${version}_darwin_$(go env GOHOSTARCH)" --version
+reported_version=$("$stage/assets/agy-swap_v${version}_darwin_$(go env GOHOSTARCH)" --version)
+printf '%s\n' "$reported_version"
+if [ "$reported_version" != "agy-swap v${version}" ]; then
+  echo "Release binary reported unexpected version '$reported_version': expected 'agy-swap v${version}'" >&2
+  exit 1
+fi
 if [ -e "$dist" ]; then mv "$dist" "$stage/previous"; fi
 mv "$stage/assets" "$dist"
 mv "$stage/assets.rb" "${dist%/}.rb"

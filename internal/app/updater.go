@@ -406,9 +406,13 @@ func verifyUpdateBinary(ctx context.Context, path, version string) error {
 	if err != nil {
 		return err
 	}
-	fields := strings.Fields(string(output))
+	reported := strings.TrimSpace(string(output))
+	fields := strings.Fields(reported)
 	want := "v" + version
 	if len(fields) < 2 || fields[0] != "agy-swap" || (fields[1] != want && fields[1] != want+"-go-install") {
+		if reported != "" {
+			return fmt.Errorf("candidate did not report agy-swap v%s (got %q)", version, reported)
+		}
 		return fmt.Errorf("candidate did not report agy-swap v%s", version)
 	}
 	return nil
