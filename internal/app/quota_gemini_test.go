@@ -175,3 +175,64 @@ func TestQuotaFetchKeepsTheSummaryWhenTheModelListFails(t *testing.T) {
 		t.Fatalf("groups = %#v", groups)
 	}
 }
+
+func TestQuotaGroupsFromSummaryReadsOmittedRemainingFractionAsZero(t *testing.T) {
+	summary := summaryGroups(map[string]any{"displayName": "Gemini", "buckets": []any{
+		map[string]any{"bucketId": "gemini-5h", "window": "5h", "resetTime": "2030-01-01T00:00:00Z"},
+		map[string]any{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": "bad", "resetTime": "2030-01-01T00:00:00Z"},
+	}})
+	groups, notes := quotaGroupsFromSummary(summary)
+	if len(groups) != 1 {
+		t.Fatalf("groups = %#v, want 1 group", groups)
+	}
+	buckets := getSlice(getMap(groups[0])["buckets"])
+	if len(buckets) != 1 {
+		t.Fatalf("buckets = %#v, want only omitted-fraction 5h bucket", buckets)
+	}
+	b := getMap(buckets[0])
+	if frac, ok := getFloat(b["remaining_fraction"]); !ok || frac != 0 || getString(b, "window") != "5h" {
+		t.Fatalf("kept bucket = %#v, want 5h with fraction 0", b)
+	}
+	if !strings.Contains(strings.Join(notes, "\n"), `bucket "gemini-weekly" window "weekly": skipped, no remaining fraction`) {
+		t.Fatalf("notes = %v", notes)
+	}
+}
+
+func TestQuotaFetchMergesTighterPerModelGeminiAndSkipsDisabledModels(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. geminiGroupFromModels ignores -disabled models when entitled models have quota.
+	resetSoon := now.Add(3 * time.Hour).Format(time.RFC3339)
+	group := geminiGroupFromModels(modelsWith(map[string]map[string]any{
+		"gemini-4-neon-disabled": {"remainingFraction": 0.0, "resetTime": resetSoon},
+		"gemini-3-flash":         {"remainingFraction": 0.73, "resetTime": resetSoon},
+	}), now)
+	if group == nil {
+		t.Fatal("expected Gemini group from entitled model")
+	}
+	if frac, _ := getFloat(getMap(getSlice(group["buckets"])[0])["remaining_fraction"]); frac != 0.73 {
+		t.Fatalf("disabled model polluted geminiGroupFromModels: frac=%v, want 0.73", frac)
+	}
+
+	// 2. When fetchAvailableModels runs (first fetch / catalog refresh), a tighter per-model
+	//    Gemini bucket (e.g., individual Neon 0% 5h limit) is merged into the summary group.
+	var modelCalls atomic.Int32
+	summary := fmt.Sprintf(`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.12,"resetTime":%q},{"bucketId":"gemini-5h","window":"5h","remainingFraction":0.99,"resetTime":%q}]}]}`,
+		now.Add(120*time.Hour).Format(time.RFC3339),
+		now.Add(4*time.Hour+43*time.Minute).Format(time.RFC3339))
+	models := fmt.Sprintf(`{"models":{"gemini-4-neon":{"quotaInfo":{"resetTime":%q}},"gemini-4-carbon-disabled":{"quotaInfo":{"resetTime":%q}}}}`,
+		now.Add(4*time.Hour+44*time.Minute).Format(time.RFC3339),
+		now.Add(30*time.Minute).Format(time.RFC3339))
+	server := geminiQuotaServer(t, summary, models, &modelCalls)
+	snap := fetchQuota(t, server)
+	if modelCalls.Load() != 1 {
+		t.Fatalf("modelCalls = %d, want 1", modelCalls.Load())
+	}
+	pools := poolViews(Account{"quota_snapshot": snap}, now)
+	if len(pools) != 1 || pools[0].id != "gemini" {
+		t.Fatalf("pools = %+v", pools)
+	}
+	if pools[0].fiveHour.fraction != 0 || pools[0].limiting.fraction != 0 || pools[0].state != poolUsedUp {
+		t.Fatalf("merged per-model limit not reflected in poolViews: %+v", pools[0])
+	}
+}

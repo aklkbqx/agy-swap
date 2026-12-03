@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -246,10 +247,12 @@ func (c *Credentials) Current(ctx context.Context) string {
 	if token := c.readOAuthToken(); token != "" {
 		return token
 	}
-	if c.useFileSessionStore() {
-		return ""
+	if !c.useFileSessionStore() {
+		if secure := c.Secure(ctx); secure != "" {
+			return secure
+		}
 	}
-	return c.Secure(ctx)
+	return readOAuthCredentialsFallback(c.paths.OAuthCredentials)
 }
 
 // StoredActiveEmail returns the last identity written by the Antigravity
@@ -305,11 +308,68 @@ func readOAuthTokenFromFile(path string) string {
 	if err != nil {
 		return ""
 	}
-	var parsed any
-	if json.Unmarshal(data, &parsed) != nil {
+	cleaned := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	if len(cleaned) == 0 {
 		return ""
 	}
-	return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(data)
+	if strings.HasPrefix(string(cleaned), "go-keyring-base64:") {
+		if decodeToken(string(cleaned)) != nil {
+			return string(cleaned)
+		}
+		return ""
+	}
+	var parsed any
+	if json.Unmarshal(cleaned, &parsed) != nil {
+		return ""
+	}
+	return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(cleaned)
+}
+
+// readOAuthCredentialsFallback reads ~/.gemini/oauth_creds.json as a last-resort
+// session source when neither antigravity-oauth-token nor the OS keyring holds a
+// session (for example after an existing Windows CLI login). Flat OAuth JSON is
+// wrapped into the canonical {"token": {...}, "auth_method": ...} structure so
+// downstream token/userinfo/save helpers handle it identically.
+func readOAuthCredentialsFallback(path string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	cleaned := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+	if len(cleaned) == 0 {
+		return ""
+	}
+	var parsed map[string]any
+	dec := json.NewDecoder(bytes.NewReader(cleaned))
+	dec.UseNumber()
+	if dec.Decode(&parsed) != nil || parsed == nil {
+		return ""
+	}
+	if inner := tokenObject(parsed); inner != nil {
+		if strings.TrimSpace(getString(inner, "access_token")) != "" || strings.TrimSpace(getString(inner, "refresh_token")) != "" {
+			return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(cleaned)
+		}
+		return ""
+	}
+	if strings.TrimSpace(getString(parsed, "access_token")) == "" && strings.TrimSpace(getString(parsed, "refresh_token")) == "" {
+		return ""
+	}
+	authMethod := "consumer"
+	if oauthClientID(parsed) == gcpOAuthClientID {
+		authMethod = "gcp"
+	}
+	wrapped := map[string]any{
+		"token":       parsed,
+		"auth_method": authMethod,
+	}
+	encoded, err := json.Marshal(wrapped)
+	if err != nil {
+		return ""
+	}
+	return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(encoded)
 }
 
 func tokenIsStrictlyFresher(existingToken, candidateToken string) bool {
@@ -393,7 +453,21 @@ func (c *Credentials) writeOAuthFiles(tokenData, email string) bool {
 	return true
 }
 
-func (c *Credentials) applyUnlockedWithReload(ctx context.Context, tokenData, email string, autoReload bool) bool {
+func (c *Credentials) syncIdentityUnlocked(email, installID, installUUID string) {
+	installID = strings.TrimSpace(installID)
+	installUUID = strings.TrimSpace(installUUID)
+	if installID == "" && installUUID == "" {
+		installID, installUUID = lookupStoredAccountIdentity(c.paths.Accounts, email)
+	}
+	if installID != "" || installUUID != "" {
+		syncAccountIdentityFiles(c.paths.Home, installID, installUUID)
+	}
+}
+
+// applyUnlockedWithIdentity writes OAuth session files, google_accounts.json,
+// and per-account installation identity files atomically while the caller
+// holds SessionLock so identity and active credentials can never split-brain.
+func (c *Credentials) applyUnlockedWithIdentity(ctx context.Context, tokenData, email, installID, installUUID string, autoReload bool) bool {
 	if decodeToken(tokenData) == nil {
 		return false
 	}
@@ -411,6 +485,7 @@ func (c *Credentials) applyUnlockedWithReload(ctx context.Context, tokenData, em
 		if !c.writeOAuthFiles(tokenData, email) {
 			return false
 		}
+		c.syncIdentityUnlocked(email, installID, installUUID)
 		if c.shouldMirrorOSKeyring() {
 			_ = c.Set(ctx, tokenData)
 		}
@@ -431,14 +506,22 @@ func (c *Credentials) applyUnlockedWithReload(ctx context.Context, tokenData, em
 			// bypass markers while keeping explicit preparedSessionBackend rejections intact.
 			if _, isOS := c.backend.(osCredentialBackend); isOS && errors.Is(err, errWindowsCredentialTooLarge) {
 				c.writeKeyringBypassMarker()
-				return c.writeOAuthFiles(tokenData, email)
+				if !c.writeOAuthFiles(tokenData, email) {
+					return false
+				}
+				c.syncIdentityUnlocked(email, installID, installUUID)
+				return true
 			}
 			return false
 		}
 	}
 	previous := c.Secure(ctx)
 	if previous == prepared {
-		return c.writeOAuthFiles(tokenData, email)
+		if !c.writeOAuthFiles(tokenData, email) {
+			return false
+		}
+		c.syncIdentityUnlocked(email, installID, installUUID)
+		return true
 	}
 	updated := c.Set(ctx, prepared)
 	if !updated {
@@ -456,12 +539,17 @@ func (c *Credentials) applyUnlockedWithReload(ctx context.Context, tokenData, em
 		case requireSecure:
 			if hb, ok := c.backend.(headlessSessionBackend); ok && hb.NoLogonSession() {
 				c.writeKeyringBypassMarker()
-				return c.writeOAuthFiles(tokenData, email)
+				if !c.writeOAuthFiles(tokenData, email) {
+					return false
+				}
+				c.syncIdentityUnlocked(email, installID, installUUID)
+				return true
 			}
 			return false
 		}
 	}
 	if c.writeOAuthFiles(tokenData, email) {
+		c.syncIdentityUnlocked(email, installID, installUUID)
 		return true
 	}
 	if updated {
@@ -480,21 +568,111 @@ func tokenMatchesEmail(tokenData, email string) bool {
 }
 
 func (c *Credentials) Apply(ctx context.Context, tokenData, email string) bool {
+	return c.ApplyWithIdentity(ctx, tokenData, email, "", "")
+}
+
+func (c *Credentials) ApplyWithIdentity(ctx context.Context, tokenData, email, installID, installUUID string) bool {
 	lock, err := acquireFileLock(c.paths.SessionLock)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = lock.Close() }()
-	return c.applyUnlockedWithReload(ctx, tokenData, email, true)
+	return c.applyUnlockedWithIdentity(ctx, tokenData, email, installID, installUUID, true)
 }
 
 func (c *Credentials) ApplyWithoutReload(ctx context.Context, tokenData, email string) bool {
+	return c.ApplyWithoutReloadWithIdentity(ctx, tokenData, email, "", "")
+}
+
+func (c *Credentials) ApplyWithoutReloadWithIdentity(ctx context.Context, tokenData, email, installID, installUUID string) bool {
 	lock, err := acquireFileLock(c.paths.SessionLock)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = lock.Close() }()
-	return c.applyUnlockedWithReload(ctx, tokenData, email, false)
+	return c.applyUnlockedWithIdentity(ctx, tokenData, email, installID, installUUID, false)
+}
+
+const tokenStatusReauthRequired = "reauth_required"
+
+// isAccountReauthRequired reports whether account is quarantined pending
+// interactive re-authentication (e.g. after HTTP 400 invalid_grant / 401).
+func isAccountReauthRequired(account Account) bool {
+	if account == nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(getString(account, "token_status")), tokenStatusReauthRequired)
+}
+
+// setAccountReauthRequired marks account's in-memory token_status as
+// reauth_required, returning true when the field changed.
+func setAccountReauthRequired(account Account) bool {
+	if account == nil || isAccountReauthRequired(account) {
+		return false
+	}
+	account["token_status"] = tokenStatusReauthRequired
+	return true
+}
+
+// clearAccountReauthRequiredOnAccount clears token_status on account in memory,
+// returning true when the field was previously set.
+func clearAccountReauthRequiredOnAccount(account Account) bool {
+	if account == nil {
+		return false
+	}
+	if _, ok := account["token_status"]; !ok {
+		return false
+	}
+	delete(account, "token_status")
+	return true
+}
+
+// markAccountReauthRequired persists token_status="reauth_required" for email
+// in accounts.json so auto-swap and polling quarantine revoked accounts until
+// re-login or a verified refresh.
+func (a *Application) markAccountReauthRequired(email string) bool {
+	return a.updateAccountTokenStatus(email, tokenStatusReauthRequired)
+}
+
+// clearAccountReauthRequired clears persisted token_status for email in
+// accounts.json after fresh login or verified token refresh.
+func (a *Application) clearAccountReauthRequired(email string) bool {
+	return a.updateAccountTokenStatus(email, "")
+}
+
+func (a *Application) updateAccountTokenStatus(email, status string) bool {
+	if a == nil || a.store == nil || strings.TrimSpace(email) == "" {
+		return false
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		accounts, err := a.store.Load(false)
+		if err != nil || accounts == nil {
+			return false
+		}
+		acc, ok := accounts.Get(email)
+		if !ok || acc == nil {
+			return false
+		}
+		changed := false
+		if status == "" {
+			changed = clearAccountReauthRequiredOnAccount(acc)
+		} else if !strings.EqualFold(strings.TrimSpace(getString(acc, "token_status")), status) {
+			acc["token_status"] = status
+			changed = true
+		}
+		if !changed {
+			return true
+		}
+		accounts.Set(email, acc)
+		saveErr := a.store.Save(accounts)
+		if saveErr == nil {
+			return true
+		}
+		if !errors.Is(saveErr, errStoreConflict) {
+			return false
+		}
+	}
+	return false
 }
 
 func (c *Credentials) deleteOAuthFiles() bool {

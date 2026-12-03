@@ -1,0 +1,284 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+)
+
+type coreAccountJSON struct {
+	Slot            int              `json:"slot"`
+	Email           string           `json:"email"`
+	Name            string           `json:"name"`
+	Alias           string           `json:"alias,omitempty"`
+	Tier            string           `json:"tier,omitempty"`
+	Active          bool             `json:"active"`
+	Protected       bool             `json:"protected,omitempty"`
+	Suspended       bool             `json:"suspended,omitempty"`
+	VerifyRequired  bool             `json:"verify_required,omitempty"`
+	ReauthRequired  bool             `json:"reauth_required,omitempty"`
+	Status          string           `json:"status"`
+	RemainingPct    *float64         `json:"remaining_pct"`
+	LimitingPool    string           `json:"limiting_pool,omitempty"`
+	EarliestResetAt string           `json:"earliest_reset_at,omitempty"`
+	ObservedAt      string           `json:"observed_at,omitempty"`
+	Pools           []map[string]any `json:"pools,omitempty"`
+}
+
+func (a *Application) buildCoreAccountJSON(account Account, slot int, email, active, alias string, now time.Time) coreAccountJSON {
+	plain := makePalette(false)
+	elig, isIneligible := accountEligibility(account)
+	suspended := accountIsSuspended(account)
+	verifyReq := isIneligible && !suspended && elig != nil
+	reauthReq := isAccountReauthRequired(account)
+
+	item := coreAccountJSON{
+		Slot:           slot,
+		Email:          email,
+		Name:           firstString(account["name"], "Google User"),
+		Alias:          alias,
+		Tier:           accountTierDisplayLabel(account),
+		Active:         strings.EqualFold(active, email),
+		Protected:      accountIsProtected(account),
+		Suspended:      suspended,
+		VerifyRequired: verifyReq,
+		ReauthRequired: reauthReq,
+		Status:         strings.TrimSpace(accountStatus(account, plain, now)),
+	}
+	if snap := getMap(account["quota_snapshot"]); snap != nil {
+		item.ObservedAt = getString(snap, "observed_at")
+	}
+	if rem, group, reset, known := snapshotMinimum(account); known {
+		r := rem
+		item.RemainingPct = &r
+		item.LimitingPool = group
+		if !reset.IsZero() {
+			item.EarliestResetAt = isoTime(reset)
+		}
+	}
+	for _, rg := range quotaGroups(account) {
+		g := getMap(rg)
+		gid := getString(g, "id")
+		gname := getString(g, "name")
+		for _, rb := range getSlice(g["buckets"]) {
+			b := getMap(rb)
+			frac, ok := getFloat(b["remaining_fraction"])
+			if !ok {
+				continue
+			}
+			item.Pools = append(item.Pools, map[string]any{
+				"group_id":           gid,
+				"group_name":         gname,
+				"id":                 getString(b, "id"),
+				"name":               getString(b, "name"),
+				"window":             getString(b, "window"),
+				"remaining_fraction": frac,
+				"remaining_pct":      frac * 100,
+				"reset_at":           getString(b, "reset_at"),
+			})
+		}
+	}
+	return item
+}
+
+func (a *Application) aliasMapByEmail(settings AppSettings) map[string]string {
+	out := make(map[string]string, len(settings.Aliases))
+	for alias, email := range settings.Aliases {
+		out[strings.ToLower(strings.TrimSpace(email))] = alias
+	}
+	return out
+}
+
+func (a *Application) coreJSONOk(command string, data any, warnings []string) int {
+	return a.writeJSON(extendedEnvelope{
+		Schema:   stateSchema,
+		Command:  command,
+		OK:       true,
+		Data:     data,
+		Warnings: warnings,
+	})
+}
+
+func (a *Application) coreJSONErr(command string, err error) int {
+	a.writeJSON(extendedEnvelope{
+		Schema:  stateSchema,
+		Command: command,
+		OK:      false,
+		Error:   err.Error(),
+	})
+	return 1
+}
+
+func (a *Application) cmdListJSON(ctx context.Context, args cliArgs, isLimits bool) int {
+	cmdName := "list"
+	if isLimits {
+		cmdName = "limits"
+	}
+	accounts, err := a.loadOrSyncAccounts(true)
+	if err != nil {
+		return a.coreJSONErr(cmdName, err)
+	}
+	settings, _ := a.loadSettings()
+	var warnings []string
+	if accounts.Len() > 0 && (args.refresh || isLimits) {
+		a.applyQuotaSettings(settings)
+		failures := a.quota.Refresh(ctx, accounts, args.refresh, nil)
+		for email, failure := range failures {
+			warnings = append(warnings, email+": "+failure)
+		}
+	}
+	current := a.credentials.Current(ctx)
+	active := a.activeEmail(ctx, accounts, current)
+	now := a.renderTime()
+	aliasByEmail := a.aliasMapByEmail(settings)
+	emails := orderedAccountEmails(accounts)
+	rows := make([]coreAccountJSON, 0, len(emails))
+	for i, email := range emails {
+		rows = append(rows, a.buildCoreAccountJSON(accounts.ByEmail[email], i+1, email, active, aliasByEmail[strings.ToLower(email)], now))
+	}
+	return a.coreJSONOk(cmdName, map[string]any{
+		"active":   active,
+		"count":    len(rows),
+		"accounts": rows,
+	}, warnings)
+}
+
+func (a *Application) cmdStatusJSON(ctx context.Context) int {
+	current := a.credentials.Current(ctx)
+	if current == "" {
+		return a.coreJSONOk("status", map[string]any{
+			"logged_in": false,
+			"active":    nil,
+		}, nil)
+	}
+	accounts, err := a.loadOrSyncAccounts(true)
+	if err != nil {
+		return a.coreJSONErr("status", err)
+	}
+	settings, _ := a.loadSettings()
+	email := a.activeEmail(ctx, accounts, current)
+	aliasByEmail := a.aliasMapByEmail(settings)
+	now := a.renderTime()
+	if acc, ok := accounts.Get(email); ok {
+		slot := 0
+		for i, e := range orderedAccountEmails(accounts) {
+			if strings.EqualFold(e, email) {
+				slot = i + 1
+				break
+			}
+		}
+		row := a.buildCoreAccountJSON(acc, slot, email, email, aliasByEmail[strings.ToLower(email)], now)
+		return a.coreJSONOk("status", map[string]any{
+			"logged_in":      true,
+			"managed":        true,
+			"active":         row,
+			"total_accounts": accounts.Len(),
+		}, nil)
+	}
+	return a.coreJSONOk("status", map[string]any{
+		"logged_in":      true,
+		"managed":        false,
+		"active_email":   email,
+		"total_accounts": accounts.Len(),
+	}, nil)
+}
+
+func (a *Application) cmdSwitchJSON(ctx context.Context, args cliArgs) int {
+	accounts, err := a.loadOrSyncAccounts(false)
+	if err != nil {
+		return a.coreJSONErr("switch", err)
+	}
+	if accounts.Len() == 0 {
+		return a.coreJSONErr("switch", errors.New("no accounts found"))
+	}
+	if args.account == "" {
+		return a.coreJSONErr("switch", errors.New("switch --json requires an account email, alias, or slot"))
+	}
+	settings, _ := a.loadSettings()
+	from := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
+	email, err := resolveConfiguredTarget(args.account, accounts, settings)
+	if err != nil {
+		return a.coreJSONErr("switch", err)
+	}
+	if email == "" {
+		return a.coreJSONErr("switch", errors.New("account not found: "+args.account))
+	}
+	account := accounts.ByEmail[email]
+	token, tokenErr := a.accountToken(ctx, account)
+	if tokenErr != nil {
+		return a.coreJSONErr("switch", tokenErr)
+	}
+	reloadMode := reloadOverrideFromArgs(args)
+	if !a.applyAccountWithMode(ctx, token, email, reloadMode) {
+		return a.coreJSONErr("switch", errors.New("failed to switch account"))
+	}
+	var warnings []string
+	if _, verify := accountEligibility(account); verify {
+		warnings = append(warnings, email+" requires Google verification before Antigravity can use it")
+	}
+	return a.coreJSONOk("switch", map[string]any{
+		"switched":    true,
+		"from":        from,
+		"to":          email,
+		"name":        firstString(account["name"], "Google User"),
+		"reload_mode": firstString(reloadMode, settings.IDE.ReloadMode),
+	}, warnings)
+}
+
+func (a *Application) cmdNextJSON(ctx context.Context, args cliArgs) int {
+	accounts, err := a.loadOrSyncAccounts(true)
+	if err != nil {
+		return a.coreJSONErr("next", err)
+	}
+	if accounts.Len() == 0 {
+		return a.coreJSONErr("next", errors.New("no accounts found"))
+	}
+	settings, err := a.loadSettings()
+	if err != nil {
+		return a.coreJSONErr("next", err)
+	}
+	a.applyQuotaSettings(settings)
+	if settings.Policy.Name == "sticky" {
+		settings.Policy.Name = "round-robin"
+	}
+	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, true, false, false)
+	if failure := failures["store"]; failure != "" {
+		return a.coreJSONErr("next", errors.New(failure))
+	}
+	var warnings []string
+	for email, failure := range failures {
+		warnings = append(warnings, "quota refresh failed for "+email+": "+failure)
+	}
+	ranked := rankAccounts(accounts, settings, active, "", args.family, "")
+	filtered := make([]recommendation, 0, len(ranked))
+	for _, item := range ranked {
+		if accountIsProtected(accounts.ByEmail[item.Email]) && !strings.EqualFold(item.Email, active) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	choice, ok := nextEligible(filtered, active)
+	if !ok {
+		return a.coreJSONErr("next", errors.New("no eligible account with fresh quota"))
+	}
+	nextAcc := accounts.ByEmail[choice.Email]
+	token, tokenErr := a.accountToken(ctx, nextAcc)
+	if tokenErr != nil {
+		return a.coreJSONErr("next", tokenErr)
+	}
+	reloadMode := reloadOverrideFromArgs(args)
+	if !a.applyAccountWithMode(ctx, token, choice.Email, reloadMode) {
+		return a.coreJSONErr("next", errors.New("failed to rotate account"))
+	}
+	return a.coreJSONOk("next", map[string]any{
+		"switched":      true,
+		"from":          active,
+		"to":            choice.Email,
+		"family":        args.family,
+		"remaining_pct": choice.Remaining,
+		"reasons":       choice.Reasons,
+		"reload_mode":   firstString(reloadMode, settings.IDE.ReloadMode),
+	}, warnings)
+}

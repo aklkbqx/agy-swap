@@ -19,9 +19,32 @@ type backupContents struct {
 	settings *AppSettings
 }
 
+// isExcludedFromBackupExport reports whether path names a machine-local MCP
+// OAuth guard artifact that must never be exported or imported by backups.
+func isExcludedFromBackupExport(path string) bool {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(path)))
+	return base == "mcp-oauth-tokens.lkg.bak" || base == "mcp_oauth_tokens.json" || base == ".mcp-oauth-guard.lock"
+}
+
+// filterBackupExportPaths removes machine-local MCP OAuth guard files from any
+// candidate snapshot or export path list.
+func filterBackupExportPaths(paths []string) []string {
+	filtered := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if isExcludedFromBackupExport(p) {
+			continue
+		}
+		filtered = append(filtered, p)
+	}
+	return filtered
+}
+
 // readBackup is shared by verify and both import interfaces. No state is changed
 // until every section, including configuration and credentials, has validated.
 func readBackup(path, passphrase string) (*backupContents, error) {
+	if isExcludedFromBackupExport(path) {
+		return nil, errors.New("refusing to read machine-local MCP OAuth guard file as backup")
+	}
 	raw, err := readLimited(path, maxBackupBytes)
 	if err != nil {
 		return nil, err
@@ -185,7 +208,8 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 	if validateErr := validateAccounts(incoming); validateErr != nil {
 		return 0, 0, validateErr
 	}
-	snapshot, err := snapshotFiles(s.paths.Accounts, s.paths.AccountsBackup, s.paths.Settings)
+	snapshotPaths := filterBackupExportPaths([]string{s.paths.Accounts, s.paths.AccountsBackup, s.paths.Settings})
+	snapshot, err := snapshotFiles(snapshotPaths...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -304,5 +328,6 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 		}
 		a.deleteReplacedSecrets(context.WithoutCancel(ctx), obsolete)
 	}
+	touchPoolWake(a.paths, "backup_imported")
 	return incoming.Len(), len(staged), nil
 }

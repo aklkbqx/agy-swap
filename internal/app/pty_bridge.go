@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,6 +97,13 @@ func (b *ptyBridge) lastResetIn() time.Duration {
 		return 0
 	}
 	return b.screen.lastResetIn()
+}
+
+func (b *ptyBridge) scanQuotaBanner() (agyErrorInfo, string, bool) {
+	if b == nil || b.screen == nil {
+		return agyErrorInfo{}, "", false
+	}
+	return b.screen.scanQuotaBanner()
 }
 
 // close releases the terminal and stops the relays. Safe to call twice.
@@ -231,16 +239,23 @@ type ptyInput struct {
 	dst io.Writer
 	mu  sync.Mutex // serialises every write to dst and the parser state
 
-	lastUser atomic.Int64 // unix nanos of the last user keystroke
-	pending  atomic.Int32 // user writes waiting for mu
-	draft    atomic.Int64 // estimated characters in agy's input box
+	lastUser        atomic.Int64 // unix nanos of the last user keystroke
+	manualCompactAt atomic.Int64 // unix nanos when user submitted /compact
+	pending         atomic.Int32 // user writes waiting for mu
+	draft           atomic.Int64 // estimated characters in agy's input box
 
-	chars       []bool // true=non-space rune, false=whitespace rune (no text retained)
-	cursor      int
-	recalled    bool // set on Up/Down history recall or buffer overflow
-	atLineStart bool
-	inPaste     bool
-	carry       []byte
+	chars                []bool // true=non-space rune, false=whitespace rune (no text retained)
+	cursor               int
+	recalled             bool // set on Up/Down history recall, slash-menu selection, or buffer overflow
+	atLineStart          bool
+	inPaste              bool
+	carry                []byte
+	slashPrefix          [16]byte // leading /command token only (no prompt text retained)
+	slashLen             int
+	slashOverflow        bool
+	slashHasSpace        bool
+	slashNavigated       bool
+	slashSelectedPending bool
 }
 
 func newPTYInput(dst io.Writer) *ptyInput {
@@ -273,6 +288,17 @@ func (in *ptyInput) touchedSince(nanos int64) bool {
 	return in.pending.Load() > 0 || in.lastUser.Load() > nanos
 }
 
+func (in *ptyInput) lastManualCompactAt() int64 {
+	if in == nil {
+		return 0
+	}
+	return in.manualCompactAt.Load()
+}
+
+func (in *ptyInput) manualCompactSince(nanos int64) bool {
+	return in != nil && in.manualCompactAt.Load() > nanos
+}
+
 // clearBoxIfUntouched empties agy's input box (Ctrl+U) only if the user has
 // not sent any keystrokes since sentAt. Returns false without writing when
 // user input arrived.
@@ -294,10 +320,18 @@ var (
 
 func (in *ptyInput) syncDraft() {
 	n := int64(len(in.chars))
-	if in.recalled && n == 0 {
+	if (in.recalled || in.slashSelectedPending) && n == 0 {
 		n = 1
 	}
 	in.draft.Store(n)
+}
+
+func (in *ptyInput) resetSlashState() {
+	in.slashLen = 0
+	in.slashOverflow = false
+	in.slashHasSpace = false
+	in.slashNavigated = false
+	in.slashSelectedPending = false
 }
 
 func (in *ptyInput) resetDraft() {
@@ -305,10 +339,75 @@ func (in *ptyInput) resetDraft() {
 	in.cursor = 0
 	in.recalled = false
 	in.atLineStart = false
+	in.resetSlashState()
 	in.draft.Store(0)
 }
 
+func (in *ptyInput) slashCommand() string {
+	if in.slashLen == 0 || in.slashOverflow || in.slashPrefix[0] != '/' {
+		return ""
+	}
+	return strings.ToLower(string(in.slashPrefix[:in.slashLen]))
+}
+
+func (in *ptyInput) isPartialCompactPrefix() bool {
+	cmd := in.slashCommand()
+	return len(cmd) >= 2 && len(cmd) < len(proactiveCompactCommand) && strings.HasPrefix(proactiveCompactCommand, cmd)
+}
+
+func (in *ptyInput) handleEnter() {
+	if !in.slashSelectedPending && !in.slashHasSpace && (in.slashNavigated || in.isPartialCompactPrefix()) {
+		// First Enter selects the highlighted item from agy's slash-command
+		// autocomplete popup into the input box rather than submitting it.
+		if in.isPartialCompactPrefix() {
+			in.slashLen = copy(in.slashPrefix[:], proactiveCompactCommand)
+			in.slashOverflow = false
+		}
+		in.slashSelectedPending = true
+		in.slashNavigated = false
+		in.recalled = true
+		in.syncDraft()
+		return
+	}
+	if in.slashCommand() == proactiveCompactCommand {
+		in.manualCompactAt.Store(time.Now().UnixNano())
+	}
+	in.resetDraft()
+}
+
 func (in *ptyInput) insertChar(nonSpace bool) {
+	in.insertCharWithByte(nonSpace, 0)
+}
+
+func (in *ptyInput) insertCharWithByte(nonSpace bool, b byte) {
+	atEnd := in.cursor == len(in.chars)
+	if atEnd {
+		switch {
+		case len(in.chars) == 0 && b == '/':
+			in.slashPrefix[0] = '/'
+			in.slashLen = 1
+			in.slashOverflow = false
+			in.slashHasSpace = false
+		case in.slashLen > 0 && !in.slashHasSpace:
+			switch {
+			case b == '\t':
+				in.slashNavigated = true
+			case b == ' ' || b == '\n':
+				in.slashHasSpace = true
+			case b >= 0x21 && b <= 0x7e:
+				if in.slashLen < len(in.slashPrefix) {
+					in.slashPrefix[in.slashLen] = b
+					in.slashLen++
+				} else {
+					in.slashOverflow = true
+				}
+			default:
+				in.slashOverflow = true
+			}
+		}
+	} else if in.slashLen > 0 && in.cursor < in.slashLen {
+		in.slashOverflow = true
+	}
 	if len(in.chars) >= maxDraftTrackedRunes {
 		in.recalled = true
 	} else {
@@ -339,6 +438,12 @@ func (in *ptyInput) insertPasteBytes(p []byte) {
 
 func (in *ptyInput) deleteBackward() {
 	if in.cursor > 0 && in.cursor <= len(in.chars) {
+		if in.slashLen > 0 && !in.slashHasSpace && in.cursor == len(in.chars) && in.cursor <= in.slashLen {
+			in.slashLen--
+			if in.slashLen == 0 {
+				in.resetSlashState()
+			}
+		}
 		copy(in.chars[in.cursor-1:], in.chars[in.cursor:])
 		in.chars = in.chars[:len(in.chars)-1]
 		in.cursor--
@@ -412,6 +517,9 @@ func (in *ptyInput) moveEnd() {
 }
 
 func (in *ptyInput) recallHistory() {
+	if in.slashLen > 0 && !in.slashHasSpace {
+		in.slashNavigated = true
+	}
 	in.recalled = true
 	in.atLineStart = false
 	in.syncDraft()
@@ -457,7 +565,9 @@ func (in *ptyInput) observe(p []byte) {
 			in.applyEscape(data[i : i+n])
 			i += n
 			continue
-		case b == '\r' || b == 0x15 || b == 0x03:
+		case b == '\r':
+			in.handleEnter()
+		case b == 0x15 || b == 0x03:
 			in.resetDraft()
 		case b == 0x01: // Ctrl+A (line start)
 			in.moveStart()
@@ -468,13 +578,17 @@ func (in *ptyInput) observe(p []byte) {
 		case b == 0x17: // Ctrl+W (delete previous word)
 			in.deletePrevWord()
 		case b == '\n' || b == '\t' || b == ' ':
-			in.insertChar(false)
+			in.insertCharWithByte(false, b)
 		case b == 0x7f || b == 0x08:
 			in.deleteBackward()
 		case b < 0x20:
 		case b&0xC0 == 0x80: // UTF-8 continuation byte
 		default:
-			in.insertChar(true)
+			if b < 0x80 {
+				in.insertCharWithByte(true, b)
+			} else {
+				in.insertChar(true)
+			}
 		}
 		i++
 	}
@@ -529,9 +643,9 @@ func (in *ptyInput) applyEscape(seq []byte) {
 	switch {
 	case code == 13:
 		if m == 0 {
-			in.resetDraft()
+			in.handleEnter()
 		} else if shift && !ctrl && !alt {
-			in.insertChar(false)
+			in.insertCharWithByte(false, '\n')
 		}
 	case ctrl && (code == 'u' || code == 'c'):
 		in.resetDraft()
@@ -546,9 +660,15 @@ func (in *ptyInput) applyEscape(seq []byte) {
 	case code == 127 || code == 8:
 		in.deleteBackward()
 	case !ctrl && !alt && code >= 32 && code != 127 && (code < 57344 || code > 63743):
-		in.insertChar(code != ' ')
+		if code < 128 {
+			in.insertCharWithByte(code != ' ', byte(code))
+		} else {
+			in.insertChar(code != ' ')
+		}
 	}
 }
+
+const maxEscapeStringLen = 256
 
 // scanEscape returns the length of the escape sequence at the start of data,
 // or ok=false when data ends before the sequence does.
@@ -574,6 +694,12 @@ func scanEscape(data []byte) (n int, ok bool) {
 			}
 			if data[j] == 0x1b && j+1 < len(data) && data[j+1] == '\\' {
 				return j + 2, true
+			}
+			if data[j] == '\r' || data[j] == 0x03 || data[j] == 0x15 {
+				return j, true
+			}
+			if j >= maxEscapeStringLen {
+				return j + 1, true
 			}
 		}
 		return 0, false
@@ -617,17 +743,30 @@ const (
 // screenTracker keeps the newest text agy drew with escape sequences removed.
 // Offsets returned by mark stay valid while the tail is trimmed.
 type screenTracker struct {
-	mu      sync.Mutex
-	tail    []byte
-	base    int64
-	state   ansiState
-	lastOut time.Time
+	mu              sync.Mutex
+	now             func() time.Time
+	tail            []byte
+	base            int64
+	state           ansiState
+	lastOut         time.Time
+	idlePosInit     bool
+	lastIdleTailPos int64
+	lastIdleAt      time.Time
+	lastBannerEnd   int64
+}
+
+func (s *screenTracker) nowTime() time.Time {
+	if s != nil && s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func (s *screenTracker) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lastOut = time.Now()
+	now := s.nowTime()
+	s.lastOut = now
 	for _, b := range p {
 		switch s.state {
 		case ansiGround:
@@ -674,7 +813,52 @@ func (s *screenTracker) Write(p []byte) (int, error) {
 		s.tail = append(s.tail[:0:0], s.tail[drop:]...)
 		s.base += int64(drop)
 	}
+	if idle := bytes.LastIndex(s.tail, agyIdleGlyph); idle >= 0 && !s.hasModalOrBusyAfterLocked(idle) {
+		absIdle := s.base + int64(idle)
+		if !s.idlePosInit || absIdle > s.lastIdleTailPos {
+			s.idlePosInit = true
+			s.lastIdleTailPos = absIdle
+			s.lastIdleAt = now
+		}
+	}
 	return len(p), nil
+}
+
+func (s *screenTracker) hasModalOrBusyAfterLocked(idle int) bool {
+	for _, m := range agyModalMarkers {
+		if lastIndexASCIIFold(s.tail, m) > idle {
+			return true
+		}
+	}
+	for _, m := range agyBusyMarkers {
+		if bytes.LastIndex(s.tail, m) > idle {
+			return true
+		}
+	}
+	return false
+}
+
+// becameIdleSince reports whether agy drew a fresh idle status bar ("⬢" with
+// no busy or modal markers after it) strictly after since.
+func (s *screenTracker) becameIdleSince(since time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.idlePosInit || !s.lastIdleAt.After(since) {
+		return false
+	}
+	idle := bytes.LastIndex(s.tail, agyIdleGlyph)
+	if idle < 0 {
+		return false
+	}
+	for _, m := range agyModalMarkers {
+		if lastIndexASCIIFold(s.tail, m) > idle {
+			return false
+		}
+	}
+	return bytes.LastIndex(s.tail, agyStatusWorkingMarker) < idle
 }
 
 func (s *screenTracker) mark() int64 {
@@ -702,7 +886,7 @@ func (s *screenTracker) quietFor() time.Duration {
 	if s.lastOut.IsZero() {
 		return 0
 	}
-	return time.Since(s.lastOut)
+	return s.nowTime().Sub(s.lastOut)
 }
 
 var (
@@ -805,4 +989,118 @@ func (s *screenTracker) promptReadyForTurn(turn ptyTurnState) bool {
 		}
 	}
 	return true
+}
+
+var (
+	ptyBannerErrorIDRE = regexp.MustCompile(`(?i)^error\s+id:\s*[A-Za-z0-9_-]{6,}\b`)
+	ptyBannerResetRE   = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|try\s+again\s+in|retry\s+after)\s+((?:\d+\s*[dhms]\s*)+)`)
+)
+
+func parsePTYBannerResetDuration(text string) time.Duration {
+	matches := ptyBannerResetRE.FindAllStringSubmatch(text, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		if len(matches[i]) < 2 {
+			continue
+		}
+		if dur, ok := parseDuration(matches[i][1]); ok && dur > 0 {
+			return dur
+		}
+	}
+	return 0
+}
+
+func isStructuredPTYQuotaHeadline(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "⚠") {
+		return false
+	}
+	// Reject quoted or code-formatted prose echoing a warning glyph.
+	if strings.ContainsAny(trimmed, "\"`") {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	return isQuotaExhaustedOutputLine(trimmed) ||
+		strings.Contains(lower, "quota reached") ||
+		strings.Contains(lower, "usage limit reached")
+}
+
+// scanQuotaBanner checks newly rendered plain-text PTY output for an explicit
+// structured agy quota banner (leading "⚠" + quota exhaustion headline paired
+// with a parsed reset duration or a standalone "Error ID:" line) so PTY-only
+// quota failures can trigger recovery without false-triggering on model prose.
+func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
+	if s == nil {
+		return agyErrorInfo{}, "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	startOff := s.lastBannerEnd - s.base
+	if startOff < 0 {
+		startOff = 0
+	}
+	if startOff >= int64(len(s.tail)) {
+		return agyErrorInfo{}, "", false
+	}
+	window := string(s.tail[startOff:])
+	windowBase := s.base + startOff
+
+	type lineSpan struct {
+		text  string
+		start int
+		end   int
+	}
+	var lines []lineSpan
+	for pos := 0; pos < len(window); {
+		nl := strings.IndexByte(window[pos:], '\n')
+		if nl < 0 {
+			lines = append(lines, lineSpan{text: window[pos:], start: pos, end: len(window)})
+			break
+		}
+		lines = append(lines, lineSpan{text: window[pos : pos+nl], start: pos, end: pos + nl + 1})
+		pos += nl + 1
+	}
+
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i].text)
+		if !isStructuredPTYQuotaHeadline(trimmed) {
+			continue
+		}
+		blockEnd := lines[i].end
+		var block strings.Builder
+		block.WriteString(trimmed)
+		hasErrorID := false
+		extraLines := 0
+		for j := i + 1; j < len(lines) && extraLines < 3 && lines[j].end-lines[i].start <= 512; j++ {
+			nextTrimmed := strings.TrimSpace(lines[j].text)
+			if nextTrimmed == "" || strings.HasPrefix(nextTrimmed, "⬢") {
+				break
+			}
+			extraLines++
+			if !strings.ContainsAny(nextTrimmed, "\"`") && ptyBannerErrorIDRE.MatchString(nextTrimmed) {
+				hasErrorID = true
+			}
+			block.WriteByte('\n')
+			block.WriteString(nextTrimmed)
+			blockEnd = lines[j].end
+		}
+		blockText := block.String()
+		resetDur := parsePTYBannerResetDuration(blockText)
+		if resetDur <= 0 && !hasErrorID {
+			continue
+		}
+		lower := strings.ToLower(blockText)
+		class := agyErrClassRateLimit
+		if strings.Contains(lower, "quota") || resetDur > 5*time.Minute {
+			class = agyErrClassQuota
+		}
+		info := agyErrorInfo{
+			Class:   class,
+			Action:  agyErrorActions[class],
+			Family:  inferExhaustedFamilyFromLine(blockText),
+			ResetIn: resetDur,
+		}
+		s.lastBannerEnd = windowBase + int64(blockEnd)
+		return info, trimmed, true
+	}
+	return agyErrorInfo{}, "", false
 }

@@ -119,8 +119,12 @@ func buildHandoffRelaunchArgsWithOptions(origArgs []string, handoffMode, handoff
 		case arg == "-c" || arg == "--continue":
 			// Strip continue-last-conversation flag so clean-summary does not
 			// accidentally resume the previous account's trajectory.
-		case arg == "-i" || arg == "--prompt-interactive" || arg == "--resume" || arg == "--conversation" || arg == "-r":
+		case arg == "-i" || arg == "--prompt-interactive" || arg == "--conversation":
 			if i+1 < len(origArgs) {
+				i++
+			}
+		case arg == "--resume" || arg == "-r":
+			if i+1 < len(origArgs) && !strings.HasPrefix(origArgs[i+1], "-") {
 				i++
 			}
 		case strings.HasPrefix(arg, "--prompt-interactive=") || strings.HasPrefix(arg, "-i=") ||
@@ -171,10 +175,7 @@ func buildHandoffRelaunchArgsForState(origArgs []string, handoffMode, handoffFil
 	return buildHandoffRelaunchArgsForRecovery(origArgs, handoffMode, handoffFile, convID, activeWork, lead, false)
 }
 
-// buildHandoffRelaunchArgsForRecovery is buildHandoffRelaunchArgsForState with
-// optional stripping of explicit model flags when relaunching onto a user-approved
-// fallback account that lacks the previous model.
-func buildHandoffRelaunchArgsForRecovery(origArgs []string, handoffMode, handoffFile, convID string, activeWork bool, lead string, stripModelFlag bool) []string {
+func buildRecoveryRelaunchPrompt(handoffMode, handoffFile, convID string, activeWork bool, lead string, stripModelFlag bool) string {
 	if strings.TrimSpace(lead) == "" {
 		if stripModelFlag {
 			lead = "Session swapped to a user-approved fallback account (previous model unavailable on this account)."
@@ -182,17 +183,90 @@ func buildHandoffRelaunchArgsForRecovery(origArgs []string, handoffMode, handoff
 			lead = "Session auto-swapped due to quota."
 		}
 	}
-	prompt := ""
 	if handoffMode == "resume" && strings.TrimSpace(convID) != "" {
 		if activeWork {
-			prompt = fmt.Sprintf("%s Continue the in-progress task from where it stopped; verify current workspace state if needed and do not redo completed steps.", lead)
+			return fmt.Sprintf("%s Continue the in-progress task from where it stopped; verify current workspace state if needed and do not redo completed steps.", lead)
 		}
-	} else if strings.TrimSpace(handoffFile) != "" {
+		return ""
+	}
+	if strings.TrimSpace(handoffFile) != "" {
 		if activeWork {
-			prompt = fmt.Sprintf("%s Read %s immediately and continue the in-progress task; verify any truncated details from the referenced context file line ranges or workspace files instead of guessing, and do not redo completed steps.", lead, handoffFile)
-		} else {
-			prompt = fmt.Sprintf("%s Read %s to load context (verify any truncated details from the referenced context file line ranges or workspace files instead of guessing); if a user request is unanswered, answer it, otherwise confirm readiness in one line and wait.", lead, handoffFile)
+			return fmt.Sprintf("%s Read %s immediately and continue the in-progress task; verify any truncated details from the referenced context file line ranges or workspace files instead of guessing, and do not redo completed steps.", lead, handoffFile)
+		}
+		return fmt.Sprintf("%s Read %s to load context (verify any truncated details from the referenced context file line ranges or workspace files instead of guessing); if a user request is unanswered, answer it, otherwise confirm readiness in one line and wait.", lead, handoffFile)
+	}
+	return ""
+}
+
+// buildHandoffRelaunchArgsForRecovery is buildHandoffRelaunchArgsForState with
+// optional stripping of explicit model flags when relaunching onto a user-approved
+// fallback account that lacks the previous model.
+func buildHandoffRelaunchArgsForRecovery(origArgs []string, handoffMode, handoffFile, convID string, activeWork bool, lead string, stripModelFlag bool) []string {
+	prompt := buildRecoveryRelaunchPrompt(handoffMode, handoffFile, convID, activeWork, lead, stripModelFlag)
+	return buildHandoffRelaunchArgsWithOptions(origArgs, handoffMode, handoffFile, convID, prompt, stripModelFlag)
+}
+
+// buildHandoffRelaunchArgsForHints extends buildHandoffRelaunchArgsWithOptions
+// with sticky Plan Mode (--mode plan), an optional leading slashPrefix (only
+// for clean-summary active continuations, never on --resume or idle prompts),
+// and a user-language directive ("Respond in <UserLanguage>.").
+func buildHandoffRelaunchArgsForHints(
+	origArgs []string,
+	handoffMode, handoffFile, convID, customPrompt string,
+	stripModelFlag bool,
+	modeState handoffModeState,
+	slashPrefix string,
+) []string {
+	effectiveArgs := origArgs
+	if modeState.PlanModeActive {
+		effectiveArgs = withModeFlag(effectiveArgs, "plan")
+	}
+
+	prompt := strings.TrimSpace(customPrompt)
+	isCleanSummary := handoffMode != "resume" && strings.TrimSpace(handoffFile) != ""
+	if isCleanSummary {
+		if prompt == "" {
+			prompt = fmt.Sprintf("Read %s and continue.", handoffFile)
+		}
+		if prefix := strings.TrimSpace(slashPrefix); prefix != "" && !strings.Contains(lowerASCII(prompt), "confirm readiness in one line and wait") {
+			lowerPrompt := lowerASCII(prompt)
+			lowerPrefix := lowerASCII(prefix)
+			if lowerPrompt != lowerPrefix && !strings.HasPrefix(lowerPrompt, lowerPrefix+" ") {
+				prompt = prefix + " " + prompt
+			}
 		}
 	}
-	return buildHandoffRelaunchArgsWithOptions(origArgs, handoffMode, handoffFile, convID, prompt, stripModelFlag)
+
+	if lang := strings.TrimRight(strings.TrimSpace(modeState.UserLanguage), "."); lang != "" && prompt != "" {
+		if !strings.Contains(prompt, lang) {
+			prompt = strings.TrimRight(prompt, " ") + " Respond in " + lang + "."
+		}
+	}
+
+	return buildHandoffRelaunchArgsWithOptions(effectiveArgs, handoffMode, handoffFile, convID, prompt, stripModelFlag)
+}
+
+// buildHandoffRelaunchArgsForRecoveryWithHints builds relaunch arguments using
+// mode/language hints and optional same-account resume revival directives.
+func buildHandoffRelaunchArgsForRecoveryWithHints(
+	origArgs []string,
+	handoffMode, handoffFile, convID string,
+	activeWork bool,
+	lead string,
+	stripModelFlag bool,
+	modeState handoffModeState,
+	slashPrefix string,
+	reviveHints sessionResumeReviveHints,
+) []string {
+	var prompt string
+	if handoffMode == "resume" && strings.TrimSpace(convID) != "" && reviveHints.hasActivity() {
+		prompt = buildSameAccountResumeRevivePrompt(reviveHints, modeState.UserLanguage)
+	} else {
+		prompt = buildRecoveryRelaunchPrompt(handoffMode, handoffFile, convID, activeWork, lead, stripModelFlag)
+	}
+	effectivePrefix := ""
+	if activeWork {
+		effectivePrefix = slashPrefix
+	}
+	return buildHandoffRelaunchArgsForHints(origArgs, handoffMode, handoffFile, convID, prompt, stripModelFlag, modeState, effectivePrefix)
 }

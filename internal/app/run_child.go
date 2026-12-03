@@ -10,15 +10,26 @@ import (
 	"time"
 )
 
+type blockedTrigger struct {
+	info   agyErrorInfo
+	label  string
+	family string
+	status string
+	reason string
+	at     time.Time
+}
+
 // childTrigger records the first error that should end a managed child. Later
 // reports only fill in a missing model family, except fail-closed halts which
 // always take precedence.
 type childTrigger struct {
 	mu                   sync.Mutex
 	outcome              runChildOutcome
+	blocked              *blockedTrigger
 	resumeFallbackActive bool
 	onFatal              func(info agyErrorInfo, line string)
 	onResumeFallback     func(reason string)
+	onTrigger            func()
 }
 
 func (t *childTrigger) armResumeFallback(armed bool) {
@@ -52,6 +63,34 @@ func (t *childTrigger) markFirstTurnCompleted() {
 	t.resumeFallbackActive = false
 }
 
+func (t *childTrigger) recordCompletedTurn() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.outcome.CompletedTurns++
+	t.outcome.FirstTurnCompleted = true
+	t.resumeFallbackActive = false
+}
+
+func (t *childTrigger) recordUserInput(text string) {
+	if t == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || isSyntheticAutoSwapPrompt(trimmed) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.outcome.ObservedUserInputs) >= 32 {
+		t.outcome.ObservedUserInputs = append(t.outcome.ObservedUserInputs[1:], trimmed)
+		return
+	}
+	t.outcome.ObservedUserInputs = append(t.outcome.ObservedUserInputs, trimmed)
+}
+
 func (t *childTrigger) recordActiveModel(label, slug string, changed bool) {
 	if t == nil {
 		return
@@ -81,6 +120,7 @@ func (t *childTrigger) set(info agyErrorInfo, label, family string) bool {
 		t.outcome.ResetIn = info.ResetIn
 		t.outcome.BlockedStatus = ""
 		t.outcome.BlockedReason = ""
+		t.blocked = nil
 		return true
 	}
 	if t.outcome.Family == "" && family != "" {
@@ -110,6 +150,7 @@ func (t *childTrigger) setFatal(info agyErrorInfo, label, family, line string, p
 	t.outcome.FatalPersisted = t.outcome.FatalPersisted || persisted
 	t.outcome.BlockedStatus = ""
 	t.outcome.BlockedReason = ""
+	t.blocked = nil
 	t.outcome.ResumeFallback = false
 	t.outcome.ResumeFallbackReason = ""
 	t.resumeFallbackActive = false
@@ -150,6 +191,7 @@ func (t *childTrigger) setPostResumeFallback(reason string) bool {
 	t.outcome.ResumeFallbackReason = strings.TrimSpace(reason)
 	t.outcome.BlockedStatus = ""
 	t.outcome.BlockedReason = ""
+	t.blocked = nil
 	t.resumeFallbackActive = false
 	return true
 }
@@ -188,6 +230,7 @@ func (t *childTrigger) setAuthMismatch(actualEmail string) bool {
 	t.outcome.ActualEmail = actualEmail
 	t.outcome.BlockedStatus = ""
 	t.outcome.BlockedReason = ""
+	t.blocked = nil
 	return true
 }
 
@@ -203,10 +246,84 @@ func (t *childTrigger) setBlocked(status, reason string) {
 	}
 }
 
+func (t *childTrigger) setBlockedTrigger(info agyErrorInfo, label, family, status, reason string, at time.Time) {
+	if t == nil {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.outcome.Class != agyErrClassNone {
+		return
+	}
+	if strings.TrimSpace(status) != "" {
+		t.outcome.BlockedStatus = status
+		t.outcome.BlockedReason = reason
+	}
+	t.blocked = &blockedTrigger{
+		info:   info,
+		label:  label,
+		family: family,
+		status: status,
+		reason: reason,
+		at:     at,
+	}
+}
+
+func (t *childTrigger) isBlocked() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.outcome.Class == agyErrClassNone && (t.blocked != nil || t.outcome.BlockedStatus != "")
+}
+
+func (t *childTrigger) blockedSnapshot() (blockedTrigger, bool) {
+	if t == nil {
+		return blockedTrigger{}, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.outcome.Class != agyErrClassNone || t.blocked == nil {
+		return blockedTrigger{}, false
+	}
+	return *t.blocked, true
+}
+
+func (t *childTrigger) clearBlocked() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.blocked = nil
+	t.outcome.BlockedStatus = ""
+	t.outcome.BlockedReason = ""
+}
+
+func (t *childTrigger) notifyTrigger() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	fn := t.onTrigger
+	t.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (t *childTrigger) snapshot() runChildOutcome {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.outcome
+	out := t.outcome
+	if len(t.outcome.ObservedUserInputs) > 0 {
+		out.ObservedUserInputs = append([]string(nil), t.outcome.ObservedUserInputs...)
+	}
+	return out
 }
 
 // parseApplyAuthResultEmail extracts the normalized email from an agy
@@ -250,6 +367,25 @@ func (a *Application) wireChildStdio(cmd *exec.Cmd, watchQuota, interactiveTTY b
 // supervisor acts on. Fail-closed account halts (TOS_VIOLATION and
 // VALIDATION_REQUIRED) take priority over swap triggers and resume fallbacks.
 func teeScanChild(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *retriedErrorGate, trig *childTrigger) {
+	teeScanChildStream(wg, r, dst, retried, trig, true)
+}
+
+func isStructuredFatalOutputLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if agyLogLinePattern.MatchString(trimmed) {
+		return true
+	}
+	return containsAny(strings.ToLower(trimmed), agyExecutorMarkers)
+}
+
+// teeScanChildStream copies each line of r to dst. When allowPlainFatal is
+// false (child stdout), fail-closed ToS/Verify halts only fire on structured
+// glog or executor error lines so model prose quoting "terms of service" or
+// "policy violation" cannot trip the persistent circuit breaker.
+func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *retriedErrorGate, trig *childTrigger, allowPlainFatal bool) {
 	defer wg.Done()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -259,11 +395,17 @@ func teeScanChild(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *r
 		if ideTurnSendRE.MatchString(line) {
 			sawTurnError = false
 		}
-		if fatalInfo, isFatal := supervisorFatalHaltForOutput(line); isFatal {
+		if (allowPlainFatal || isStructuredFatalOutputLine(line)) && func() bool {
+			fatalInfo, isFatal := supervisorFatalHaltForOutput(line)
+			if !isFatal {
+				return false
+			}
 			sawTurnError = true
 			if trig.setFatal(fatalInfo, "", fatalInfo.Family, line, false) {
 				trig.notifyFatal(fatalInfo, line)
 			}
+			return true
+		}() {
 		} else if trig.resumeFallbackArmed() && isPostResumeFatalLine(line) {
 			sawTurnError = true
 			trimmed := strings.TrimSpace(line)
@@ -274,7 +416,9 @@ func teeScanChild(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *r
 			trig.markFirstTurnCompleted()
 		} else if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || retried.admit(time.Now())) {
 			sawTurnError = true
-			trig.set(info, "", info.Family)
+			if trig.set(info, "", info.Family) {
+				trig.notifyTrigger()
+			}
 		} else if dur := parseResetsInDuration(line); dur > 0 {
 			trig.setResetIn(dur)
 		}
@@ -285,7 +429,7 @@ func teeScanChild(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *r
 // pollAntigravityQuotaLogs scans the Antigravity logs for the session's
 // account when the child has no dedicated log file, and drains the child on
 // the first fresh quota exhaustion.
-func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan struct{}, cmd *exec.Cmd, handle *managedChildHandle, sessionEmail string, launchTime time.Time, trig *childTrigger, assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision) {
+func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan struct{}, cmd *exec.Cmd, handle *managedChildHandle, sessionEmail string, launchTime time.Time, trig *childTrigger, errOut io.Writer, assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	watchCtx, cancelWatch := context.WithCancel(ctx)
@@ -298,6 +442,11 @@ func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan 
 		}
 	}()
 	guardCache := newReactiveGuardCache()
+	if errOut == nil {
+		errOut = a.Err
+	}
+	notifier := newReactiveBlockedNotifier(errOut, a.color, false)
+	stateWatch := a.newReactiveStateWatch()
 	scanner := NewLogScanner(a.paths)
 	for {
 		select {
@@ -308,7 +457,11 @@ func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan 
 		case <-ticker.C:
 			if hit, fam := detectFreshQuotaExhaustion(scanner, sessionEmail, launchTime); hit {
 				info := agyErrorInfo{Class: agyErrClassQuota, Action: agyErrorActions[agyErrClassQuota], Family: fam}
-				if !admitReactiveRecovery(watchCtx, guardCache, assessRecover, trig, info, "", fam, time.Now()) {
+				now := time.Now()
+				if stateWatch != nil && stateWatch.Changed() {
+					guardCache.clear(reactiveGuardKey{class: info.Class, family: fam, model: info.Model})
+				}
+				if !admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, info, "", fam, now) {
 					continue
 				}
 				trig.set(info, "", fam)

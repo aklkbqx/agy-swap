@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 176" width="960" height="176" role="img" aria-labelledby="title desc">
-  <title id="title">agy/swap v3.0.0 · Operator Deck Cobalt</title>
+  <title id="title">agy/swap v3.0.0 · Local Account Switcher and Quota Console</title>
   <desc id="desc">Switch Google Antigravity CLI and IDE accounts from your terminal with live Gemini, Claude/GPT, and Argon quota tracking and supervised auto-swap.</desc>
   <style>
     .bg { fill: #080A0F; }
@@ -77,12 +77,12 @@
     </g>
   </g>
 
-  <!-- Right: Horizon v7 Operator Console Mini Preview -->
+  <!-- Right: Terminal Console Mini Preview -->
   <g transform="translate(556, 20)">
     <rect class="panel" x="0" y="0" width="372" height="136" rx="8" />
 
     <!-- Top strip -->
-    <text class="mono quiet" x="16" y="23" font-size="10.5" letter-spacing="0.4">OPERATOR CONSOLE · HORIZON v7</text>
+    <text class="mono quiet" x="16" y="23" font-size="10.5" letter-spacing="0.4">TERMINAL CONSOLE</text>
     <circle class="sage" cx="302" cy="19.5" r="3" />
     <text class="mono sage" x="310" y="23" font-size="10.5">synced</text>
     <line x1="16" y1="33" x2="356" y2="33" stroke="#1C2230" stroke-width="1" />

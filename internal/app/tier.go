@@ -210,6 +210,9 @@ func resolveTierPaid(account Account, raw rawAccountTier, cls accountTierClass, 
 	}
 	switch cls {
 	case tierClassPro:
+		if catalogLooksRestricted(account) {
+			return false
+		}
 		groups := quotaGroups(account)
 		if hasQuotaGroup(groups, poolArgon) || quotaHasWindow(groups, "5h") {
 			return true

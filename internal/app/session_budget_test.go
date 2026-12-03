@@ -158,3 +158,134 @@ func TestCmdSessionsJSONAndText(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicCompressorCeilingAndVMPressureEvaluation(t *testing.T) {
+	if got := dynamicCompressorCeilingMB(8192); got != 1802 {
+		t.Fatalf("8GB ceiling = %d, want 1802", got)
+	}
+	if got := dynamicCompressorCeilingMB(16384); got != 3072 {
+		t.Fatalf("16GB ceiling = %d, want 3072", got)
+	}
+	if got := dynamicCompressorCeilingMB(32768); got != 3072 {
+		t.Fatalf("32GB ceiling = %d, want 3072", got)
+	}
+	if got := dynamicCompressorCeilingMB(0); got != defaultMaxCompressorMB {
+		t.Fatalf("unknown mem ceiling = %d, want %d", got, defaultMaxCompressorMB)
+	}
+
+	// 8 GB host with 2000 MB compressor exceeds dynamic ceiling 1802 MB even though default is 3072.
+	mem8G := HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      8192,
+		CompressorBytes: 2000 * 1024 * 1024,
+		CompressorMB:    2000,
+		SwapUsedBytes:   512 * 1024 * 1024,
+		SwapUsedMB:      512,
+		VMPressureLevel: vmPressureNormal,
+	}
+	b8 := evaluateLocalSessionBudgetWithMemory(1, 0, mem8G, 6, defaultMaxCompressorMB)
+	if !b8.OverBudget || b8.MaxCompressorMB != 1802 || b8.TotalMemMB != 8192 {
+		t.Fatalf("expected 8GB dynamic compressor breach, got %+v", b8)
+	}
+
+	// Warn VM pressure marks budget over_budget even when sessions and compressor are low.
+	memWarn := HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      16384,
+		CompressorBytes: 1024 * 1024 * 1024,
+		CompressorMB:    1024,
+		SwapUsedBytes:   256 * 1024 * 1024,
+		SwapUsedMB:      256,
+		VMPressureLevel: vmPressureWarn,
+	}
+	bw := evaluateLocalSessionBudgetWithMemory(1, 0, memWarn, 6, defaultMaxCompressorMB)
+	if !bw.OverBudget || bw.VMPressureLevel != vmPressureWarn {
+		t.Fatalf("expected VM pressure warn to mark over_budget, got %+v", bw)
+	}
+}
+
+func TestParseLocalSessionInfosCapturesRSSMB(t *testing.T) {
+	psOut := strings.Join([]string{
+		"100 1 ttys001 S+   0.0 32768 Tue Dec 01 10:00:00 2026 /usr/local/bin/agy-swap run --auto-swap",
+		"101 100 ttys001 R+  18.4 262144 Tue Dec 01 10:00:01 2026 /usr/local/libexec/agy --log-file /tmp/cli-swap-100-2-1.log",
+		"102 1 ttys002 S+   0.1 131072 Tue Dec 01 10:05:00 2026 /usr/local/libexec/agy",
+	}, "\n")
+	sessions := parseLocalSessionInfos(psOut, map[int]string{101: "/work/alpha", 102: "/work/beta"})
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 agy sessions, got %d: %+v", len(sessions), sessions)
+	}
+	byPID := map[int]LocalSessionInfo{}
+	for _, s := range sessions {
+		byPID[s.PID] = s
+	}
+	if byPID[101].RSSMB != 256 || byPID[101].State != "active" || byPID[101].SwapCount != 2 {
+		t.Fatalf("unexpected RSS session 101: %+v", byPID[101])
+	}
+	if byPID[102].RSSMB != 128 || byPID[102].State != "idle" {
+		t.Fatalf("unexpected RSS session 102: %+v", byPID[102])
+	}
+}
+
+func TestSessionStateFilesWriteReadAndPrune(t *testing.T) {
+	origAlive := sessionProcessAliveFunc
+	t.Cleanup(func() { sessionProcessAliveFunc = origAlive })
+	alivePIDs := map[int]bool{4101: true, 4102: true, 4999: false}
+	sessionProcessAliveFunc = func(pid int) bool { return alivePIDs[pid] }
+
+	paths := testPaths(t)
+	if err := WriteSessionStateFile(paths, SessionStateRecord{
+		PID:     4101,
+		Account: "alpha@example.com",
+		State:   "waiting_reset",
+		Project: "agy-swap",
+		RSSMB:   210,
+	}); err != nil {
+		t.Fatalf("WriteSessionStateFile(4101) failed: %v", err)
+	}
+	if err := WriteSessionStateFile(paths, SessionStateRecord{
+		PID:     4102,
+		Account: "beta@example.com",
+		State:   "active",
+		Project: "fleet",
+	}); err != nil {
+		t.Fatalf("WriteSessionStateFile(4102) failed: %v", err)
+	}
+	if err := WriteSessionStateFile(paths, SessionStateRecord{
+		PID:     4999,
+		Account: "dead@example.com",
+		State:   "waiting_reset",
+	}); err != nil {
+		t.Fatalf("WriteSessionStateFile(4999) failed: %v", err)
+	}
+
+	live, err := ReadLiveSessionStates(paths)
+	if err != nil {
+		t.Fatalf("ReadLiveSessionStates failed: %v", err)
+	}
+	if len(live) != 2 || live[0].PID != 4101 || live[1].PID != 4102 {
+		t.Fatalf("expected 2 live sessions [4101, 4102], got %+v", live)
+	}
+	if live[0].State != "waiting_reset" || live[0].RSSMB != 210 || live[0].UpdatedAt == "" {
+		t.Fatalf("unexpected live[0]: %+v", live[0])
+	}
+
+	pruned, err := PruneDeadSessionStateFiles(paths)
+	if err != nil {
+		t.Fatalf("PruneDeadSessionStateFiles failed: %v", err)
+	}
+	if pruned != 1 {
+		t.Fatalf("pruned = %d, want 1", pruned)
+	}
+	prunedAgain, err := PruneDeadSessionStateFiles(paths)
+	if err != nil || prunedAgain != 0 {
+		t.Fatalf("second prune = (%d, %v), want (0, nil)", prunedAgain, err)
+	}
+
+	if rmErr := RemoveSessionStateFile(paths, 4101); rmErr != nil {
+		t.Fatalf("RemoveSessionStateFile failed: %v", rmErr)
+	}
+	liveAfter, err := ReadLiveSessionStates(paths)
+	if err != nil || len(liveAfter) != 1 || liveAfter[0].PID != 4102 {
+		t.Fatalf("after remove live = (%+v, %v), want [4102]", liveAfter, err)
+	}
+}

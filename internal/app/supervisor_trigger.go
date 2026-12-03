@@ -12,6 +12,7 @@ var agyTurnEndedMarkers = []string{
 	"agent executor error:",
 	"failed to construct executor",
 	"generating and executing:",
+	"pre-invocation hook:",
 }
 
 // supervisorTriggerForLine decides whether one line of the agy log file should
@@ -50,15 +51,43 @@ func supervisorTrigger(line string, authReady bool) (agyErrorInfo, bool) {
 	return info, true
 }
 
+func isGlogErrorOrFatalPrefix(s string) bool {
+	if len(s) < 6 || (s[0] != 'E' && s[0] != 'F') || s[5] != ' ' {
+		return false
+	}
+	for i := 1; i <= 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // supervisorFatalHaltForLine reports fail-closed account halts (TOS_VIOLATION
 // and VALIDATION_REQUIRED / verify_required) from a child agy log line so the
 // supervisor can persist CircuitOpen / verify_required and stop auto-swap
 // instead of cascading onto another account.
+//
+// All glog E/F lines from core backend and executor sources are scanned before
+// core agyNoiseSources filtering, while always-ignore external/MCP/monitor
+// sources and non-error info/plain continuation lines stay excluded.
 func supervisorFatalHaltForLine(line string) (agyErrorInfo, bool) {
-	if !isRealAgyLogErrorLine(line) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
 		return agyErrorInfo{}, false
 	}
-	return supervisorFatalHalt(line)
+	if agyLogLinePattern.MatchString(trimmed) {
+		return supervisorFatalHalt(trimmed)
+	}
+	if !isRealAgyLogErrorLine(trimmed) {
+		return agyErrorInfo{}, false
+	}
+	if !isGlogErrorOrFatalPrefix(trimmed) &&
+		!strings.Contains(trimmed, "errorreport.go") &&
+		!containsAny(strings.ToLower(trimmed), agyExecutorMarkers) {
+		return agyErrorInfo{}, false
+	}
+	return supervisorFatalHalt(trimmed)
 }
 
 // supervisorFatalHaltForOutput is supervisorFatalHaltForLine for piped
@@ -74,20 +103,6 @@ func supervisorFatalHalt(line string) (agyErrorInfo, bool) {
 	info := classifyAgyErrorLine(line)
 	if info.Class == agyErrClassTOS || info.Class == agyErrClassVerify {
 		return info, true
-	}
-	// Also catch TOS_VIOLATION / VALIDATION_REQUIRED returned by loadCodeAssist
-	// in the child log (which classifyAgyErrorLine filters as a background prefix).
-	body, source, ok := parseAgyErrorLogBody(line)
-	if !ok || (source != "" && agyNoiseSources[source]) {
-		return agyErrorInfo{}, false
-	}
-	lower := strings.ToLower(body)
-	if !strings.HasPrefix(lower, "failed to get load code assist response") {
-		return agyErrorInfo{}, false
-	}
-	switch cls := classifyAgyErrorMessage(lower); cls {
-	case agyErrClassTOS, agyErrClassVerify:
-		return agyErrorInfo{Class: cls, Action: agyErrorActions[cls]}, true
 	}
 	return agyErrorInfo{}, false
 }
@@ -194,6 +209,8 @@ func recoveryHaltReason(class agyErrorClass) string {
 	}
 	return strings.ToLower(autoSwapReasonLabel(string(class))) + " again right after the last recovery; stopping auto-swap"
 }
+
+const proactiveLowQuotaPromptLead = "Session moved to another account proactively on low quota."
 
 // recoveryPromptLead is the first sentence of the relaunch prompt: what
 // happened to the previous session, so the agent does not guess.

@@ -451,3 +451,159 @@ func TestWindowsCleanSummaryBanner(t *testing.T) {
 		})
 	}
 }
+
+func TestPTYInputBoundedEscapeCarryDoesNotFreezeDraftTracking(t *testing.T) {
+	t.Run("unterminated OSC/DCS exceeding cap terminates and resumes tracking", func(t *testing.T) {
+		var dst bytes.Buffer
+		in := newPTYInput(&dst)
+		// Send an unterminated OSC sequence with payload exceeding maxEscapeStringLen.
+		junk := "\x1b]0;" + strings.Repeat("a", maxEscapeStringLen+32)
+		if err := in.forwardUser([]byte(junk)); err != nil {
+			t.Fatal(err)
+		}
+		if len(in.carry) > maxEscapeStringLen {
+			t.Fatalf("in.carry len = %d, exceeded maxEscapeStringLen=%d", len(in.carry), maxEscapeStringLen)
+		}
+		// Subsequent draft text and Enter must track normally without being frozen.
+		if err := in.forwardUser([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+		if !in.hasDraft() {
+			t.Fatal("expected draft tracking to resume after bounded unterminated OSC")
+		}
+		if err := in.forwardUser([]byte("\r")); err != nil {
+			t.Fatal(err)
+		}
+		if in.hasDraft() {
+			t.Fatal("expected Enter to reset draft after bounded unterminated OSC")
+		}
+	})
+
+	t.Run("short unterminated OSC/DCS before Enter still lets Enter clear draft", func(t *testing.T) {
+		var dst bytes.Buffer
+		in := newPTYInput(&dst)
+		if err := in.forwardUser([]byte("draft")); err != nil {
+			t.Fatal(err)
+		}
+		if !in.hasDraft() {
+			t.Fatal("expected draft before unterminated DCS")
+		}
+		if err := in.forwardUser([]byte("\x1bPpartial")); err != nil {
+			t.Fatal(err)
+		}
+		if err := in.forwardUser([]byte("\r")); err != nil {
+			t.Fatal(err)
+		}
+		if in.hasDraft() {
+			t.Fatal("Enter after short unterminated DCS must clear draft instead of staying frozen")
+		}
+		if len(in.carry) != 0 {
+			t.Fatalf("expected carry cleared after Enter recovery, got %d bytes", len(in.carry))
+		}
+	})
+}
+
+func TestPTYInputSlashAutocompleteEnterKeepsDraftUntilSubmitted(t *testing.T) {
+	cases := []struct {
+		name      string
+		chunks    []string
+		wantDraft bool
+	}{
+		{"partial /com + first enter selects from menu without clearing draft", []string{"/com\r"}, true},
+		{"partial /com + kitty enter selects from menu without clearing draft", []string{"/com\x1b[13u"}, true},
+		{"partial /com + first enter + second enter submits and clears draft", []string{"/com\r", "\r"}, false},
+		{"slash + down arrow + first enter selects menu item without clearing draft", []string{"/\x1b[B\r"}, true},
+		{"slash + down arrow + first enter + second enter clears draft", []string{"/\x1b[B\r", "\r"}, false},
+		{"partial /com + tab + enter keeps draft until second enter", []string{"/com\t\r"}, true},
+		{"partial /com + first enter + ctrl-u clears draft", []string{"/com\r", "\x15"}, false},
+		{"partial /com + first enter + ctrl-c clears draft", []string{"/com\r", "\x03"}, false},
+		{"non-slash text + enter still clears immediately", []string{"hello\r"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst bytes.Buffer
+			in := newPTYInput(&dst)
+			for _, chunk := range tc.chunks {
+				if err := in.forwardUser([]byte(chunk)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := in.hasDraft(); got != tc.wantDraft {
+				t.Fatalf("hasDraft() = %v, want %v (chunks=%q)", got, tc.wantDraft, tc.chunks)
+			}
+		})
+	}
+
+	t.Run("submitting /compact records manual compact timestamp", func(t *testing.T) {
+		var dst bytes.Buffer
+		in := newPTYInput(&dst)
+		before := time.Now().UnixNano()
+		_ = in.forwardUser([]byte("/compact\r"))
+		if !in.manualCompactSince(before - 1) {
+			t.Fatal("expected direct /compact + Enter to record manualCompactSince")
+		}
+
+		in2 := newPTYInput(&dst)
+		before2 := time.Now().UnixNano()
+		_ = in2.forwardUser([]byte("/com\r"))
+		if in2.manualCompactSince(before2 - 1) {
+			t.Fatal("first Enter selecting /compact from autocomplete must not mark submitted yet")
+		}
+		_ = in2.forwardUser([]byte("\r"))
+		if !in2.manualCompactSince(before2 - 1) {
+			t.Fatal("second Enter submitting selected /compact must record manualCompactSince")
+		}
+	})
+}
+
+func TestScreenTrackerStructuredQuotaBannerFallback(t *testing.T) {
+	t.Run("structured agy quota banner with Resets in and Error ID triggers once", func(t *testing.T) {
+		s := &screenTracker{}
+		_, _ = s.Write([]byte("⬢ Gemini 4 Neon\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h33m45s.\nError ID: e23a6c0a-1111-2222-3333-444455556651\n"))
+		info, raw, ok := s.scanQuotaBanner()
+		if !ok {
+			t.Fatal("expected structured quota banner to match")
+		}
+		if info.Class != agyErrClassQuota || info.Family != "gemini" {
+			t.Fatalf("info = %+v, want quota/gemini (raw=%q)", info, raw)
+		}
+		wantDur := time.Hour + 33*time.Minute + 45*time.Second
+		if info.ResetIn != wantDur {
+			t.Fatalf("ResetIn = %v, want %v", info.ResetIn, wantDur)
+		}
+		// Scanning again without new output must NOT re-fire the same banner.
+		if _, _, again := s.scanQuotaBanner(); again {
+			t.Fatal("same banner must not trigger twice")
+		}
+	})
+
+	t.Run("structured third-party quota banner with Error ID only still triggers", func(t *testing.T) {
+		s := &screenTracker{}
+		_, _ = s.Write([]byte("\x1b[33m⚠ Third-party quota reached. Please switch to Gemini models.\x1b[0m\nError ID: abcdef12-3456-7890-abcd-ef1234567890\n"))
+		info, _, ok := s.scanQuotaBanner()
+		if !ok {
+			t.Fatal("expected third-party quota banner with Error ID to match")
+		}
+		if info.Class != agyErrClassQuota || info.Family != "claude" {
+			t.Fatalf("info = %+v, want quota/claude", info)
+		}
+	})
+
+	t.Run("model prose quoting quota text never false-triggers", func(t *testing.T) {
+		proseCases := []string{
+			"The user reported seeing Individual quota reached. Resets in 1h30m.\n",
+			"> ⚠ Individual quota reached. Resets in 1h30m.\n> Error ID: e23a6c0a-1111-2222-3333-444455556651\n",
+			"- ⚠ Individual quota reached. Resets in 1h30m.\n",
+			"`⚠ Individual quota reached. Resets in 1h30m.` Error ID: abcdef123456\n",
+			"\"⚠ Individual quota reached. Resets in 1h30m. Error ID: abcdef123456\"\n",
+			"⚠ Individual quota reached without any reset duration or error id.\n",
+		}
+		for _, prose := range proseCases {
+			s := &screenTracker{}
+			_, _ = s.Write([]byte(prose))
+			if info, _, ok := s.scanQuotaBanner(); ok {
+				t.Fatalf("prose falsely triggered quota banner: %q -> %+v", prose, info)
+			}
+		}
+	})
+}

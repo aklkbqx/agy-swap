@@ -14,10 +14,11 @@ func listApp() (*Application, *tuiState) {
 	group := func(f float64) map[string]any {
 		return poolGroup("gemini", "Gemini models", poolBucket("weekly", f, 100*time.Hour))
 	}
+	cg := poolGroup("third_party", "Claude and GPT models", poolBucket("weekly", 1.0, 100*time.Hour))
 	state := rowsState(map[string]Account{
-		"a@example.invalid": namedPoolAccount("Alpha User", group(0.9)),
-		"b@example.invalid": namedPoolAccount("Beta User", group(0.5)),
-		"c@example.invalid": namedPoolAccount("Gamma User", group(0.2)),
+		"a@example.invalid": namedPoolAccount("Alpha User", group(0.9), cg),
+		"b@example.invalid": namedPoolAccount("Beta User", group(0.5), cg),
+		"c@example.invalid": namedPoolAccount("Gamma User", group(0.2), cg),
 	}, "a@example.invalid", "b@example.invalid", "c@example.invalid")
 	state.active = "a@example.invalid"
 	state.selectedEmail = "b@example.invalid"

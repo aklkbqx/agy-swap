@@ -704,3 +704,100 @@ esac
 		t.Fatalf("v2.27.0 wrapper missing conversations was not upgraded:\n%s", string(upgraded))
 	}
 }
+
+func TestReconcileActiveSessionSkipsWhileLoginInProgress(t *testing.T) {
+	app, _, _ := newSessionGuardTestApp(t)
+	tokA := tokenBlob(t, "a@example.com", true, "refresh-a", time.Now().Add(time.Hour))
+	accs := NewAccounts()
+	accA := newAccount("a@example.com", "Account A", tokA)
+	rememberTokenExpiry(accA, tokA)
+	accs.Set("a@example.com", accA)
+	if err := app.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	if !app.credentials.ApplyWithoutReload(context.Background(), tokA, "a@example.com") {
+		t.Fatal("failed to apply initial session")
+	}
+	// Simulate interactive browser login clearing disk files while holding sentinel.
+	cleanup := writeLoginInProgress(app.paths)
+	defer cleanup()
+	if err := os.WriteFile(app.paths.OAuthToken, []byte(`{"token":{"access_token":"in-flight","refresh_token":"in-flight-refresh"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := app.reconcileActiveSessionLoaded(context.Background()); got != nil {
+		t.Fatalf("expected reconcileActiveSessionLoaded to skip while login-in-progress sentinel is live, got %v", got)
+	}
+	after, err := os.ReadFile(app.paths.OAuthToken)
+	if err != nil || !strings.Contains(string(after), "in-flight") {
+		t.Fatalf("expected reconcileActiveSessionLoaded to leave in-flight login token untouched, got err=%v content=%q", err, string(after))
+	}
+	cleanup()
+	if hasLiveLoginInProgress(app.paths) {
+		t.Fatal("expected cleanup to remove login-in-progress sentinel")
+	}
+}
+
+func TestEnsureAgyLauncherGuardPassesHelpAndVersionAfterFlags(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper test")
+	}
+	dir := t.TempDir()
+	realLog := filepath.Join(dir, "real.log")
+	swapLog := filepath.Join(dir, "swap.log")
+	realBin := filepath.Join(dir, "agy.real")
+	swapBin := filepath.Join(dir, "agy-swap")
+	reloadMarker := filepath.Join(dir, "reload-marker")
+	autoMarker := filepath.Join(dir, ".auto-swap-enabled")
+
+	if err := os.WriteFile(realBin, []byte("#!/bin/sh\necho \"REAL:$*\" >> \""+realLog+"\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swapBin, []byte("#!/bin/sh\necho \"SWAP:$*\" >> \""+swapLog+"\"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(autoMarker, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapperPath := filepath.Join(dir, "agy")
+	script := buildAgyLauncherScriptForPathsWithAutoSwap(realBin, swapBin, reloadMarker, autoMarker, true)
+	if err := os.WriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, argv := range [][]string{
+		{"--model", "gemini-2.5-pro", "--help"},
+		{"--mode", "plan", "-h"},
+		{"--model", "claude", "--version"},
+		{"--model", "claude", "-v"},
+	} {
+		_ = os.Remove(realLog)
+		_ = os.Remove(swapLog)
+		cmd := exec.Command(wrapperPath, argv...)
+		cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AGY_SWAP_SKIP_SYNC=1"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("wrapper %v failed: %v\n%s", argv, err, out)
+		}
+		if swapBytes, _ := os.ReadFile(swapLog); len(swapBytes) > 0 {
+			t.Fatalf("argv %v must NOT delegate to agy-swap run --auto-swap, got %q", argv, string(swapBytes))
+		}
+		realBytes, _ := os.ReadFile(realLog)
+		want := "REAL:" + strings.Join(argv, " ")
+		if !strings.Contains(string(realBytes), want) {
+			t.Fatalf("argv %v expected %q in real.log, got %q", argv, want, string(realBytes))
+		}
+	}
+
+	// Literal prompt value "--help" after --prompt must still delegate to auto-swap.
+	_ = os.Remove(realLog)
+	_ = os.Remove(swapLog)
+	cmd := exec.Command(wrapperPath, "--prompt", "--help")
+	cmd.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AGY_SWAP_SKIP_SYNC=1"}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper --prompt --help failed: %v\n%s", err, out)
+	}
+	if swapBytes, _ := os.ReadFile(swapLog); !strings.Contains(string(swapBytes), "run --auto-swap") {
+		t.Fatalf("--prompt --help should still delegate to auto-swap, got swap=%q real=%q", string(swapBytes), func() string { b, _ := os.ReadFile(realLog); return string(b) }())
+	}
+}

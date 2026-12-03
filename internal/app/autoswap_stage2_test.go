@@ -81,7 +81,9 @@ func TestAutoSwapLastSwapAtReflectsPostSwapCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	wallStart := time.Now()
 	res := a.attemptGuardrailedAutoSwap(context.Background(), "active@example.invalid", "", "gemini", baseNow)
+	wallElapsed := time.Since(wallStart)
 	if !res.Swapped || res.TargetEmail != "backup@example.invalid" {
 		t.Fatalf("expected swap to backup@example.invalid, got %+v", res)
 	}
@@ -90,8 +92,8 @@ func TestAutoSwapLastSwapAtReflectsPostSwapCompletion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse LastSwapAt %q failed: %v", state.LastSwapAt, err)
 	}
-	if !lastAt.After(baseNow) || lastAt.Sub(baseNow) >= 2*time.Second {
-		t.Fatalf("expected LastSwapAt to reflect post-swap completion just after baseNow (%s), got %s", isoTime(baseNow), state.LastSwapAt)
+	if !lastAt.After(baseNow) || lastAt.Sub(baseNow) > wallElapsed+2*time.Second {
+		t.Fatalf("expected LastSwapAt to reflect post-swap completion just after baseNow (%s, wall=%v), got %s", isoTime(baseNow), wallElapsed, state.LastSwapAt)
 	}
 }
 

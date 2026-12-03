@@ -106,6 +106,64 @@ func (q *QuotaService) FetchForAdd(ctx context.Context, account Account) (map[st
 	return q.fetchWithOptions(ctx, account, true)
 }
 
+// ProbeForAdd probes an in-memory Account during `agy-swap add` with onboarding
+// and a fresh model catalog enabled, without reading or writing accounts.json
+// or quota-cache.json on disk. It populates quota_snapshot, cloud_project_cache,
+// eligibility, and any rotated token_data in place, and clears stale
+// token_status ("reauth_required") and backoff_until on success.
+func (q *QuotaService) ProbeForAdd(ctx context.Context, acc *Account) error {
+	if q == nil || q.demo || acc == nil || *acc == nil {
+		return nil
+	}
+	target := *acc
+	work := copyAccount(target)
+	snap, _, fetchErr := q.fetchCloudOrHub(ctx, work, true, true)
+	now := q.clock().UTC()
+
+	if updated := getString(work, "token_data"); updated != "" && updated != getString(target, "token_data") {
+		target["token_data"] = updated
+		delete(target, "secret_ref")
+		rememberTokenExpiry(target, updated)
+	}
+	if projCache := getMap(work["cloud_project_cache"]); projCache != nil {
+		target["cloud_project_cache"] = deepCopyMap(projCache)
+	} else if _, had := target["cloud_project_cache"]; had && fetchErr != nil && shouldForgetProject(fetchErr) {
+		delete(target, "cloud_project_cache")
+	}
+
+	var ineligible *eligibilityError
+	isIneligible := errors.As(fetchErr, &ineligible)
+	switch {
+	case isIneligible:
+		target["eligibility"] = ineligible.record(now)
+	case shouldClearEligibility(target, fetchErr):
+		delete(target, "eligibility")
+	}
+
+	if fetchErr != nil {
+		if !isIneligible && authInvalidationError(fetchErr) {
+			setAccountReauthRequired(target)
+		}
+		return fetchErr
+	}
+
+	clearAccountReauthRequiredOnAccount(target)
+	delete(target, "backoff_until")
+	if ga := strings.TrimSpace(getString(work, "gemini_absent_in_models")); ga != "" {
+		target["gemini_absent_in_models"] = ga
+	} else {
+		delete(target, "gemini_absent_in_models")
+	}
+	if gf, _ := work["gemini_from_models"].(bool); gf {
+		target["gemini_from_models"] = true
+	} else {
+		delete(target, "gemini_from_models")
+	}
+	target["quota_snapshot"] = snap
+	reconcileSnapshotLogLimits(target)
+	return nil
+}
+
 func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard bool) (quotaProject, bool, error) {
 	if memo, ok := q.rememberedProject(account, email); ok {
 		return memo, true, nil
@@ -215,6 +273,15 @@ func (q *QuotaService) resolveGeminiGroup(account Account, groups []any, notes [
 	if hasQuotaGroup(groups, "gemini") {
 		delete(account, "gemini_absent_in_models")
 		account["gemini_from_models"] = false
+		if modelsLoaded || forceModels || !modelCatalogFresh(account, now) {
+			if list, loadErr := loadModels(); loadErr == nil {
+				if perModel := geminiGroupFromModels(list, now.Add(q.http.clockSkew())); perModel != nil {
+					if mergeTighterGeminiModelBucket(groups, perModel) {
+						notes = append(notes, "gemini: merged tighter per-model quota from the model list")
+					}
+				}
+			}
+		}
 		return groups, notes
 	}
 	skipLookup := !forceModels && !tierChanged && !modelsLoaded && modelCatalogFresh(account, now) && geminiAbsentFresh(account, now)
@@ -284,8 +351,9 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		q.rememberProject(account, email, memo)
 	}
 	tierName := firstString(tierNames[tierID], cleanText(firstString(memo.tier["name"], tierID)))
-	groups, notes := quotaGroupsFromSummary(summary)
+	groups, notes := quotaGroupsFromSummaryAt(summary, now)
 	groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
+	groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
 	if q.diagnostics != nil && len(notes) > 0 {
 		fmt.Fprint(q.diagnostics, "quota: summary\n  "+strings.Join(notes, "\n  ")+"\n")
 	}
@@ -377,12 +445,150 @@ func (q *QuotaService) onboardProjectFor(ctx context.Context, access, authMethod
 	return project, map[string]any{"id": tierID}, nil
 }
 
+func unusedBucketDefaultReset(window string, now time.Time) string {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	switch strings.ToLower(strings.TrimSpace(window)) {
+	case "5h":
+		return isoTime(now.UTC().Add(5 * time.Hour))
+	case "weekly":
+		return isoTime(now.UTC().Add(7 * 24 * time.Hour))
+	default:
+		return isoTime(now.UTC().Add(24 * time.Hour))
+	}
+}
+
+func (q *QuotaService) resolveThirdPartyGroup(account Account, groups []any, notes []string, now time.Time, forceModels, modelsLoaded bool, loadModels func() (map[string]any, error)) ([]any, []string) {
+	if hasQuotaGroup(groups, poolThirdParty) {
+		return groups, notes
+	}
+	if modelsLoaded || forceModels || !modelCatalogFresh(account, now) {
+		if list, loadErr := loadModels(); loadErr == nil && list != nil {
+			if tp, synthesized := thirdPartyGroupFromModels(list, now.Add(q.http.clockSkew()), now); tp != nil {
+				groups = append(groups, tp)
+				if synthesized {
+					notes = append(notes, "third_party: synthesized 100% unused window from available Claude/GPT models")
+				} else {
+					notes = append(notes, "third_party: read from the model list, the summary has no Claude/GPT group")
+				}
+			}
+		}
+		return groups, notes
+	}
+	if catalog, _, ok := storedModelCatalog(account); ok && poolCooldownRemaining(account, poolThirdParty, now) <= 0 {
+		if catalogHasThirdPartyAvailable(catalog) {
+			groups = append(groups, map[string]any{
+				"id":   poolThirdParty,
+				"name": "Claude and GPT models",
+				"buckets": []any{
+					map[string]any{
+						"id":                 "3p-weekly",
+						"name":               "Weekly",
+						"window":             "weekly",
+						"remaining_fraction": 1.0,
+						"reset_at":           unusedBucketDefaultReset("weekly", now),
+					},
+				},
+			})
+			notes = append(notes, "third_party: synthesized 100% unused window from fresh model catalog")
+		}
+	}
+	return groups, notes
+}
+
+func catalogHasThirdPartyAvailable(catalog map[string]any) bool {
+	for _, item := range getSlice(catalog["available"]) {
+		id, _ := item.(string)
+		fam := modelFamily(id)
+		if fam == "claude" || fam == "gpt" {
+			return true
+		}
+	}
+	return false
+}
+
+// thirdPartyGroupFromModels reads Claude/GPT quota from fetchAvailableModels
+// when retrieveUserQuotaSummary omits third_party (e.g., brand-new accounts
+// whose 3P window has never been used yet). If any entitled 3P model reports
+// explicit quotaInfo with resetTime, the tightest real quota is used. Otherwise,
+// if entitled 3P models are available and none report partial (< 0.99) quota, a
+// 100% unused weekly bucket is synthesized.
+func thirdPartyGroupFromModels(models map[string]any, skewedNow, now time.Time) (group map[string]any, synthesized bool) {
+	var (
+		foundDated      bool
+		fraction        float64
+		resetAt         time.Time
+		resetRaw        string
+		hasEntitled     bool
+		hasPartialNoRst bool
+	)
+	for id, entry := range getMap(models["models"]) {
+		lowerID := strings.ToLower(strings.TrimSpace(id))
+		if strings.HasSuffix(lowerID, disabledModelSuffix) {
+			continue
+		}
+		fam := modelFamily(lowerID)
+		if fam != "claude" && fam != "gpt" {
+			continue
+		}
+		hasEntitled = true
+		info := getMap(getMap(entry)["quotaInfo"])
+		if info == nil {
+			continue
+		}
+		rawReset := getString(info, "resetTime")
+		if at, err := parseUTC(rawReset); err == nil {
+			value, ok := getFloat(info["remainingFraction"])
+			if !ok {
+				value = 0
+			}
+			value = max(0, min(1, value))
+			if !foundDated || value < fraction || (value == fraction && at.Before(resetAt)) {
+				foundDated, fraction, resetAt, resetRaw = true, value, at, rawReset
+			}
+			continue
+		}
+		if value, ok := getFloat(info["remainingFraction"]); ok && value < 0.99 {
+			hasPartialNoRst = true
+		}
+	}
+	if foundDated {
+		window, name := "weekly", "Weekly"
+		if resetAt.Sub(skewedNow) <= 5*time.Hour+10*time.Minute {
+			window, name = "5h", "5-Hour"
+		}
+		return map[string]any{
+			"id":   poolThirdParty,
+			"name": "Claude and GPT models",
+			"buckets": []any{
+				map[string]any{"id": "3p-" + window, "name": name, "window": window, "remaining_fraction": fraction, "reset_at": resetRaw},
+			},
+		}, false
+	}
+	if !hasEntitled || hasPartialNoRst {
+		return nil, false
+	}
+	return map[string]any{
+		"id":   poolThirdParty,
+		"name": "Claude and GPT models",
+		"buckets": []any{
+			map[string]any{"id": "3p-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_at": unusedBucketDefaultReset("weekly", now)},
+		},
+	}, true
+}
+
 // quotaGroupsFromSummary turns Google's quota summary into saved groups. Each
 // group is named by its bucket ids (see quotaPoolForBucket), groups that share
 // a name are merged, and buckets without a well-formed window, a remaining
-// fraction or a reset time are skipped. The notes say what happened to every
+// fraction or a reset time are skipped (except unused 100% buckets when a
+// group has no dated buckets at all). The notes say what happened to every
 // bucket so a missing model group can be explained.
 func quotaGroupsFromSummary(summary map[string]any) ([]any, []string) {
+	return quotaGroupsFromSummaryAt(summary, time.Now().UTC())
+}
+
+func quotaGroupsFromSummaryAt(summary map[string]any, now time.Time) ([]any, []string) {
 	groups := make([]any, 0)
 	byID := make(map[string]map[string]any)
 	notes := []string{"response fields: " + sortedKeys(summary)}
@@ -392,7 +598,12 @@ func quotaGroupsFromSummary(summary map[string]any) ([]any, []string) {
 		groupID := ""
 		buckets := make([]any, 0)
 		type verdict struct{ id, window, reason string }
+		type unusedCandidate struct {
+			bucket     map[string]any
+			verdictIdx int
+		}
 		var verdicts []verdict
+		var unusedFallbacks []unusedCandidate
 		for _, rawBucket := range getSlice(group["buckets"]) {
 			bucket := getMap(rawBucket)
 			id := cleanText(getString(bucket, "bucketId"))
@@ -411,16 +622,40 @@ func quotaGroupsFromSummary(summary map[string]any) ([]any, []string) {
 				// the 5-hour limit while the weekly limit is used up.
 				verdicts = append(verdicts, verdict{id, window, "skipped, disabled"})
 				continue
-			case !ok:
-				verdicts = append(verdicts, verdict{id, window, "skipped, no remaining fraction"})
-				continue
 			case reset == "":
 				verdicts = append(verdicts, verdict{id, window, "skipped, no reset time"})
+				if ok && fraction >= 0.99 {
+					unusedFallbacks = append(unusedFallbacks, unusedCandidate{
+						bucket: map[string]any{
+							"id":                 id,
+							"name":               cleanText(firstString(bucket["displayName"], window)),
+							"window":             window,
+							"remaining_fraction": max(0, min(1, fraction)),
+							"reset_at":           unusedBucketDefaultReset(window, now),
+						},
+						verdictIdx: len(verdicts) - 1,
+					})
+				}
 				continue
+			case !ok:
+				// Protobuf3 JSON omits zero-valued remainingFraction on exhausted buckets.
+				// When an enabled bucket has a resetTime and no remainingFraction field,
+				// treat it as 0.0 (consistent with geminiGroupFromModels).
+				if _, exists := bucket["remainingFraction"]; exists {
+					verdicts = append(verdicts, verdict{id, window, "skipped, no remaining fraction"})
+					continue
+				}
+				fraction = 0
 			}
 			fraction = max(0, min(1, fraction))
 			buckets = append(buckets, map[string]any{"id": id, "name": cleanText(firstString(bucket["displayName"], window)), "window": window, "remaining_fraction": fraction, "reset_at": reset})
 			verdicts = append(verdicts, verdict{id, window, ""})
+		}
+		if len(buckets) == 0 && len(unusedFallbacks) > 0 {
+			for _, cand := range unusedFallbacks {
+				buckets = append(buckets, cand.bucket)
+				verdicts[cand.verdictIdx].reason = ""
+			}
 		}
 		keep := groupID != "" && len(buckets) > 0
 		if keep {
@@ -458,6 +693,52 @@ func hasQuotaGroup(groups []any, id string) bool {
 	return false
 }
 
+func mergeTighterGeminiModelBucket(groups []any, perModel map[string]any) bool {
+	modelBuckets := getSlice(perModel["buckets"])
+	if len(modelBuckets) == 0 {
+		return false
+	}
+	cand := getMap(modelBuckets[0])
+	candWin := getString(cand, "window")
+	candFrac, ok := getFloat(cand["remaining_fraction"])
+	if candWin == "" || !ok {
+		return false
+	}
+	for _, raw := range groups {
+		group := getMap(raw)
+		if getString(group, "id") != poolGemini {
+			continue
+		}
+		existing := getSlice(group["buckets"])
+		if len(existing) >= 8 {
+			return false
+		}
+		hasWindow := false
+		tightest := 1.0
+		for _, rb := range existing {
+			b := getMap(rb)
+			if getString(b, "window") != candWin {
+				continue
+			}
+			if f, fOK := getFloat(b["remaining_fraction"]); fOK {
+				if !hasWindow || f < tightest {
+					hasWindow = true
+					tightest = f
+				}
+			}
+		}
+		if hasWindow && candFrac >= tightest {
+			return false
+		}
+		if !hasWindow && candFrac > 0 {
+			return false
+		}
+		group["buckets"] = append(existing, cand)
+		return true
+	}
+	return false
+}
+
 // geminiGroupFromModels builds the Gemini group from the model list. Every
 // Gemini model of an account reports the same quota, so the tightest model
 // stands for the group. A model with a reset time but no fraction is empty
@@ -471,8 +752,9 @@ func geminiGroupFromModels(models map[string]any, now time.Time) map[string]any 
 		resetRaw string
 	)
 	for id, entry := range getMap(models["models"]) {
-		if !strings.HasPrefix(id, "gemini-") || strings.Contains(id, "-argon") {
-			// Argon models carry the Argon pool, not the Gemini one.
+		lowerID := strings.ToLower(strings.TrimSpace(id))
+		if !strings.HasPrefix(lowerID, "gemini-") || strings.Contains(lowerID, "-argon") || strings.HasSuffix(lowerID, disabledModelSuffix) {
+			// Argon models carry the Argon pool, and disabled models are not entitled.
 			continue
 		}
 		info := getMap(getMap(entry)["quotaInfo"])

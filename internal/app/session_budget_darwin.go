@@ -29,16 +29,25 @@ func countExactProcessesFast(name string) int {
 	return count
 }
 
-func readDarwinCompressorAndSwapMB() (compMB, swapMB int64) {
+func probeHostMemory() HostMemorySnapshot {
+	snap := HostMemorySnapshot{Supported: true}
+	if memBytes, err := unix.SysctlUint64("hw.memsize"); err == nil {
+		snap.TotalMemMB = int64(memBytes / (1024 * 1024))
+	}
 	if compBytes, err := unix.SysctlUint64("vm.compressor_bytes_used"); err == nil {
-		compMB = int64(compBytes / (1024 * 1024))
+		snap.CompressorBytes = int64(compBytes)
+		snap.CompressorMB = int64(compBytes / (1024 * 1024))
 	}
 	if raw, err := unix.SysctlRaw("vm.swapusage"); err == nil && len(raw) >= 24 {
 		// struct xsw_usage: xsu_total[0:8], xsu_avail[8:16], xsu_used[16:24]
 		usedBytes := binary.LittleEndian.Uint64(raw[16:24])
-		swapMB = int64(usedBytes / (1024 * 1024))
+		snap.SwapUsedBytes = int64(usedBytes)
+		snap.SwapUsedMB = int64(usedBytes / (1024 * 1024))
 	}
-	return compMB, swapMB
+	if level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level"); err == nil {
+		snap.VMPressureLevel = int(level)
+	}
+	return snap
 }
 
 func probeLocalSessionBudget(maxSessions int, maxCompMB int64) LocalSessionBudget {
@@ -53,7 +62,7 @@ func probeLocalSessionBudget(maxSessions int, maxCompMB int64) LocalSessionBudge
 		defer wg.Done()
 		claudeCount = countExactProcessesFast("claude")
 	}()
-	compMB, swapMB := readDarwinCompressorAndSwapMB()
+	mem := probeHostMemory()
 	wg.Wait()
-	return evaluateLocalSessionBudget(agyCount, claudeCount, compMB, swapMB, maxSessions, maxCompMB)
+	return evaluateLocalSessionBudgetWithMemory(agyCount, claudeCount, mem, maxSessions, maxCompMB)
 }

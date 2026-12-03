@@ -1,0 +1,729 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aklkbqx/agy-swap/v2/internal/daemon/providers"
+)
+
+const (
+	defaultSwitchOutThresholdPct = 5.0
+	defaultShellWaitTimeout      = 4 * time.Second
+	defaultShellPollInterval     = 150 * time.Millisecond
+)
+
+// Supervisor orchestrates turn-boundary auto-swap and opt-in cross-provider
+// failover directly over herdr-core (`hc`) PTYs without nested double-PTYs.
+type Supervisor struct {
+	hc                HCClient
+	registry          *providers.Registry
+	gov               *Governor
+	handoff           *HandoffEngine
+	dryRun            bool
+	now               func() time.Time
+	onEvent           func(Event)
+	shellWaitTimeout  time.Duration
+	shellPollInterval time.Duration
+
+	mu            sync.Mutex
+	thresholdPct  float64
+	lastActionAt  string
+	lastAction    string
+	activeActions map[string]bool // terminalID -> swap in progress
+}
+
+func NewSupervisor(hc HCClient, registry *providers.Registry, gov *Governor, handoff *HandoffEngine, dryRun bool) *Supervisor {
+	return &Supervisor{
+		hc:                hc,
+		registry:          registry,
+		gov:               gov,
+		handoff:           handoff,
+		dryRun:            dryRun,
+		now:               time.Now,
+		shellWaitTimeout:  defaultShellWaitTimeout,
+		shellPollInterval: defaultShellPollInterval,
+		thresholdPct:      defaultSwitchOutThresholdPct,
+		activeActions:     map[string]bool{},
+	}
+}
+
+func (s *Supervisor) SetEventSink(fn func(Event)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onEvent = fn
+}
+
+func (s *Supervisor) emit(kind string, data any) {
+	s.mu.Lock()
+	fn := s.onEvent
+	s.mu.Unlock()
+	if fn != nil {
+		fn(Event{Type: kind, Data: data})
+	}
+}
+
+func (s *Supervisor) recordAction(desc string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastActionAt = s.now().UTC().Format(time.RFC3339)
+	s.lastAction = desc
+}
+
+func (s *Supervisor) Summary(globalAgyEnabled bool, fleet []FleetSession) AutoSwapSummary {
+	supervised := 0
+	for _, f := range fleet {
+		if f.AutoSwap {
+			supervised++
+		}
+	}
+	s.mu.Lock()
+	lastAt := s.lastActionAt
+	lastAct := s.lastAction
+	s.mu.Unlock()
+	return AutoSwapSummary{
+		GlobalAgyEnabled: globalAgyEnabled,
+		SupervisorActive: s.hc != nil && s.hc.Available(),
+		SupervisedPanes:  supervised,
+		DryRun:           s.dryRun,
+		LastActionAt:     lastAt,
+		LastAction:       lastAct,
+	}
+}
+
+// MergeFleet combines live herdr-core terminals (with labels + OSC 7501 state)
+// with local process telemetry (RSS MB, CPU%, swap counts).
+func (s *Supervisor) MergeFleet(ctx context.Context, local []FleetSession) []FleetSession {
+	if s.hc == nil || !s.hc.Available() {
+		return local
+	}
+	terms, err := s.hc.ListTerminals(ctx)
+	if err != nil {
+		return local
+	}
+	localByPID := make(map[int]FleetSession, len(local))
+	usedPID := make(map[int]bool, len(local))
+	for _, ls := range local {
+		if ls.PID > 0 {
+			localByPID[ls.PID] = ls
+		}
+	}
+
+	out := make([]FleetSession, 0, len(terms)+len(local))
+	for _, term := range terms {
+		provider := inferTerminalProvider(term)
+		if provider == "" {
+			continue
+		}
+		cwd := term.EffectiveCWD()
+		proj := ""
+		if cwd != "" {
+			proj = filepath.Base(filepath.Clean(cwd))
+		}
+		state := normalizeTerminalState(term)
+		fs := FleetSession{
+			TerminalID:    term.EffectiveID(),
+			PID:           term.EffectivePID(),
+			Provider:      provider,
+			Account:       strings.TrimSpace(term.Labels["herdr.account"]),
+			AccountScope:  strings.TrimSpace(term.Labels["herdr.account_scope"]),
+			SessionID:     strings.TrimSpace(term.Labels["agent.session"]),
+			CWD:           cwd,
+			Project:       proj,
+			State:         state,
+			AutoSwap:      isAutoSwapLabelOn(term.Labels["herdr.auto_swap"]),
+			FailoverChain: parseFailoverChain(term.Labels["herdr.failover_chain"]),
+			Labels:        term.Labels,
+		}
+		matchedPID, ls, ok := matchLocalSessionByPID(localByPID, term)
+		if ok {
+			usedPID[matchedPID] = true
+			fs.PID = matchedPID
+			fs.RSSMB = ls.RSSMB
+			fs.CPUPct = ls.CPUPct
+			fs.SwapCount = ls.SwapCount
+			if fs.Account == "" {
+				fs.Account = ls.Account
+			}
+		}
+		out = append(out, fs)
+	}
+	for _, ls := range local {
+		if ls.PID > 0 && usedPID[ls.PID] {
+			continue
+		}
+		out = append(out, ls)
+	}
+	return out
+}
+
+// TogglePaneAutoSwap stamps `herdr.auto_swap` (and optional `herdr.failover_chain`)
+// on a live terminal pane via `hc label` — instant toggle with zero restart!
+func (s *Supervisor) TogglePaneAutoSwap(ctx context.Context, req AutoSwapRequest) error {
+	if s.hc == nil || !s.hc.Available() {
+		return errors.New("herdr-core (hc) is unavailable")
+	}
+	tid := strings.TrimSpace(req.TerminalID)
+	if tid == "" {
+		return errors.New("terminal_id is required for pane-scoped auto-swap toggle")
+	}
+	val := "off"
+	if req.Enabled {
+		val = "on"
+	}
+	labels := map[string]string{"herdr.auto_swap": val}
+	if len(req.FailoverChain) > 0 {
+		cleaned := make([]string, 0, len(req.FailoverChain))
+		for _, p := range req.FailoverChain {
+			if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+				cleaned = append(cleaned, p)
+			}
+		}
+		labels["herdr.failover_chain"] = strings.Join(cleaned, ",")
+	}
+	if err := s.hc.SetLabels(ctx, tid, labels); err != nil {
+		return err
+	}
+	s.recordAction(fmt.Sprintf("pane %s auto_swap=%s", tid, val))
+	return nil
+}
+
+// ExecuteHandoff generates/uses a redacted `task-brain.handoff.v5` brief and
+// performs in-place, split, or new-tab handoff across accounts or providers.
+func (s *Supervisor) ExecuteHandoff(ctx context.Context, req HandoffRequest) (HandoffResult, error) {
+	targetProvider := strings.ToLower(strings.TrimSpace(req.TargetProvider))
+	if targetProvider == "" {
+		return HandoffResult{}, errors.New("target_provider is required")
+	}
+	placement := strings.ToLower(strings.TrimSpace(req.Placement))
+	if placement == "" {
+		placement = "in-place"
+	}
+	if placement != "in-place" && placement != "split" && placement != "tab" {
+		return HandoffResult{}, fmt.Errorf("invalid placement %q (use in-place, split, or tab)", placement)
+	}
+
+	adapter, ok := s.registry.Get(targetProvider)
+	if !ok {
+		return HandoffResult{}, fmt.Errorf("%w: %s", providers.ErrProviderNotFound, targetProvider)
+	}
+
+	cwd, sourceProvider, terminalTail := s.resolveHandoffSource(ctx, req)
+	handoffFile, err := s.ensureHandoffBrief(cwd, sourceProvider, targetProvider, req.HandoffFile, req.Goal, terminalTail)
+	if err != nil {
+		return HandoffResult{}, err
+	}
+	targetAccount := resolveHandoffTargetAccount(ctx, adapter, req.TargetAccount)
+
+	prompt := fmt.Sprintf("Read %s immediately and continue the active task from current workspace state without repeating completed work.", handoffFile)
+	argv, env, err := buildProviderHandoffArgv(adapter, targetProvider, targetAccount, prompt)
+	if err != nil {
+		return HandoffResult{}, err
+	}
+
+	res := HandoffResult{
+		Executed:       false,
+		Placement:      placement,
+		HandoffFile:    handoffFile,
+		SourceProvider: sourceProvider,
+		TargetProvider: targetProvider,
+		TargetAccount:  targetAccount,
+		LaunchArgv:     argv,
+		LaunchEnv:      env,
+	}
+	if req.DryRun || s.dryRun {
+		res.Warnings = append(res.Warnings, "dry_run: handoff brief written, launch not executed")
+		return res, nil
+	}
+
+	globalSwap := isGlobalProviderAccount(targetProvider, targetAccount)
+	// For global-singleton providers (agy / non-env gemini OAuth), switch global account first.
+	if globalSwap && targetAccount != "" {
+		swapRes, swapErr := adapter.Swap(ctx, providers.SwapRequest{
+			Provider:     targetProvider,
+			Account:      targetAccount,
+			Mode:         "global",
+			NoRestartIDE: true,
+		})
+		if swapErr != nil {
+			res.Warnings = append(res.Warnings, "global swap warning: "+swapErr.Error())
+		} else if len(swapRes.Warnings) > 0 {
+			res.Warnings = append(res.Warnings, swapRes.Warnings...)
+		}
+	}
+
+	if s.hc == nil || !s.hc.Available() {
+		res.Warnings = append(res.Warnings, "hc unavailable: returning launch_argv for caller execution")
+		return res, nil
+	}
+
+	return s.dispatchHandoff(ctx, req, cwd, sourceProvider, globalSwap, res)
+}
+
+func (s *Supervisor) resolveHandoffSource(ctx context.Context, req HandoffRequest) (cwd, sourceProvider, terminalTail string) {
+	cwd = strings.TrimSpace(req.CWD)
+	sourceProvider = strings.TrimSpace(req.SourceProvider)
+	if req.TerminalID != "" && s.hc != nil && s.hc.Available() {
+		if term, err := s.hc.GetTerminal(ctx, req.TerminalID); err == nil {
+			if cwd == "" {
+				cwd = term.EffectiveCWD()
+			}
+			if sourceProvider == "" {
+				sourceProvider = inferTerminalProvider(term)
+			}
+		}
+		if tail, err := s.hc.Read(ctx, req.TerminalID, 40); err == nil {
+			terminalTail = tail
+		}
+	}
+	if cwd == "" {
+		cwd = "."
+	}
+	return cwd, sourceProvider, terminalTail
+}
+
+func (s *Supervisor) ensureHandoffBrief(cwd, sourceProvider, targetProvider, existingFile, goal, terminalTail string) (string, error) {
+	handoffFile := strings.TrimSpace(existingFile)
+	if handoffFile != "" || s.handoff == nil {
+		return handoffFile, nil
+	}
+	written, err := s.handoff.WriteBrief(cwd, sourceProvider, targetProvider, goal, terminalTail)
+	if err != nil {
+		return "", fmt.Errorf("write handoff brief: %w", err)
+	}
+	return written, nil
+}
+
+func resolveHandoffTargetAccount(ctx context.Context, adapter providers.ProviderAdapter, requested string) string {
+	targetAccount := strings.TrimSpace(requested)
+	if targetAccount == "" || strings.EqualFold(targetAccount, "best") {
+		if snap, err := adapter.Snapshot(ctx); err == nil && snap.RecommendedID != "" {
+			targetAccount = snap.RecommendedID
+		}
+	}
+	return targetAccount
+}
+
+func isGlobalProviderAccount(provider, account string) bool {
+	switch provider {
+	case "agy":
+		return true
+	case "gemini":
+		return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(account)), "env:")
+	default:
+		return false
+	}
+}
+
+func (s *Supervisor) dispatchHandoff(
+	ctx context.Context,
+	req HandoffRequest,
+	cwd, sourceProvider string,
+	globalSwap bool,
+	res HandoffResult,
+) (HandoffResult, error) {
+	scope := "isolated"
+	if globalSwap {
+		scope = "global"
+	}
+	handoffFrom := sourceProvider
+	if handoffFrom == "" {
+		handoffFrom = "unknown"
+	}
+	labels := map[string]string{
+		"herdr.provider":      res.TargetProvider,
+		"herdr.account":       res.TargetAccount,
+		"herdr.account_scope": scope,
+		"herdr.handoff_from":  fmt.Sprintf("%s->%s", handoffFrom, res.TargetProvider),
+	}
+
+	if res.Placement == "in-place" && req.TerminalID != "" {
+		if err := s.executeInPlaceHandoff(ctx, req.TerminalID, res.LaunchArgv, labels); err != nil {
+			return res, err
+		}
+		res.Executed = true
+		res.TerminalID = req.TerminalID
+		s.recordAction(fmt.Sprintf("handoff %s -> %s (%s) in-place on %s", handoffFrom, res.TargetProvider, res.TargetAccount, req.TerminalID))
+		s.emit("swap_event", res)
+		return res, nil
+	}
+
+	termID, err := s.hc.RunBackground(ctx, cwd, res.LaunchArgv, labels)
+	if err != nil {
+		return res, err
+	}
+	res.Executed = true
+	res.TerminalID = termID
+	s.recordAction(fmt.Sprintf("handoff %s -> %s (%s) %s", handoffFrom, res.TargetProvider, res.TargetAccount, res.Placement))
+	s.emit("swap_event", res)
+	return res, nil
+}
+
+func (s *Supervisor) executeInPlaceHandoff(ctx context.Context, terminalID string, argv []string, labels map[string]string) error {
+	// Gracefully exit the active CLI back to unix_agent_argv's persistent shell,
+	// then poll GetTerminal until IsIdleShell() before sending the launch command.
+	if term, err := s.hc.GetTerminal(ctx, terminalID); err == nil && !term.IsIdleShell() {
+		// hc send submits Enter automatically; omit trailing "\n" to avoid double-submit.
+		_ = s.hc.Send(ctx, terminalID, "/exit")
+		_ = s.hc.Interrupt(ctx, terminalID)
+		if err := s.waitForIdleShell(ctx, terminalID); err != nil {
+			return err
+		}
+	}
+	if err := s.hc.SetLabels(ctx, terminalID, labels); err != nil {
+		return err
+	}
+	return s.hc.Send(ctx, terminalID, formatShellCommand(argv))
+}
+
+func (s *Supervisor) waitForIdleShell(ctx context.Context, terminalID string) error {
+	timeout := s.shellWaitTimeout
+	if timeout <= 0 {
+		timeout = defaultShellWaitTimeout
+	}
+	interval := s.shellPollInterval
+	if interval <= 0 {
+		interval = defaultShellPollInterval
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		if term, err := s.hc.GetTerminal(ctx, terminalID); err == nil && term.IsIdleShell() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if term, err := s.hc.GetTerminal(ctx, terminalID); err == nil && term.IsIdleShell() {
+				return nil
+			}
+			return fmt.Errorf("timed out waiting for terminal %s to return to idle shell", terminalID)
+		case <-ticker.C:
+		}
+	}
+}
+
+// EvaluateOnce inspects all herdr.auto_swap=on panes at turn boundaries and
+// triggers either Sticky+Fill-First same-provider swap OR opt-in cross-provider
+// failover (via herdr.failover_chain) when the current provider is exhausted.
+func (s *Supervisor) EvaluateOnce(ctx context.Context, snap Snapshot) []HandoffResult {
+	if s.hc == nil || !s.hc.Available() {
+		return nil
+	}
+	if snap.Breaker.HostOpen {
+		return nil // Host-wide fail-closed halt (e.g. ToS / VERIFY)
+	}
+	byProvider := make(map[string]providers.ProviderSnapshot, len(snap.Providers))
+	for _, p := range snap.Providers {
+		byProvider[strings.ToLower(p.ID)] = p
+	}
+
+	terms, err := s.hc.ListTerminals(ctx)
+	if err != nil {
+		return nil
+	}
+
+	var results []HandoffResult
+	for _, term := range terms {
+		if !isAutoSwapLabelOn(term.Labels["herdr.auto_swap"]) {
+			continue
+		}
+		if !term.IsTurnBoundary() {
+			continue // Never interrupt an active mid-turn stream!
+		}
+		tid := term.EffectiveID()
+		if !s.beginPaneAction(tid) {
+			continue
+		}
+		res, acted := s.evaluatePane(ctx, term, byProvider, snap.Breaker, snap.MemoryBudget)
+		s.endPaneAction(tid)
+		if acted {
+			results = append(results, res)
+		}
+	}
+	return results
+}
+
+func (s *Supervisor) evaluatePane(
+	ctx context.Context,
+	term HCTerminal,
+	byProvider map[string]providers.ProviderSnapshot,
+	breaker BreakerState,
+	memBudget MemoryBudget,
+) (HandoffResult, bool) {
+	curProvider := inferTerminalProvider(term)
+	if curProvider == "" {
+		return HandoffResult{}, false
+	}
+	ps, ok := byProvider[curProvider]
+	if !ok {
+		return HandoffResult{}, false
+	}
+	provBreaker := breaker.ByProvider[curProvider]
+	curAcct := strings.TrimSpace(term.Labels["herdr.account"])
+	if curAcct == "" {
+		curAcct = ps.ActiveAccount
+	}
+
+	needsSwap, exhaustedProvider := paneNeedsSwap(ps, curAcct, provBreaker.Open, s.thresholdPct)
+	if !needsSwap {
+		return HandoffResult{}, false
+	}
+	if s.gov != nil {
+		if err := s.gov.CheckBootBudget(memBudget); err != nil {
+			return HandoffResult{}, false
+		}
+	}
+
+	// 1. Try same-provider Sticky + Fill-First switch if provider isn't exhausted/broken.
+	if !exhaustedProvider && !provBreaker.Open {
+		nextAcct := bestAlternativeAccount(ps, curAcct, s.thresholdPct)
+		if nextAcct != "" {
+			res, err := s.ExecuteHandoff(ctx, HandoffRequest{
+				TerminalID:     term.EffectiveID(),
+				CWD:            term.EffectiveCWD(),
+				SourceProvider: curProvider,
+				TargetProvider: curProvider,
+				TargetAccount:  nextAcct,
+				Placement:      "in-place",
+			})
+			return res, err == nil
+		}
+	}
+
+	// 2. Opt-in Automated Cross-Provider Failover via `herdr.failover_chain`.
+	chain := parseFailoverChain(term.Labels["herdr.failover_chain"])
+	for _, nextProv := range chain {
+		if nextProv == curProvider {
+			continue
+		}
+		if breaker.ByProvider[nextProv].Open {
+			continue
+		}
+		cand, exists := byProvider[nextProv]
+		if !exists || !cand.Available || cand.RecommendedID == "" {
+			continue
+		}
+		if !hasHealthyAccountAbove(cand, s.thresholdPct) {
+			continue
+		}
+		res, err := s.ExecuteHandoff(ctx, HandoffRequest{
+			TerminalID:     term.EffectiveID(),
+			CWD:            term.EffectiveCWD(),
+			SourceProvider: curProvider,
+			TargetProvider: nextProv,
+			TargetAccount:  cand.RecommendedID,
+			Placement:      "in-place",
+		})
+		return res, err == nil
+	}
+	return HandoffResult{}, false
+}
+
+func (s *Supervisor) beginPaneAction(tid string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeActions[tid] {
+		return false
+	}
+	s.activeActions[tid] = true
+	return true
+}
+
+func (s *Supervisor) endPaneAction(tid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.activeActions, tid)
+}
+
+func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bool, thresholdPct float64) (needsSwap, providerExhausted bool) {
+	if breakerOpen || ps.BreakerOpen {
+		return true, true
+	}
+	curRem := ps.RemainingPct
+	for _, acc := range ps.Accounts {
+		if strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct) {
+			curRem = acc.RemainingPct
+			if !acc.Eligible || acc.Health == providers.HealthLimited || acc.Health == providers.HealthReauth {
+				needsSwap = true
+			}
+			break
+		}
+	}
+	if curRem != nil && *curRem <= thresholdPct {
+		needsSwap = true
+	}
+	if !needsSwap {
+		return false, false
+	}
+	return true, !hasHealthyAccountAbove(ps, thresholdPct)
+}
+
+func hasHealthyAccountAbove(ps providers.ProviderSnapshot, floor float64) bool {
+	for _, acc := range ps.Accounts {
+		if !acc.Eligible || acc.Protected || acc.Disabled {
+			continue
+		}
+		if acc.RemainingPct == nil || *acc.RemainingPct > floor {
+			return true
+		}
+	}
+	return false
+}
+
+func bestAlternativeAccount(ps providers.ProviderSnapshot, curAcct string, floor float64) string {
+	filtered := make([]providers.AccountSnapshot, 0, len(ps.Accounts))
+	for _, acc := range ps.Accounts {
+		if strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct) {
+			continue
+		}
+		if acc.RemainingPct != nil && *acc.RemainingPct <= floor {
+			continue
+		}
+		acc.Active = false
+		filtered = append(filtered, acc)
+	}
+	return providers.RecommendStickyFillFirst(filtered, floor)
+}
+
+func buildProviderHandoffArgv(adapter providers.ProviderAdapter, providerID, account, prompt string) ([]string, map[string]string, error) {
+	switch providerID {
+	case "agy":
+		// Mutual-exclusion with ~/.local/bin/agy wrapper: never stack double-PTY!
+		return adapter.BuildIsolatedLaunch(account, []string{"-i", prompt})
+	case "claude":
+		if account != "" {
+			return adapter.BuildIsolatedLaunch(account, []string{prompt})
+		}
+		return []string{"claude", prompt}, nil, nil
+	case "codex":
+		if account != "" {
+			return adapter.BuildIsolatedLaunch(account, []string{prompt})
+		}
+		return []string{"codex", prompt}, nil, nil
+	case "gemini":
+		return adapter.BuildIsolatedLaunch(account, []string{"-i", prompt})
+	default:
+		return adapter.BuildIsolatedLaunch(account, []string{prompt})
+	}
+}
+
+func matchLocalSessionByPID(localByPID map[int]FleetSession, term HCTerminal) (int, FleetSession, bool) {
+	if term.Foreground.PID > 0 {
+		if ls, ok := localByPID[term.Foreground.PID]; ok {
+			return term.Foreground.PID, ls, true
+		}
+	}
+	if term.PID > 0 {
+		if ls, ok := localByPID[term.PID]; ok {
+			return term.PID, ls, true
+		}
+	}
+	return 0, FleetSession{}, false
+}
+
+func inferTerminalProvider(term HCTerminal) string {
+	for _, key := range []string{"herdr.provider", "agent.kind"} {
+		if v := strings.ToLower(strings.TrimSpace(term.Labels[key])); v != "" {
+			return normalizeProviderName(v)
+		}
+	}
+	if app := strings.ToLower(strings.TrimSpace(term.Status.App)); app != "" {
+		return normalizeProviderName(app)
+	}
+	if fg := strings.ToLower(strings.TrimSpace(term.Foreground.Name)); fg != "" {
+		return normalizeProviderName(fg)
+	}
+	if ag := strings.ToLower(strings.TrimSpace(term.Agent)); ag != "" {
+		return normalizeProviderName(ag)
+	}
+	return ""
+}
+
+func normalizeProviderName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "agy", "antigravity", "agy-swap":
+		return "agy"
+	case "claude", "claude-code", "cswap":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "gemini", "gemini-cli":
+		return "gemini"
+	case "kimi", "kimi-code":
+		return "kimi"
+	case "opencode":
+		return "opencode"
+	default:
+		return ""
+	}
+}
+
+func normalizeTerminalState(term HCTerminal) string {
+	st := strings.ToLower(strings.TrimSpace(term.Status.State))
+	if st != "" {
+		return st
+	}
+	if term.IsIdleShell() {
+		return "idle"
+	}
+	return "active"
+}
+
+func isAutoSwapLabelOn(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "on", "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseFailoverChain(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if norm := normalizeProviderName(p); norm != "" {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func formatShellCommand(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		quoted[i] = shQuote(arg)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '=' || c == ':') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

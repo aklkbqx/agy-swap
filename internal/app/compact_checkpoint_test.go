@@ -243,3 +243,72 @@ func TestTranscriptTokenReaderIncrementalAndTruncationAndRotation(t *testing.T) 
 		t.Fatalf("full-path switch Read = (%d, %v), want (71200, true)", got, ok)
 	}
 }
+
+func TestTranscriptTokenReaderResetsOnDoneCheckpoint(t *testing.T) {
+	home, convID := t.TempDir(), "conv-cp-reset"
+	dir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fullPath := filepath.Join(dir, "transcript_full.jsonl")
+	preTurn := `{"type":"PLANNER_RESPONSE","status":"DONE","step_index":10,"input_tokens":140000,"cache_read_tokens":30000,"output_tokens":500}` + "\n"
+	if err := os.WriteFile(fullPath, []byte(preTurn), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := newTranscriptTokenReader()
+	if got, ok := reader.Read(home, convID); !ok || got != 170500 {
+		t.Fatalf("pre-compact Read = (%d, %v), want (170500, true)", got, ok)
+	}
+
+	// RUNNING checkpoint must NOT clear tokens yet.
+	runningCP := `{"type":"CHECKPOINT","source":"SYSTEM","status":"RUNNING","step_index":11,"created_at":"2026-12-03T10:00:00Z","content":""}` + "\n"
+	f, err := os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(runningCP)
+	_ = f.Close()
+	if got, ok := reader.Read(home, convID); !ok || got != 170500 {
+		t.Fatalf("running checkpoint Read = (%d, %v), want (170500, true)", got, ok)
+	}
+
+	// DONE checkpoint resets stale pre-compact context size to (0, false).
+	doneCP := `{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":11,"created_at":"2026-12-03T10:01:00Z","content":"# Resuming"}` + "\n"
+	f, err = os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(doneCP)
+	_ = f.Close()
+	if got, ok := reader.Read(home, convID); ok || got != 0 {
+		t.Fatalf("post-DONE-checkpoint incremental Read = (%d, %v), want (0, false)", got, ok)
+	}
+
+	// Fresh cold reader on the same file also reports (0, false).
+	if got, ok := readTranscriptContextTokens(home, convID); ok || got != 0 {
+		t.Fatalf("cold post-DONE-checkpoint Read = (%d, %v), want (0, false)", got, ok)
+	}
+
+	// Subsequent post-compact turn reports the new small context size.
+	postTurn := `{"type":"PLANNER_RESPONSE","status":"DONE","step_index":12,"input_tokens":8000,"cache_read_tokens":2000,"output_tokens":300}` + "\n"
+	f, err = os.OpenFile(fullPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(postTurn)
+	_ = f.Close()
+	if got, ok := reader.Read(home, convID); !ok || got != 10300 {
+		t.Fatalf("post-compact turn Read = (%d, %v), want (10300, true)", got, ok)
+	}
+
+	// DONE checkpoint without explicit step_index also resets tokens.
+	convNoStep := "conv-cp-nostep"
+	writeTranscriptFixture(t, home, convNoStep, "transcript_full.jsonl", []string{
+		`{"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":160000,"cache_read_tokens":10000,"output_tokens":500}`,
+		`{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","content":"# Compacted"}`,
+	})
+	if got, ok := readTranscriptContextTokens(home, convNoStep); ok || got != 0 {
+		t.Fatalf("post-DONE-checkpoint (no step_index) Read = (%d, %v), want (0, false)", got, ok)
+	}
+}

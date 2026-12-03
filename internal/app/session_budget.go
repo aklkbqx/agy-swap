@@ -1,19 +1,40 @@
 package app
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	defaultMaxLocalSessions = 6
 	defaultMaxCompressorMB  = 3072
 	defaultOverflowHint     = "close idle sessions or offload extra sessions to a remote machine to keep macOS responsive."
+
+	vmPressureNormal   = 1
+	vmPressureWarn     = 2
+	vmPressureCritical = 4
+
+	maxSessionStateBytes = 64 * 1024
 )
+
+// HostMemorySnapshot captures host-level physical RAM, compressor, swap, and
+// kernel VM pressure metrics (populated on macOS via sysctl).
+type HostMemorySnapshot struct {
+	Supported       bool  `json:"supported"`
+	TotalMemMB      int64 `json:"total_mem_mb,omitempty"`
+	CompressorBytes int64 `json:"compressor_bytes,omitempty"`
+	CompressorMB    int64 `json:"compressor_mb"`
+	SwapUsedBytes   int64 `json:"swap_used_bytes,omitempty"`
+	SwapUsedMB      int64 `json:"swap_used_mb"`
+	VMPressureLevel int   `json:"vm_pressure_level,omitempty"` // 0=unknown, 1=normal, 2=warn, 4=critical
+}
 
 // LocalSessionBudget captures a fast local AI session & memory-pressure snapshot
 // used to warn before launching additional local agy sessions on macOS.
@@ -22,9 +43,13 @@ type LocalSessionBudget struct {
 	ClaudeSessions   int      `json:"claude_sessions"`
 	TotalSessions    int      `json:"total_sessions"`
 	MaxLocalSessions int      `json:"max_local_sessions"`
+	TotalMemMB       int64    `json:"total_mem_mb,omitempty"`
+	CompressorBytes  int64    `json:"compressor_bytes,omitempty"`
 	CompressorMB     int64    `json:"compressor_mb"`
 	MaxCompressorMB  int64    `json:"max_compressor_mb"`
+	SwapUsedBytes    int64    `json:"swap_used_bytes,omitempty"`
 	SwapUsedMB       int64    `json:"swap_used_mb"`
+	VMPressureLevel  int      `json:"vm_pressure_level,omitempty"`
 	Supported        bool     `json:"supported"`
 	OverBudget       bool     `json:"over_budget"`
 	Reasons          []string `json:"reasons,omitempty"`
@@ -35,13 +60,48 @@ type LocalSessionInfo struct {
 	SupervisedSession
 	State    string  `json:"state"` // active, idle, hub
 	CPUPct   float64 `json:"cpu_pct"`
+	RSSMB    int64   `json:"rss_mb,omitempty"`
 	ProcStat string  `json:"proc_stat,omitempty"`
+}
+
+// SessionStateRecord is the non-secret per-PID supervisor state written under
+// ~/.gemini/agy-swap/sessions/<pid>.json for cross-terminal observability.
+type SessionStateRecord struct {
+	PID        int    `json:"pid"`
+	ChildPID   int    `json:"child_pid,omitempty"`
+	Account    string `json:"account,omitempty"`
+	State      string `json:"state"` // active, waiting_reset, draining, swapping, boot_gate, idle
+	CWD        string `json:"cwd,omitempty"`
+	Project    string `json:"project,omitempty"`
+	ChainID    string `json:"chain_id,omitempty"`
+	SwapCount  int    `json:"swap_count,omitempty"`
+	WaitReason string `json:"wait_reason,omitempty"`
+	ResumeAt   string `json:"resume_at,omitempty"`
+	RSSMB      int64  `json:"rss_mb,omitempty"`
+	StartedAt  string `json:"started_at,omitempty"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 var (
 	probeLocalSessionBudgetFunc = probeLocalSessionBudget
+	probeHostMemoryFunc         = probeHostMemory
 	discoverLocalSessionsFunc   = discoverLocalSessions
+	sessionProcessAliveFunc     = isProcessAlive
 )
+
+func dynamicCompressorCeilingMB(memMB int64) int64 {
+	if memMB <= 0 {
+		return defaultMaxCompressorMB
+	}
+	scaled := memMB * 22 / 100
+	if scaled <= 0 {
+		return defaultMaxCompressorMB
+	}
+	if scaled < defaultMaxCompressorMB {
+		return scaled
+	}
+	return defaultMaxCompressorMB
+}
 
 func parseMaxLocalSessionsEnv() int {
 	raw := strings.TrimSpace(os.Getenv("AGY_SWAP_MAX_LOCAL_SESSIONS"))
@@ -74,6 +134,26 @@ func evaluateLocalSessionBudget(agyCount, claudeCount int, compMB, swapMB int64,
 	if maxCompMB > 0 && compMB >= maxCompMB {
 		b.OverBudget = true
 		b.Reasons = append(b.Reasons, fmt.Sprintf("compressor=%dMB>=%dMB", compMB, maxCompMB))
+	}
+	return b
+}
+
+func evaluateLocalSessionBudgetWithMemory(agyCount, claudeCount int, mem HostMemorySnapshot, maxSessions int, maxCompMB int64) LocalSessionBudget {
+	effectiveMaxComp := maxCompMB
+	if mem.TotalMemMB > 0 {
+		dynCeiling := dynamicCompressorCeilingMB(mem.TotalMemMB)
+		if effectiveMaxComp <= 0 || dynCeiling < effectiveMaxComp {
+			effectiveMaxComp = dynCeiling
+		}
+	}
+	b := evaluateLocalSessionBudget(agyCount, claudeCount, mem.CompressorMB, mem.SwapUsedMB, maxSessions, effectiveMaxComp)
+	b.TotalMemMB = mem.TotalMemMB
+	b.CompressorBytes = mem.CompressorBytes
+	b.SwapUsedBytes = mem.SwapUsedBytes
+	b.VMPressureLevel = mem.VMPressureLevel
+	if mem.VMPressureLevel >= vmPressureWarn {
+		b.OverBudget = true
+		b.Reasons = append(b.Reasons, fmt.Sprintf("vm_pressure=%d", mem.VMPressureLevel))
 	}
 	return b
 }
@@ -124,6 +204,7 @@ type localPSRow struct {
 	tty       string
 	stat      string
 	cpuPct    float64
+	rssMB     int64
 	startedAt string
 	cmd       string
 }
@@ -137,7 +218,10 @@ func parseLocalPSRows(psOutput string) []localPSRow {
 			continue
 		}
 		fields := strings.Fields(line)
-		// Expected ps format: pid ppid tty stat pcpu Day Mon DD HH:MM:SS YYYY command...
+		// Supports both legacy format:
+		//   pid ppid tty stat pcpu Day Mon DD HH:MM:SS YYYY command...
+		// and extended RSS format:
+		//   pid ppid tty stat pcpu rss_kb Day Mon DD HH:MM:SS YYYY command...
 		if len(fields) < 11 {
 			continue
 		}
@@ -148,8 +232,19 @@ func parseLocalPSRows(psOutput string) []localPSRow {
 		}
 		cpuPct, _ := strconv.ParseFloat(fields[4], 64)
 
+		headerTokens := 10
+		var rssMB int64
+		startedAt := strings.Join(fields[5:10], " ")
+		if len(fields) >= 12 {
+			if rssKB, rssErr := strconv.ParseInt(fields[5], 10, 64); rssErr == nil && rssKB >= 0 {
+				rssMB = rssKB / 1024
+				headerTokens = 11
+				startedAt = strings.Join(fields[6:11], " ")
+			}
+		}
+
 		idx := 0
-		for tok := 0; tok < 10; tok++ {
+		for tok := 0; tok < headerTokens; tok++ {
 			for idx < len(line) && (line[idx] == ' ' || line[idx] == '\t') {
 				idx++
 			}
@@ -169,7 +264,8 @@ func parseLocalPSRows(psOutput string) []localPSRow {
 			tty:       fields[2],
 			stat:      fields[3],
 			cpuPct:    cpuPct,
-			startedAt: strings.Join(fields[5:10], " "),
+			rssMB:     rssMB,
+			startedAt: startedAt,
 			cmd:       line[idx:],
 		})
 	}
@@ -249,6 +345,7 @@ func parseLocalSessionInfos(psOutput string, cwdByPID map[int]string) []LocalSes
 			SupervisedSession: sess,
 			State:             classifyLocalSessionState(isHub, r.stat, r.cpuPct),
 			CPUPct:            r.cpuPct,
+			RSSMB:             r.rssMB,
 			ProcStat:          r.stat,
 		})
 	}
@@ -319,7 +416,11 @@ func renderLocalSessionsReport(sessions []LocalSessionInfo, budget LocalSessionB
 			if project == "" {
 				project = "-"
 			}
-			fmt.Fprintf(&b, "%s%s%s %-8s %s%s%s  %-6s  %-22s  cpu=%4.1f%%  pid=%d\n",
+			rssSuffix := ""
+			if s.RSSMB > 0 {
+				rssSuffix = fmt.Sprintf("  rss=%dMB", s.RSSMB)
+			}
+			fmt.Fprintf(&b, "%s%s%s %-8s %s%s%s  %-6s  %-22s  cpu=%4.1f%%  pid=%d%s\n",
 				p.Gray, rail, p.Reset,
 				tty,
 				stateColor, stateWord, p.Reset,
@@ -327,6 +428,7 @@ func renderLocalSessionsReport(sessions []LocalSessionInfo, budget LocalSessionB
 				truncateVisible(project, 22, p),
 				s.CPUPct,
 				s.PID,
+				rssSuffix,
 			)
 		}
 	}
@@ -380,4 +482,133 @@ func (a *Application) cmdSessions(opts extendedOptions) int {
 	}
 	fmt.Fprint(a.Out, renderLocalSessionsReport(sessions, budget, a.color))
 	return 0
+}
+
+func parseSessionStatePID(name string) (int, bool) {
+	if !strings.HasSuffix(name, ".json") {
+		return 0, false
+	}
+	base := strings.TrimSuffix(name, ".json")
+	if base == "" {
+		return 0, false
+	}
+	for i := 0; i < len(base); i++ {
+		if base[i] < '0' || base[i] > '9' {
+			return 0, false
+		}
+	}
+	pid, err := strconv.Atoi(base)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// WriteSessionStateFile atomically writes a non-secret supervisor state file to
+// paths.SessionsDir/<pid>.json (0600).
+func WriteSessionStateFile(paths Paths, state SessionStateRecord) error {
+	dir := paths.SessionsDirPath()
+	if dir == "" {
+		return errors.New("sessions directory path is empty")
+	}
+	if state.PID <= 0 {
+		return errors.New("session state PID must be positive")
+	}
+	if err := ensurePrivateDir(dir); err != nil {
+		return err
+	}
+	if strings.TrimSpace(state.UpdatedAt) == "" {
+		state.UpdatedAt = isoTime(time.Now().UTC())
+	}
+	return atomicWriteJSON(filepath.Join(dir, strconv.Itoa(state.PID)+".json"), state)
+}
+
+// RemoveSessionStateFile removes paths.SessionsDir/<pid>.json if present.
+func RemoveSessionStateFile(paths Paths, pid int) error {
+	if pid <= 0 {
+		return nil
+	}
+	dir := paths.SessionsDirPath()
+	if dir == "" {
+		return nil
+	}
+	err := os.Remove(filepath.Join(dir, strconv.Itoa(pid)+".json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// ReadLiveSessionStates returns all session state records under paths.SessionsDir
+// whose PID is currently alive, sorted by PID ascending. Does not mutate disk.
+func ReadLiveSessionStates(paths Paths) ([]SessionStateRecord, error) {
+	dir := paths.SessionsDirPath()
+	if dir == "" {
+		return nil, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	records := make([]SessionStateRecord, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		pid, ok := parseSessionStatePID(entry.Name())
+		if !ok || !sessionProcessAliveFunc(pid) {
+			continue
+		}
+		raw, readErr := readLimited(filepath.Join(dir, entry.Name()), maxSessionStateBytes)
+		if readErr != nil || len(raw) == 0 {
+			continue
+		}
+		var rec SessionStateRecord
+		if unmarshalErr := json.Unmarshal(raw, &rec); unmarshalErr != nil {
+			continue
+		}
+		if rec.PID > 0 && rec.PID != pid {
+			continue
+		}
+		rec.PID = pid
+		records = append(records, rec)
+	}
+	sort.Slice(records, func(i, j int) bool {
+		return records[i].PID < records[j].PID
+	})
+	return records, nil
+}
+
+// PruneDeadSessionStateFiles deletes stale <pid>.json files under paths.SessionsDir
+// whose PID is no longer alive and returns the number of removed files.
+func PruneDeadSessionStateFiles(paths Paths) (int, error) {
+	dir := paths.SessionsDirPath()
+	if dir == "" {
+		return 0, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	pruned := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		pid, ok := parseSessionStatePID(entry.Name())
+		if !ok || sessionProcessAliveFunc(pid) {
+			continue
+		}
+		removeErr := os.Remove(filepath.Join(dir, entry.Name()))
+		if removeErr == nil {
+			pruned++
+		}
+	}
+	return pruned, nil
 }

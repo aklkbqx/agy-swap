@@ -35,6 +35,7 @@ type handoffTranscriptScan struct {
 	latestCheckpoint    string
 	latestPlan          string
 	latestSteps         []handoffStep
+	preCheckpointSteps  []handoffStep
 	turns               []handoffTurn
 	postCPTurnsStart    int
 	allEdits            []handoffEditRecord
@@ -52,8 +53,39 @@ type handoffTranscriptScan struct {
 
 	seenCheckpoint      bool
 	lastTurnInterrupted bool
+	planModeActive      bool
+	planModeExplicit    bool
 	nextEditSeq         int
 	nextCmdSeq          int
+}
+
+func (s *handoffTranscriptScan) clone() *handoffTranscriptScan {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.latestSteps = append([]handoffStep(nil), s.latestSteps...)
+	cp.preCheckpointSteps = append([]handoffStep(nil), s.preCheckpointSteps...)
+	if len(s.turns) > 0 {
+		cp.turns = make([]handoffTurn, len(s.turns))
+		for i, t := range s.turns {
+			t.uploads = append([]string(nil), t.uploads...)
+			cp.turns[i] = t
+		}
+	}
+	cp.allEdits = append([]handoffEditRecord(nil), s.allEdits...)
+	cp.postCPEdits = append([]handoffEditRecord(nil), s.postCPEdits...)
+	cp.allCmds = append([]handoffCmdOutcome(nil), s.allCmds...)
+	cp.postCPCmds = append([]handoffCmdOutcome(nil), s.postCPCmds...)
+	cp.allQAs = append([]handoffQAPair(nil), s.allQAs...)
+	cp.postCPQAs = append([]handoffQAPair(nil), s.postCPQAs...)
+	cp.allFilesRead = append([]handoffFileRead(nil), s.allFilesRead...)
+	cp.postCPFilesRead = append([]handoffFileRead(nil), s.postCPFilesRead...)
+	cp.allNonShellTools = append([]handoffToolAction(nil), s.allNonShellTools...)
+	cp.postCPNonShellTools = append([]handoffToolAction(nil), s.postCPNonShellTools...)
+	cp.turnTools = append([]handoffToolAction(nil), s.turnTools...)
+	cp.pendingCalls = append([]pendingHandoffCall(nil), s.pendingCalls...)
+	return &cp
 }
 
 func newHandoffTranscriptScan(cwd string) *handoffTranscriptScan {
@@ -94,9 +126,9 @@ func (s *handoffTranscriptScan) readTranscript(home, convID string) {
 }
 
 func (s *handoffTranscriptScan) consumeEntry(entry map[string]any) {
-	delete(entry, "step_index")
-	delete(entry, "thinking")
-	delete(entry, "thought")
+	if !SanitizeTranscriptEntry(entry) {
+		return
+	}
 
 	kind := strings.ToUpper(strings.TrimSpace(getString(entry, "type")))
 	switch kind {
@@ -108,8 +140,6 @@ func (s *handoffTranscriptScan) consumeEntry(entry map[string]any) {
 		return
 	case "USER_INPUT":
 		s.consumeUserInput(entry)
-		return
-	case "SYSTEM_MESSAGE", "ERROR_MESSAGE":
 		return
 	}
 
@@ -145,7 +175,14 @@ func (s *handoffTranscriptScan) consumeToolCall(call map[string]any) bool {
 			s.latestSteps = parsed
 		}
 		return false
+	case name == "enter_plan_mode":
+		s.planModeActive = true
+		s.planModeExplicit = true
+		s.recordTurnTool(callID, name, "enter plan mode")
+		return true
 	case name == "exit_plan_mode":
+		s.planModeActive = false
+		s.planModeExplicit = true
 		if p := firstRawText(args["plan"], args["reason"]); p != "" {
 			s.latestPlan = p
 		}
@@ -281,6 +318,9 @@ func (s *handoffTranscriptScan) pushPendingCall(p pendingHandoffCall) {
 }
 
 func (s *handoffTranscriptScan) resetForCheckpoint(text string) {
+	if len(s.latestSteps) > 0 {
+		s.preCheckpointSteps = append([]handoffStep(nil), s.latestSteps...)
+	}
 	s.latestCheckpoint = text
 	s.seenCheckpoint = true
 	s.latestSteps = nil
@@ -294,6 +334,18 @@ func (s *handoffTranscriptScan) resetForCheckpoint(text string) {
 	s.turnTools = nil
 	s.lastTurnInterrupted = false
 	s.postCPTurnsStart = len(s.turns)
+	// Sticky mode/language state (such as planModeActive) must never be wiped
+	// across a compaction checkpoint.
+}
+
+func (s *handoffTranscriptScan) hasIncompletePreCheckpointSteps() bool {
+	for _, st := range s.preCheckpointSteps {
+		switch strings.ToLower(strings.TrimSpace(st.Status)) {
+		case "in_progress", "pending":
+			return true
+		}
+	}
+	return false
 }
 
 // consumeCheckpoint keeps the newest summary; it replaces older steps, plans,
@@ -323,13 +375,77 @@ func (s *handoffTranscriptScan) consumeUserInput(entry map[string]any) {
 	}
 	if rawText := extractTranscriptText(entry, "content", "text", "user_input", "message"); rawText != "" {
 		cleaned, uploads := parseUserInputWithUploads(rawText)
+		if isSyntheticAutoSwapPrompt(cleaned) {
+			s.lastTurnInterrupted = true
+			return
+		}
+		s.observePlanModeUserInput(cleaned)
 		s.turns = append(s.turns, handoffTurn{role: "user", text: cleaned, uploads: uploads})
 		s.lastTurnInterrupted = true
 	}
 }
 
+func (s *handoffTranscriptScan) observePlanModeUserInput(text string) {
+	for _, tok := range detectSlashCommandToken(text) {
+		switch tok {
+		case "/plan", "/planning":
+			s.planModeActive = true
+			s.planModeExplicit = true
+		case "/fast":
+			s.planModeActive = false
+			s.planModeExplicit = true
+		}
+	}
+}
+
+// isSyntheticAutoSwapPrompt reports whether text is agy-swap's generated
+// relaunch boilerplate so chained swaps #2..#15 never mistake continuation
+// scaffolding for the user's real goal.
+func isSyntheticAutoSwapPrompt(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		if spaceIdx := strings.IndexAny(trimmed, " \t\r\n"); spaceIdx > 1 {
+			switch lowerASCII(trimmed[:spaceIdx]) {
+			case "/swarm", "/teamwork", "/boost", "/goal", "/plan", "/fast":
+				trimmed = strings.TrimSpace(trimmed[spaceIdx+1:])
+			}
+		}
+	}
+	lower := lowerASCII(trimmed)
+	for _, prefix := range []string{
+		"session auto-swapped",
+		"session moved to another account",
+		"session adopted the active account",
+		"session swapped to a user-approved fallback account",
+		"session restarted on the same account",
+		"session restarted after refreshing",
+		"resumed cross-account session failed",
+		"previous relaunch with slash-mode prefix failed",
+		"account quota is nearly exhausted and agy-swap is preparing to switch accounts.",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(lower, "session restarted.") || strings.HasPrefix(lower, "session resumed after ") {
+		if strings.Contains(lower, "continue the in-progress task") ||
+			strings.Contains(lower, "read ") ||
+			strings.Contains(lower, "quota reset") ||
+			strings.Contains(lower, "load context") {
+			return true
+		}
+	}
+	normalized := strings.ReplaceAll(lower, "\\", "/")
+	return strings.HasPrefix(normalized, "read ") &&
+		strings.Contains(normalized, "handoffs/handoff-") &&
+		strings.HasSuffix(normalized, " and continue.")
+}
+
 func (s *handoffTranscriptScan) consumePlannerResponse(entry map[string]any, totalCalls, substantiveCalls int) {
-	text := extractTranscriptText(entry, "content", "response", "text", "message")
+	text := extractTranscriptText(entry, "content", "response", "text", "message", "parts")
 	if text != "" {
 		s.turns = append(s.turns, handoffTurn{role: "assistant", text: text})
 		if substantiveCalls > 0 {

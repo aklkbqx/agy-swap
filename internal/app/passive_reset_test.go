@@ -66,8 +66,8 @@ func TestEffectivePoolResetStatesReboundAndSafetyRules(t *testing.T) {
 		if len(pools) != 1 || pools[0].limitingWindow != "weekly" || pools[0].limiting.fraction != 0.52 || pools[0].state != poolPlenty {
 			t.Fatalf("poolViews = %+v, want weekly 0.52 plenty", pools)
 		}
-		if status := accountStatusFor(pools, false); status != statusReady {
-			t.Fatalf("status = %v, want statusReady", status)
+		if status := accountStatusFor(pools, false); status != statusGeminiOnly {
+			t.Fatalf("status = %v, want statusGeminiOnly", status)
 		}
 	})
 

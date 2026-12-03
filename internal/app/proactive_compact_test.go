@@ -352,8 +352,8 @@ func TestProactiveSwapBudgetAccountingJitterAndSafetyGates(t *testing.T) {
 	settings.AutoSwap.MinDwellSeconds = 0
 	settings.AutoSwap.MaxSwapsPerHour = 2
 	settings.AutoSwap.MaxSwapsPerDay = 6
-	settings.AutoSwap.PaceJitterMinMs = 45
-	settings.AutoSwap.PaceJitterMaxMs = 95
+	settings.AutoSwap.PaceJitterMinMs = 3000
+	settings.AutoSwap.PaceJitterMaxMs = 3500
 	settings.Quota.CandidateStaleSeconds = 3600
 	if err := a.store.SaveSettings(settings); err != nil {
 		t.Fatal(err)
@@ -386,8 +386,8 @@ func TestProactiveSwapBudgetAccountingJitterAndSafetyGates(t *testing.T) {
 	if len(sleepCalls) != 1 {
 		t.Fatalf("expected 1 jitter pause before compact, got %v", sleepCalls)
 	}
-	if d := sleepCalls[0]; d < 45*time.Millisecond || d > 95*time.Millisecond {
-		t.Fatalf("pre-compact jitter %v outside [45ms, 95ms]", d)
+	if d := sleepCalls[0]; d < 500*time.Millisecond || d > 1500*time.Millisecond {
+		t.Fatalf("pre-compact jitter %v outside [500ms, 1500ms]", d)
 	}
 
 	s := &runNowSession{
@@ -405,8 +405,8 @@ func TestProactiveSwapBudgetAccountingJitterAndSafetyGates(t *testing.T) {
 	if len(sleepCalls) != 2 {
 		t.Fatalf("expected 2 jitter pauses (before compact + before relaunch), got %v", sleepCalls)
 	}
-	if d := sleepCalls[1]; d < 45*time.Millisecond || d > 95*time.Millisecond {
-		t.Fatalf("pre-relaunch jitter %v outside [45ms, 95ms]", d)
+	if d := sleepCalls[1]; d < 3000*time.Millisecond || d > 3500*time.Millisecond {
+		t.Fatalf("pre-relaunch jitter %v outside [3000ms, 3500ms]", d)
 	}
 
 	st := a.loadAutoSwapState()
@@ -797,5 +797,451 @@ func TestProactiveCompactNeverCompactsForeignOwnedConversation(t *testing.T) {
 	sessAppA.email = "a@example.invalid"
 	if _, ok := comp.eligible(sessAppA); !ok {
 		t.Fatal("newProactiveCompactor must still allow owner Account A to compact")
+	}
+}
+
+func TestProactiveCompact429DuringAwaitAbortsQuicklyWithoutBurningAttempt(t *testing.T) {
+	home, convID := t.TempDir(), "conv-429-compact"
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{bigContextTurn, oldCheckpoint})
+
+	logPath := filepath.Join(t.TempDir(), "cli-swap-compact-429.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newTestCompactor(home, convID, 8, true)
+	p.checkpointDeadline = 5 * time.Second
+	p.verifyBackoffFn = func() time.Duration { return 3 * time.Minute }
+	p.paceSleep = func(context.Context, time.Duration) {}
+
+	b, term := newTestBridge(false)
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+	sess.logPath = logPath
+
+	// Once /compact is typed, confirm HandleUserInput and emit a real 429 line.
+	wroteCh := make(chan struct{})
+	go func() {
+		defer close(wroteCh)
+		deadline := time.Now().Add(2 * time.Second)
+		for !strings.Contains(term.written(), "/compact\r") && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		lines := strings.Join([]string{
+			`I1203 13:10:50.000000 100 input.go:10] HandleUserInput called with text: "/compact"`,
+			`E1203 13:10:50.100000 100 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 4h44m15s.: RESOURCE_EXHAUSTED`,
+		}, "\n") + "\n"
+		_ = os.WriteFile(logPath, []byte(lines), 0o600)
+	}()
+	defer func() { <-wroteCh }()
+
+	time.Sleep(2 * p.timing.Idle)
+	start := time.Now()
+	plan, ok := p.eligible(sess)
+	if !ok {
+		t.Fatal("expected session to be eligible for proactive compact")
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	outcome := p.attemptOutcome(context.Background(), stop, sess, plan)
+	elapsed := time.Since(start)
+
+	if outcome != compactOutcomeBackoff {
+		t.Fatalf("outcome = %v, want compactOutcomeBackoff", outcome)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("awaitCheckpointWithLog took %v; expected quick abort on 429 instead of waiting for 5s deadline", elapsed)
+	}
+	if p.wasAttempted(compactTestEmail) {
+		t.Fatal("429 during /compact must not permanently burn attempted")
+	}
+	if !p.inVerifyBackoff(compactTestEmail, p.nowUTC()) {
+		t.Fatal("429 during /compact should place account in local backoff")
+	}
+	if swaps.Load() != 0 {
+		t.Fatalf("swaps = %d, want 0 when /compact failed with 429", swaps.Load())
+	}
+}
+
+func TestProactiveCompactUnconfirmedLogInjectBacksOffWithoutBurningAttempt(t *testing.T) {
+	home, convID := t.TempDir(), "conv-unconfirmed"
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{bigContextTurn, oldCheckpoint})
+
+	logPath := filepath.Join(t.TempDir(), "cli-swap-unconfirmed.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	p := newTestCompactor(home, convID, 8, true)
+	p.timing.Deadline = 80 * time.Millisecond
+	p.verifyBackoffFn = func() time.Duration { return 3 * time.Minute }
+	p.paceSleep = func(context.Context, time.Duration) {}
+
+	b, _ := newTestBridge(false)
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+	sess.logPath = logPath
+
+	time.Sleep(2 * p.timing.Idle)
+	plan, ok := p.eligible(sess)
+	if !ok {
+		t.Fatal("expected session to be eligible")
+	}
+	stop := make(chan struct{})
+	defer close(stop)
+	outcome := p.attemptOutcome(context.Background(), stop, sess, plan)
+	if outcome != compactOutcomeBackoff {
+		t.Fatalf("outcome = %v, want compactOutcomeBackoff", outcome)
+	}
+	if p.wasAttempted(compactTestEmail) {
+		t.Fatal("unconfirmed /compact injection must not permanently burn attempted")
+	}
+	if !p.inVerifyBackoff(compactTestEmail, p.nowUTC()) {
+		t.Fatal("unconfirmed /compact injection should enter local backoff")
+	}
+}
+
+func TestProactiveSwitchOutDirectSwapBypassesMinContextAndSkipsCompact(t *testing.T) {
+	home := t.TempDir()
+	writeTranscriptFixture(t, home, "big", "transcript_full.jsonl", []string{bigContextTurn, oldCheckpoint})
+	writeTranscriptFixture(t, home, "small", "transcript_full.jsonl", []string{smallContextTurn})
+	writeTranscriptFixture(t, home, "empty", "transcript_full.jsonl", []string{`{"type":"USER_INPUT","content":"hi"}`})
+
+	t.Run("eligibility matrix for switch_out_pct reserve floor", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			convID          string
+			pct             float64
+			switchOutPct    int
+			preCompactPct   int
+			foreignOwner    bool
+			swarmSnap       SwarmActivitySnapshot
+			wantEligible    bool
+			wantSkipCompact bool
+		}{
+			{"short conv at 3.7% <= switch_out_pct 5% triggers direct swap", "small", 3.7, 5, 12, false, SwarmActivitySnapshot{}, true, true},
+			{"short conv at exact switch_out_pct 5% triggers direct swap", "small", 5.0, 5, 12, false, SwarmActivitySnapshot{}, true, true},
+			{"no planner turns yet at 4% <= switch_out_pct triggers direct swap", "empty", 4.0, 5, 12, false, SwarmActivitySnapshot{}, true, true},
+			{"short conv at 8% above switch_out_pct stays ineligible", "small", 8.0, 5, 12, false, SwarmActivitySnapshot{}, false, false},
+			{"short conv with switch_out_pct disabled (0) stays ineligible", "small", 3.0, 0, 12, false, SwarmActivitySnapshot{}, false, false},
+			{"long conv at 3.7% still runs /compact", "big", 3.7, 5, 12, false, SwarmActivitySnapshot{}, true, false},
+			{"long conv at 0% skips doomed /compact and swaps directly", "big", 0.0, 5, 12, false, SwarmActivitySnapshot{}, true, true},
+			{"0% with only paused monitor and no active workers swaps directly", "small", 0.0, 5, 12, false, SwarmActivitySnapshot{PausedWorkers: 1, HasSwarm: true}, true, true},
+			{"0% with active swarm workers still skips doomed compact and swaps directly", "small", 0.0, 5, 12, false, SwarmActivitySnapshot{ActiveWorkers: 1, HasSwarm: true}, true, true},
+			{"foreign-owned conv stays blocked even below switch_out_pct", "small", 3.0, 5, 12, true, SwarmActivitySnapshot{}, false, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := newTestCompactor(home, tc.convID, tc.pct, true)
+				p.cfg.SwitchOutPct = tc.switchOutPct
+				p.cfg.PreCompactPct = tc.preCompactPct
+				p.timing.Idle = 0
+				if tc.swarmSnap != (SwarmActivitySnapshot{}) {
+					snap := tc.swarmSnap
+					p.SwarmActivityFunc = func() SwarmActivitySnapshot { return snap }
+				}
+				if tc.foreignOwner {
+					p.convOwner = func(string) string { return "other@example.invalid" }
+				}
+				b, _ := newTestBridge(false)
+				var swaps atomic.Int32
+				sess := compactTestSession(b, &swaps)
+
+				plan, ok := p.eligible(sess)
+				if ok != tc.wantEligible {
+					t.Fatalf("eligible = %v (plan=%+v), want %v", ok, plan, tc.wantEligible)
+				}
+				if ok && plan.skipCompact != tc.wantSkipCompact {
+					t.Fatalf("plan.skipCompact = %v, want %v", plan.skipCompact, tc.wantSkipCompact)
+				}
+			})
+		}
+	})
+
+	t.Run("direct reserve-floor swap skips /compact, honors verify backoff and user preemption", func(t *testing.T) {
+		p := newTestCompactor(home, "small", 3.7, true)
+		p.cfg.SwitchOutPct = 5
+		p.cfg.PreCompactPct = 12
+		p.timing.Idle = 0
+		p.verifyBackoffFn = func() time.Duration { return 25 * time.Millisecond }
+
+		var verifyCalls atomic.Int32
+		p.verifySwapReady = func(context.Context, string, autoSwapNeed) bool {
+			return verifyCalls.Add(1) >= 2
+		}
+		var compactDoneCalls atomic.Int32
+		p.onCompactDone = func(string) { compactDoneCalls.Add(1) }
+
+		b, term := newTestBridge(false)
+		var sleepCalls atomic.Int32
+		p.paceSleep = func(_ context.Context, _ time.Duration) {
+			if sleepCalls.Add(1) == 1 {
+				// Simulate user typing and submitting during pre-swap check -> must preempt cleanly and retry on next idle tick.
+				_ = b.input.forwardUser([]byte("hold\r"))
+			}
+		}
+
+		var swaps atomic.Int32
+		runCompactorUntilDone(t, p, compactTestSession(b, &swaps))
+
+		if verifyCalls.Load() < 2 {
+			t.Fatalf("expected verifySwapReady retry after backoff, got %d calls", verifyCalls.Load())
+		}
+		if sleepCalls.Load() < 2 {
+			t.Fatalf("expected retry after user preemption, got %d paceSleep calls", sleepCalls.Load())
+		}
+		if strings.Contains(term.written(), "/compact") {
+			t.Fatalf("direct switch_out_pct swap must NOT inject /compact, wrote %q", term.written())
+		}
+		if swaps.Load() != 1 {
+			t.Fatalf("swaps = %d, want 1", swaps.Load())
+		}
+		if compactDoneCalls.Load() != 0 {
+			t.Fatalf("onCompactDone calls = %d, want 0 when /compact was skipped", compactDoneCalls.Load())
+		}
+		if _, ok := p.takeCheckpoint(compactTestEmail); ok {
+			t.Fatal("direct switch_out_pct swap must not record a fake checkpoint")
+		}
+		if !p.wasAttempted(compactTestEmail) {
+			t.Fatal("direct switch_out_pct swap must mark account attempted")
+		}
+	})
+}
+
+func TestProactiveSwitchOutDirectSwapRecoveryPromptAndUI(t *testing.T) {
+	origSleep := autoSwapPaceSleep
+	var sleepCalls []time.Duration
+	autoSwapPaceSleep = func(_ context.Context, d time.Duration) { sleepCalls = append(sleepCalls, d) }
+	defer func() { autoSwapPaceSleep = origSleep }()
+
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC()
+	accs := NewAccounts()
+	accA := seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 3, 50, now)
+	accA["token_data"] = sampleTokenWithRefresh("at-a", "rt-a", now.Add(time.Hour))
+	accB := seedFamilyQuotaAccount("b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now)
+	accB["token_data"] = sampleTokenWithRefresh("at-b", "rt-b", now.Add(time.Hour))
+	accs.Set("a@example.invalid", accA)
+	accs.Set("b@example.invalid", accB)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accA, "token_data"), "a@example.invalid")
+
+	convID := "22222222-3333-4444-5555-666666666666"
+	writeTranscriptFixture(t, a.paths.Home, convID, "transcript_full.jsonl", []string{
+		`{"type":"USER_INPUT","source":"USER_EXPLICIT","step_index":0,"content":"Continue small task"}`,
+		smallContextTurn,
+	})
+
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.Enabled = true
+	settings.AutoSwap.Mode = "turn-boundary"
+	settings.AutoSwap.SwitchOutPct = 5
+	settings.AutoSwap.HandoffMode = "clean-summary"
+	settings.Quota.CandidateStaleSeconds = 3600
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	var uiBuf bytes.Buffer
+	t.Setenv("AGY_SWAP_REDUCED_MOTION", "1")
+	comp := a.newProactiveCompactor(&runNowSession{cwd: a.paths.Home, settings: settings})
+	s := &runNowSession{
+		opts:           extendedOptions{RunArgs: []string{"--resume", convID}},
+		settings:       settings,
+		command:        "agy",
+		handoffMode:    "clean-summary",
+		cwd:            a.paths.Home,
+		autoSwapActive: true,
+		interactiveTTY: true,
+		isAgyTarget:    true,
+		ui:             newAutoSwapTransitionUI(&uiBuf, false),
+		compactor:      comp,
+	}
+	child := runChildOutcome{
+		Class:   agyErrClassProactive,
+		Trigger: "proactive",
+		Family:  "gemini",
+		Label:   "Orchestrator (Neon)",
+	}
+	next, code, relaunch := a.recoverRunNow(context.Background(), s, child, recoveryHistory{}, 0, "a@example.invalid", "", s.opts.RunArgs)
+	if !relaunch || code != 0 {
+		t.Fatalf("recoverRunNow = (code=%d, relaunch=%v), want (0, true)", code, relaunch)
+	}
+
+	joined := strings.Join(next.Args, " ")
+	if strings.Contains(joined, "after compacting") {
+		t.Fatalf("relaunch prompt must not claim compaction when /compact was skipped: %q", joined)
+	}
+	if !strings.Contains(joined, "Session moved to another account proactively on low quota.") {
+		t.Fatalf("relaunch prompt missing proactive low-quota lead: %q", joined)
+	}
+	uiText := uiBuf.String()
+	if strings.Contains(uiText, "Low quota, compacted") {
+		t.Fatalf("UI banner must not claim compacted when /compact was skipped:\n%s", uiText)
+	}
+	if !strings.Contains(uiText, "Low quota (Gemini)") {
+		t.Fatalf("UI banner missing truthful 'Low quota (Gemini)' label:\n%s", uiText)
+	}
+	if strings.Contains(uiText, "clean+checkpoint") {
+		t.Fatalf("UI switched line must not claim clean+checkpoint when no checkpoint exists:\n%s", uiText)
+	}
+	if len(sleepCalls) != 1 {
+		t.Fatalf("expected 1 A->B pacing sleep, got %v", sleepCalls)
+	}
+}
+
+func TestProactiveCompactorReverifiesBeforeRequestSwapAndKeepsChildAlive(t *testing.T) {
+	home, convID := t.TempDir(), "conv-toctou"
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{bigContextTurn, oldCheckpoint})
+
+	now := time.Date(2026, 12, 3, 19, 6, 0, 0, time.UTC)
+	p := newTestCompactor(home, convID, 8, true)
+	p.timing.Idle = 0
+	p.paceSleep = func(context.Context, time.Duration) {}
+	p.now = func() time.Time { return now }
+	p.verifyBackoffFn = func() time.Duration { return 3 * time.Minute }
+	p.verifySwapReady = func(context.Context, string, autoSwapNeed) bool { return true }
+	var reverifyCalls atomic.Int32
+	p.reverifyBeforeSwap = func(context.Context, string, autoSwapNeed) bool {
+		reverifyCalls.Add(1)
+		return false // backup vanished while /compact was running!
+	}
+
+	b, term := newTestBridge(false)
+	p.checkpoints = func(id string) ([]transcriptCheckpoint, error) {
+		cps, err := readTranscriptCheckpoints(home, id)
+		if strings.Contains(term.written(), "/compact\r") {
+			cps = append(cps, transcriptCheckpoint{StepIndex: 14, CreatedAt: time.Now().UTC(), Status: "DONE", Content: "# Compacted"})
+		}
+		return cps, err
+	}
+
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+	plan, ok := p.eligible(sess)
+	if !ok {
+		t.Fatal("expected eligible before /compact")
+	}
+	outcome := p.attemptOutcome(context.Background(), make(chan struct{}), sess, plan)
+	if reverifyCalls.Load() != 1 {
+		t.Fatalf("reverifyBeforeSwap calls = %d, want 1", reverifyCalls.Load())
+	}
+	if swaps.Load() != 0 {
+		t.Fatalf("requestSwap calls = %d, want 0 when backup became unavailable during /compact", swaps.Load())
+	}
+	if outcome != compactOutcomeBackoff {
+		t.Fatalf("outcome = %v, want compactOutcomeBackoff", outcome)
+	}
+	if !p.inVerifyBackoff(compactTestEmail, now) {
+		t.Fatal("expected local verify backoff when post-compact reverify failed")
+	}
+	if _, hasCP := p.takeCheckpoint(compactTestEmail); hasCP {
+		t.Fatal("must not leave dangling checkpoint when drain was aborted")
+	}
+}
+
+func TestProactiveCompactorIgnoresAndDoesNotHijackManualCompact(t *testing.T) {
+	home, convID := t.TempDir(), "conv-manual-compact"
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{bigContextTurn})
+
+	logPath := filepath.Join(t.TempDir(), "cli-swap-manual.log")
+	if err := os.WriteFile(logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 3, 16, 58, 0, 0, time.UTC)
+	p := newTestCompactor(home, convID, 8, true)
+	p.timing.Idle = 0
+	p.paceSleep = func(context.Context, time.Duration) {}
+	p.now = func() time.Time { return now }
+	p.manualCompactCooldown = 5 * time.Minute
+
+	b, term := newTestBridge(false)
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+	sess.logPath = logPath
+
+	// User manually types /compact + Enter -> logged in session log while compactor is NOT injecting.
+	_ = b.input.forwardUser([]byte("/compact\r"))
+	manualLine := "I1203 16:58:15.942994 68495 input_loop.go:104] HandleUserInput called with text: \"/compact\"\n"
+	if err := os.WriteFile(logPath, []byte(manualLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := p.eligible(sess); ok {
+		t.Fatal("proactiveCompactor must NOT be eligible while manual /compact is in flight or in cooldown")
+	}
+
+	// Even after manual /compact writes a DONE checkpoint 58s later, proactiveCompactor must NOT
+	// inject a duplicate /compact or call requestSwap.
+	now = now.Add(63 * time.Second)
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{
+		bigContextTurn,
+		`{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":4,"created_at":"2026-12-03T16:59:13Z","content":"# Manual compact"}`,
+	})
+	if _, ok := p.eligible(sess); ok {
+		t.Fatal("proactiveCompactor must NOT fire right after manual /compact completes")
+	}
+	if swaps.Load() != 0 {
+		t.Fatalf("swaps = %d, want 0 after manual /compact", swaps.Load())
+	}
+	if strings.Contains(term.written(), "\x15/compact") {
+		t.Fatalf("must not inject proactive /compact after manual /compact, wrote %q", term.written())
+	}
+}
+
+func TestProactiveCompactorClearsVerifyBackoffOnPoolWake(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Date(2026, 12, 3, 19, 8, 0, 0, time.UTC)
+	accs := NewAccounts()
+	accs.Set("a@example.invalid", seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 8, 50, now))
+	accs.Set("b@example.invalid", seedFamilyQuotaAccount("b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.Enabled = true
+	settings.AutoSwap.Mode = "turn-boundary"
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	convID := "conv-pool-wake"
+	writeTranscriptFixture(t, a.paths.Home, convID, "transcript_full.jsonl", []string{bigContextTurn})
+	comp := a.newProactiveCompactor(&runNowSession{
+		opts:     extendedOptions{RunArgs: []string{"--resume", convID}},
+		cwd:      a.paths.Home,
+		settings: settings,
+	})
+	if comp == nil {
+		t.Fatal("expected non-nil compactor")
+	}
+	comp.now = func() time.Time { return now }
+	comp.verifyBackoffFn = func() time.Duration { return 5 * time.Minute }
+	comp.timing.Idle = 0
+	comp.quotaPct = func(string, string) (float64, bool) { return 8, true }
+
+	b, _ := newTestBridge(false)
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+
+	// Place account in 5m verify backoff -> ineligible.
+	comp.setVerifyBackoff(compactTestEmail, now)
+	if !comp.inVerifyBackoff(compactTestEmail, now) {
+		t.Fatal("expected verify backoff active")
+	}
+	if _, ok := comp.eligible(sess); ok {
+		t.Fatal("must stay ineligible while in verify backoff before pool wake")
+	}
+
+	// Touching .pool-wake clears verify backoff immediately without waiting 5m!
+	touchPoolWake(a.paths, "account_added")
+	if _, ok := comp.eligible(sess); !ok {
+		t.Fatal("expected .pool-wake change to clear verify backoff and re-enable eligibility immediately")
+	}
+	if comp.inVerifyBackoff(compactTestEmail, now) {
+		t.Fatal("verifyBackoff must be cleared after pool wake")
 	}
 }

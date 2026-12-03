@@ -96,3 +96,13 @@ func drainManagedChild(cmd *exec.Cmd, handle *managedChildHandle, waitCh <-chan 
 		return <-waitCh
 	}
 }
+
+// SnapshotDescendantPIDs is a no-op on Windows because child process trees are
+// owned by the Job Object attached in attachStarted.
+func SnapshotDescendantPIDs(_ int) []int {
+	return nil
+}
+
+// SweepDescendantPIDs is a no-op on Windows because TerminateJobObject reaps
+// the entire child process tree atomically.
+func SweepDescendantPIDs(_ []int, _ time.Duration) {}

@@ -240,3 +240,213 @@ func TestErrorClassPostResumeFatalLine(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorClassMCPNoiseAndCoreBackendToSVerifyFailClosed(t *testing.T) {
+	t.Run("MCP noise sources never misclassify as Google auth", func(t *testing.T) {
+		lines := []string{
+			`E1202 02:10:48.100000 1234 mcp_manager.go:1480] failed to refresh mcp server notion: HTTP 401 unauthenticated`,
+			`E1202 02:10:48.200000 1234 mcp_oauth.go:92] OAuth refresh failed: invalid_grant`,
+			`E1202 02:10:48.300000 1234 mcp_client.go:214] token expired while calling remote tool`,
+			`E1202 02:10:48.400000 1234 rpcs_plugin_auth.go:110] Not reloading plugin MCP servers: cannot get the signed-in user: unauthenticated`,
+			`E1202 02:10:48.500000 1234 errorreport.go:282] MCP server "notion" returned HTTP 401 unauthenticated`,
+			`E1202 02:10:48.600000 1234 errorreport.go:282] mcp oauth token refresh failed: invalid_grant`,
+			`E1202 02:10:48.700000 1234 errorreport.go:282] agent executor error: mcp server context7 returned HTTP 401 token expired`,
+			`Error: MCP client for tuhmo: invalid_grant (HTTP 401)`,
+			`Post "https://mcp.notion.com/token": HTTP 401 invalid_grant`,
+		}
+		for _, line := range lines {
+			got := classifyAgyErrorLine(line)
+			if got.Class != agyErrClassNone {
+				t.Fatalf("classifyAgyErrorLine(%q) = %+v, want agyErrClassNone", line, got)
+			}
+		}
+	})
+
+	t.Run("Google auth errors still classify as auth", func(t *testing.T) {
+		lines := []string{
+			`E1202 02:10:48.800000 1234 errorreport.go:282] agent executor error: transport error (Unauthenticated, HTTP 401): Request had invalid authentication credentials.`,
+			`E1202 02:10:48.900000 1234 errorreport.go:282] agent executor error: error getting token source: You are not logged into Antigravity.`,
+			`invalid_grant: token expired`,
+		}
+		for _, line := range lines {
+			got := classifyAgyErrorLine(line)
+			if got.Class != agyErrClassAuth || got.Action != agyErrActionRefreshThenSwitch {
+				t.Fatalf("classifyAgyErrorLine(%q) = %+v, want auth/refresh_then_switch", line, got)
+			}
+		}
+	})
+
+	t.Run("core backend sources bypass noise filtering for ToS and Verify markers", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			line  string
+			class agyErrorClass
+		}{
+			{"client.go tos_violation", `E1202 02:10:49.000000 1234 client.go:40] TOS_VIOLATION: blocked`, agyErrClassTOS},
+			{"provider.go validation_required", `E1202 02:10:49.100000 1234 provider.go:88] VALIDATION_REQUIRED: verify your account`, agyErrClassVerify},
+			{"server.go account_disabled", `E1202 02:10:49.200000 1234 server.go:120] account_disabled`, agyErrClassTOS},
+			{"server_oauth.go account disabled", `F1202 02:10:49.300000 1234 server_oauth.go:44] account disabled by administrator`, agyErrClassTOS},
+			{"store_client.go policy violation", `E1202 02:10:49.400000 1234 store_client.go:84] policy violation detected`, agyErrClassTOS},
+			{"cascade_manager.go appeal_url", `E1202 02:10:49.500000 1234 cascade_manager.go:95] failed with appeal_url=https://support.google.com/appeal`, agyErrClassTOS},
+			{"error_parsing.go appeals.google", `E1202 02:10:49.600000 1234 error_parsing.go:29] visit https://appeals.google.com/submit`, agyErrClassTOS},
+			{"MCP text on executor line does not suppress ToS/Verify", `E1202 02:10:49.700000 1234 errorreport.go:282] agent executor error: mcp server call failed: VALIDATION_REQUIRED`, agyErrClassVerify},
+			{"background loadCodeAssist with account_disabled", `E1202 02:10:49.800000 1234 errorreport.go:282] failed to get load code assist response: account_disabled`, agyErrClassTOS},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := classifyAgyErrorLine(tc.line)
+				if got.Class != tc.class || got.Action != agyErrActionHalt {
+					t.Fatalf("classifyAgyErrorLine(%q) = %+v, want class=%q action=%q", tc.line, got, tc.class, agyErrActionHalt)
+				}
+				if got.Class.canSwap() {
+					t.Fatalf("%q must never be swappable", got.Class)
+				}
+				if isPostResumeFatalLine(tc.line) {
+					t.Fatalf("ToS/Verify line must never trigger post-resume fallback: %q", tc.line)
+				}
+			})
+		}
+	})
+
+	t.Run("always-ignore external sources stay ignored even with ToS/Verify text", func(t *testing.T) {
+		lines := []string{
+			`E1202 02:10:50.000000 1234 connector.go:77] VALIDATION_REQUIRED: verify your account on external connector`,
+			`E1202 02:10:50.100000 1234 llm_monitor.go:10] TOS_VIOLATION`,
+			`E1202 02:10:50.200000 1234 mcp_oauth.go:99] VALIDATION_REQUIRED`,
+			`E1202 02:10:50.300000 1234 mcp_manager.go:100] account_disabled`,
+			`I1202 02:10:50.400000 1234 server.go:10] TOS_VIOLATION documented in help`,
+		}
+		for _, line := range lines {
+			if got := classifyAgyErrorLine(line); got.Class != agyErrClassNone {
+				t.Fatalf("classifyAgyErrorLine(%q) = %+v, want agyErrClassNone", line, got)
+			}
+		}
+	})
+}
+
+func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testing.T) {
+	cases := []struct {
+		name      string
+		line      string
+		class     agyErrorClass
+		action    agyErrorAction
+		family    string
+		wantReset string
+	}{
+		{
+			name:      "reset after long duration upgrades to quota and parses ResetIn",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h41m25s.: RESOURCE_EXHAUSTED (code 429)`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "1h41m25s",
+		},
+		{
+			name:      "short reset after stays rate_limit and still parses ResetIn",
+			line:      `E1129 09:12:01.000001 1234 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 0m42s.: RESOURCE_EXHAUSTED (code 8)`,
+			class:     agyErrClassRateLimit,
+			action:    agyErrActionBackoffThenSwitch,
+			wantReset: "42s",
+		},
+		{
+			name:      "weekly quota reached with Resets in",
+			line:      `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: Weekly quota reached. Resets in 2h15m.`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "2h15m0s",
+		},
+		{
+			name:      "usage limit reached with try again in",
+			line:      `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: Usage limit reached. Try again in 30m.`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "30m0s",
+		},
+		{
+			name:      "plain HTTP 429 Too Many Requests without RESOURCE_EXHAUSTED",
+			line:      `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: transport error (HTTP 429): Too Many Requests. Retry after 45s.`,
+			class:     agyErrClassRateLimit,
+			action:    agyErrActionBackoffThenSwitch,
+			wantReset: "45s",
+		},
+		{
+			name:   "credits exhausted",
+			line:   `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: Credits exhausted for this account.`,
+			class:  agyErrClassQuota,
+			action: agyErrActionSwitch,
+		},
+		{
+			name:   "model overloaded on executor",
+			line:   `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: model is overloaded due to high demand`,
+			class:  agyErrClassRateLimit,
+			action: agyErrActionBackoffThenSwitch,
+		},
+		{
+			name:      "warning-level errorreport.go quota line",
+			line:      `W1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 1h33m45s.`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			family:    "gemini",
+			wantReset: "1h33m45s",
+		},
+		{
+			name:      "pre-invocation hook context summarization quota",
+			line:      `E1203 19:09:36.301303 165845 errorreport.go:282] pre-invocation hook: context summarization: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 1h32m28s.`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			family:    "gemini",
+			wantReset: "1h32m28s",
+		},
+		{
+			name:   "pre-invocation hook transient deadline",
+			line:   `E1203 19:09:36.301303 165845 errorreport.go:282] pre-invocation hook: context summarization: context deadline exceeded`,
+			class:  agyErrClassTransient,
+			action: agyErrActionRetrySame,
+		},
+		{
+			name:   "bare errorreport UNAVAILABLE code 503",
+			line:   `E1203 19:08:19.000000 1234 errorreport.go:282] UNAVAILABLE (code 503): The service is currently unavailable.`,
+			class:  agyErrClassTransient,
+			action: agyErrActionRetrySame,
+		},
+		{
+			name:  "local MCP tool registry unknown component must NOT trigger kill",
+			line:  `E1203 18:31:34.000000 1234 errorreport.go:282] failed to construct executor: failed to resolve components: unknown component: tool "call_mcp_tool" not found in registry`,
+			class: agyErrClassNone,
+		},
+		{
+			name:  "local tool registry failure short form must NOT trigger kill",
+			line:  `E1203 18:31:34.000000 1234 errorreport.go:282] failed to resolve components: unknown component: tool "call_mcp_tool" not found in registry`,
+			class: agyErrClassNone,
+		},
+		{
+			name:  "third-party non-Google URL mentioning policy violation must NOT trip global ToS breaker",
+			line:  `E1203 19:00:00.000000 1234 errorreport.go:282] Post "https://api.stripe.com/v1/charges": policy violation — verify your account`,
+			class: agyErrClassNone,
+		},
+		{
+			name:  "MCP server error mentioning terms of service must NOT trip global ToS breaker",
+			line:  `E1203 19:00:00.000000 1234 errorreport.go:282] mcp server "notion" returned error: violating the terms of service`,
+			class: agyErrClassNone,
+		},
+		{
+			name:  "post-tool hook mentioning policy violation must NOT trip global ToS breaker",
+			line:  `E1203 19:00:00.000000 1234 errorreport.go:282] post-tool hook "lint" failed: policy violation`,
+			class: agyErrClassNone,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyAgyErrorLine(tc.line)
+			if got.Class != tc.class || got.Action != tc.action {
+				t.Fatalf("classifyAgyErrorLine() = class=%q action=%q, want class=%q action=%q", got.Class, got.Action, tc.class, tc.action)
+			}
+			if tc.family != "" && got.Family != tc.family {
+				t.Fatalf("family = %q, want %q", got.Family, tc.family)
+			}
+			if tc.wantReset != "" && got.ResetIn.String() != tc.wantReset {
+				t.Fatalf("ResetIn = %v, want %s", got.ResetIn, tc.wantReset)
+			}
+		})
+	}
+}

@@ -23,11 +23,26 @@ func isQuotaExhaustedOutputLine(line string) bool {
 		"resourceexhausted, http 429",
 		"resourceexhausted",
 		"model_capacity_exhausted",
+		"capacity exhausted",
 		"quota_exhausted",
 		"individual quota reached",
 		"third-party quota reached",
+		"quota reached",
+		"usage limit reached",
 		"quota exceeded",
+		"exceeded your current quota",
+		"insufficient quota",
+		"out of quota",
+		"no quota remaining",
+		"credits exhausted",
+		"out of credits",
+		"insufficient credits",
 		"rate limit exceeded",
+		"rate limit reached",
+		"too many requests",
+		"http 429",
+		"(code 429)",
+		"status 429",
 		"exhausted your capacity",
 	} {
 		if strings.Contains(lower, marker) {
@@ -35,6 +50,18 @@ func isQuotaExhaustedOutputLine(line string) bool {
 		}
 	}
 	return false
+}
+
+func isGlogFatalPrefix(s string) bool {
+	if len(s) < 6 || s[0] != 'F' || s[5] != ' ' {
+		return false
+	}
+	for i := 1; i <= 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isRealAgyLogErrorLine filters out informational monitor/runner lines and
@@ -52,8 +79,10 @@ func isRealAgyLogErrorLine(line string) bool {
 		return false
 	}
 	return strings.HasPrefix(trimmed, "E") ||
+		isGlogFatalPrefix(trimmed) ||
 		strings.Contains(trimmed, "errorreport.go") ||
 		strings.Contains(trimmed, "agent executor error:") ||
+		strings.Contains(trimmed, "pre-invocation hook:") ||
 		strings.Contains(trimmed, "transport error (")
 }
 

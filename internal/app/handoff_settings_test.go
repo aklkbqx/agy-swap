@@ -116,3 +116,48 @@ func TestHandoffTimingSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("round trip lost values: %+v", c)
 	}
 }
+
+func TestLegacyHandoffMaxBytesAutoUpgradePreservesExplicitV3(t *testing.T) {
+	defaults := defaultSettings()
+
+	// 1. Legacy v2 config (handoff_max_bytes=16384 with all v3 timing fields 0)
+	// upgrades cleanly to v3 default (48 KB).
+	legacy := defaultSettings()
+	legacy.AutoSwap.HandoffMaxBytes = 16384
+	legacy.AutoSwap.PreCompactPct = 0
+	legacy.AutoSwap.PreCompactMinContextTokens = 0
+	legacy.AutoSwap.IdleBeforeInjectMs = 0
+	legacy.AutoSwap.ReadinessDeadlineMs = 0
+	legacy.AutoSwap.AccountCooldownAfter429Seconds = 0
+	normLegacy, err := normalizeSettings(legacy)
+	if err != nil {
+		t.Fatalf("normalizeSettings(legacy) failed: %v", err)
+	}
+	if normLegacy.AutoSwap.HandoffMaxBytes != defaults.AutoSwap.HandoffMaxBytes {
+		t.Fatalf("legacy 16384 handoff_max_bytes = %d, want upgraded default %d", normLegacy.AutoSwap.HandoffMaxBytes, defaults.AutoSwap.HandoffMaxBytes)
+	}
+
+	// 2. Explicit v3 user choice of 16384 (v3 timing fields populated) is preserved.
+	explicitV3 := defaultSettings()
+	if setErr := setConfigValue(&explicitV3, "auto_swap.handoff_max_bytes", "16384"); setErr != nil {
+		t.Fatalf("setConfigValue(16384) failed: %v", setErr)
+	}
+	normExplicit, err := normalizeSettings(explicitV3)
+	if err != nil {
+		t.Fatalf("normalizeSettings(explicit v3) failed: %v", err)
+	}
+	if normExplicit.AutoSwap.HandoffMaxBytes != 16384 {
+		t.Fatalf("explicit v3 16384 handoff_max_bytes = %d, want 16384", normExplicit.AutoSwap.HandoffMaxBytes)
+	}
+
+	// 3. Non-default legacy custom value (e.g. 8192) is preserved even on v2 config.
+	customLegacy := legacy
+	customLegacy.AutoSwap.HandoffMaxBytes = 8192
+	normCustom, err := normalizeSettings(customLegacy)
+	if err != nil {
+		t.Fatalf("normalizeSettings(custom legacy) failed: %v", err)
+	}
+	if normCustom.AutoSwap.HandoffMaxBytes != 8192 {
+		t.Fatalf("custom legacy 8192 handoff_max_bytes = %d, want 8192", normCustom.AutoSwap.HandoffMaxBytes)
+	}
+}

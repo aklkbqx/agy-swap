@@ -10,11 +10,16 @@ import (
 // snapshot; they draw nothing.
 
 // Thresholds match the quota bars and the CLI list: green above 30%, yellow at
-// 30% or less, red at 10% or less.
+// 30% or less, red at 10% or less, and used up below 0.5% (which displays as 0%).
 const (
 	poolLowFraction       = .3
 	poolNearlyOutFraction = .1
+	poolUsedUpFraction    = .005
 )
+
+func isPoolFractionUsedUp(fraction float64) bool {
+	return fraction < poolUsedUpFraction
+}
 
 type poolState uint8
 
@@ -27,7 +32,7 @@ const (
 
 func poolStateFor(fraction float64) poolState {
 	switch {
-	case fraction <= 0:
+	case isPoolFractionUsedUp(fraction):
 		return poolUsedUp
 	case fraction <= poolNearlyOutFraction:
 		return poolNearlyOut
@@ -138,15 +143,23 @@ func (s tuiAccountStatus) String() string {
 
 // accountStatusFor says what an account can be used for right now. The words
 // are about the shared Gemini and Claude/GPT pools; a used-up Argon pool shows
-// in its own meter without benching the account.
+// in its own meter without benching the account. An account that reports only
+// one of the two shared pools (e.g. Gemini without Claude/GPT) is marked for
+// that pool rather than READY for both.
 func accountStatusFor(pools []poolView, needsToken bool) tuiAccountStatus {
 	if needsToken {
 		return statusNoToken
 	}
 	shared := make([]poolView, 0, len(pools))
+	var hasGemini, hasThirdParty bool
 	for _, pool := range pools {
 		if oneOf(pool.id, poolGemini, poolThirdParty) {
 			shared = append(shared, pool)
+			if pool.id == poolGemini {
+				hasGemini = true
+			} else {
+				hasThirdParty = true
+			}
 		}
 	}
 	if len(shared) > 0 {
@@ -166,7 +179,7 @@ func accountStatusFor(pools []poolView, needsToken bool) tuiAccountStatus {
 		if pool.state != poolPlenty {
 			low = true
 		}
-		if pool.id == "gemini" {
+		if pool.id == poolGemini {
 			geminiUsable = true
 		} else {
 			otherUsable = true
@@ -175,9 +188,9 @@ func accountStatusFor(pools []poolView, needsToken bool) tuiAccountStatus {
 	switch {
 	case usable == 0:
 		return statusLimited
-	case usedUp > 0 && geminiUsable && !otherUsable:
+	case geminiUsable && !otherUsable && (usedUp > 0 || !hasThirdParty):
 		return statusGeminiOnly
-	case usedUp > 0 && otherUsable && !geminiUsable:
+	case otherUsable && !geminiUsable && (usedUp > 0 || (hasThirdParty && !hasGemini)):
 		return statusClaudeGPTOnly
 	case low:
 		return statusLow

@@ -14,6 +14,9 @@ type quotaRefreshPatch struct {
 	hasTokenUpdate   bool
 	eligibility      map[string]any
 	clearElig        bool
+	clearSuspended   bool
+	tokenStatus      string
+	clearTokenStatus bool
 	snapshot         map[string]any
 	hasSnapshot      bool
 	projectCache     map[string]any
@@ -54,21 +57,33 @@ func (q *QuotaService) applyQuotaRefreshResult(accounts *Accounts, item quotaRef
 		patch.hotChanged = true
 	}
 	var ineligible *eligibilityError
+	isIneligible := errors.As(fetchErr, &ineligible)
 	switch {
-	case errors.As(fetchErr, &ineligible):
+	case isIneligible:
 		rec := ineligible.record(now)
 		original["eligibility"] = rec
 		patch.eligibility = rec
 		patch.coldChanged = true
-	case shouldClearEligibility(fetchErr):
+	case shouldClearEligibility(original, fetchErr):
 		if _, ok := original["eligibility"]; ok {
 			delete(original, "eligibility")
 			patch.coldChanged = true
 		}
 		patch.clearElig = true
+		patch.clearSuspended = eligibilityPositivelyCleared(fetchErr)
 	}
 	if fetchErr != nil {
+		if !isIneligible && authInvalidationError(fetchErr) {
+			if setAccountReauthRequired(original) {
+				patch.tokenStatus = tokenStatusReauthRequired
+				patch.coldChanged = true
+			}
+		}
 		return patch, "failed", patch.coldChanged || patch.hotChanged
+	}
+	if clearAccountReauthRequiredOnAccount(original) {
+		patch.clearTokenStatus = true
+		patch.coldChanged = true
 	}
 	if updateModelHints {
 		ga := strings.TrimSpace(getString(item.account, "gemini_absent_in_models"))
@@ -217,8 +232,13 @@ func (q *QuotaService) retrySaveAfterConflict(accounts *Accounts, patches map[st
 		}
 		if patch.eligibility != nil {
 			acc["eligibility"] = patch.eligibility
-		} else if patch.clearElig {
+		} else if patch.clearElig && (patch.clearSuspended || !accountIsSuspended(acc)) {
 			delete(acc, "eligibility")
+		}
+		if patch.tokenStatus != "" {
+			acc["token_status"] = patch.tokenStatus
+		} else if patch.clearTokenStatus {
+			delete(acc, "token_status")
 		}
 		if patch.hasSnapshot {
 			acc["quota_snapshot"] = patch.snapshot

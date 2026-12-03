@@ -48,6 +48,9 @@ func (a *Application) unsavedSurfaceSession(ctx context.Context, accounts *Accou
 			return token
 		}
 	}
+	if token := readOAuthCredentialsFallback(a.paths.OAuthCredentials); hasOAuthSession(token) && matchAccountByToken(ctx, accounts, a.vault, token) == "" {
+		return token
+	}
 	return ""
 }
 
@@ -60,7 +63,7 @@ func (a *Application) hasAnySurfaceSession() bool {
 			return true
 		}
 	}
-	return false
+	return hasOAuthSession(readOAuthCredentialsFallback(a.paths.OAuthCredentials))
 }
 
 func (a *Application) matchAccountByToken(ctx context.Context, accounts *Accounts, token string) string {
@@ -154,14 +157,14 @@ func shouldHarvestToken(existingToken, candidateToken string) bool {
 	if strings.TrimSpace(candidateToken) == "" {
 		return false
 	}
+	candInner := tokenObject(decodeToken(candidateToken))
+	if candInner == nil || strings.TrimSpace(getString(candInner, "access_token")) == "" {
+		return false
+	}
 	if strings.TrimSpace(existingToken) == "" {
 		return true
 	}
 	if hashToken(existingToken) == hashToken(candidateToken) || tokensMatchCredential(existingToken, candidateToken) {
-		return false
-	}
-	candInner := tokenObject(decodeToken(candidateToken))
-	if candInner == nil || getString(candInner, "access_token") == "" {
 		return false
 	}
 	existInner := tokenObject(decodeToken(existingToken))
@@ -174,6 +177,69 @@ func shouldHarvestToken(existingToken, candidateToken string) bool {
 		return false
 	}
 	return true
+}
+
+// canSafelyHarvestToken validates that candidateToken is a non-corrupted OAuth
+// credential belonging to ownerEmail before reconcileActiveSessionLoaded
+// overwrites ownerAcc's vault entry. It requires:
+//  1. valid decoded payload with non-empty access_token,
+//  2. tokenMatchesEmail(candidateToken, ownerEmail),
+//  3. matching refresh_token against existingToken OR a non-empty verified
+//     email claim equal to ownerEmail, and
+//  4. freshness approval from shouldHarvestToken.
+func canSafelyHarvestToken(ownerEmail, existingToken, candidateToken string) bool {
+	ownerEmail = normalizeEmail(ownerEmail)
+	if ownerEmail == "" || strings.TrimSpace(candidateToken) == "" {
+		return false
+	}
+	decoded := decodeToken(candidateToken)
+	if decoded == nil {
+		return false
+	}
+	inner := tokenObject(decoded)
+	if inner == nil || strings.TrimSpace(getString(inner, "access_token")) == "" {
+		return false
+	}
+	if !tokenMatchesEmail(candidateToken, ownerEmail) {
+		return false
+	}
+	candRefresh := tokenRefreshToken(candidateToken)
+	storedRefresh := tokenRefreshToken(existingToken)
+	refreshMatches := storedRefresh != "" && candRefresh != "" && candRefresh == storedRefresh
+	verifiedClaim := extractEmailHint(candidateToken)
+	emailVerified := verifiedClaim != "" && verifiedClaim == ownerEmail
+	if !refreshMatches && !emailVerified {
+		return false
+	}
+	return shouldHarvestToken(existingToken, candidateToken)
+}
+
+// tokenRefreshBelongsToOtherAccount rejects mixed/poisoned blobs whose
+// refresh_token belongs to a different saved account than ownerEmail.
+func tokenRefreshBelongsToOtherAccount(ctx context.Context, accounts *Accounts, vault AccountVault, ownerEmail, candidateToken string) bool {
+	candRefresh := tokenRefreshToken(candidateToken)
+	if candRefresh == "" || accounts == nil {
+		return false
+	}
+	candHash := hashToken(candRefresh)
+	ownerEmail = normalizeEmail(ownerEmail)
+	for _, email := range accounts.Order {
+		if strings.EqualFold(normalizeEmail(email), ownerEmail) {
+			continue
+		}
+		acc := accounts.ByEmail[email]
+		if h := strings.TrimSpace(getString(acc, "refresh_hash")); h != "" {
+			if h == candHash {
+				return true
+			}
+			continue
+		}
+		stored, err := accountToken(ctx, acc, vault)
+		if err == nil && stored != "" && tokenRefreshToken(stored) == candRefresh {
+			return true
+		}
+	}
+	return false
 }
 
 // tokenMatchesAccountMetadata reports whether token matches the saved
@@ -209,6 +275,15 @@ func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Account
 	if a == nil || a.credentials == nil || a.store == nil || os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" {
 		return nil
 	}
+	if hasLiveLoginInProgress(a.paths) {
+		return nil
+	}
+	// Run passive MCP OAuth token integrity check/snapshot strictly outside
+	// SessionLock (LIFO defer runs after lock.Close()) so .mcp-oauth-guard.lock
+	// remains a leaf lock across all commands.
+	defer func() {
+		_, _ = SnapshotOrRestoreMCPOAuthTokens(a.paths, false)
+	}()
 	lock, err := tryAcquireFileLock(a.paths.SessionLock)
 	if err != nil {
 		return nil
@@ -260,14 +335,20 @@ func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Account
 			if !tokenMatchesAccountMetadata(ownerAcc, diskToken) {
 				storedOwnerToken, _ := a.accountToken(ctx, ownerAcc)
 				switch {
-				case shouldHarvestToken(storedOwnerToken, diskToken):
+				case canSafelyHarvestToken(ownerEmail, storedOwnerToken, diskToken) &&
+					!tokenRefreshBelongsToOtherAccount(ctx, accounts, a.vault, ownerEmail, diskToken):
 					prevFields := captureSecretFields(ownerAcc)
 					prevRef := getString(ownerAcc, "secret_ref")
+					prevTokenStatus := getString(ownerAcc, "token_status")
 					oldRef, stored := a.saveAccountSecret(ctx, ownerAcc, diskToken)
+					clearAccountReauthRequiredOnAccount(ownerAcc)
 					accounts.Set(ownerEmail, ownerAcc)
 					if saveErr := a.store.Save(accounts); saveErr != nil {
 						newRef := getString(ownerAcc, "secret_ref")
 						restoreSecretFields(ownerAcc, prevFields)
+						if prevTokenStatus != "" {
+							ownerAcc["token_status"] = prevTokenStatus
+						}
 						accounts.Set(ownerEmail, ownerAcc)
 						if stored && a.vault != nil {
 							if prevRef != "" && prevRef == newRef && storedOwnerToken != "" {
@@ -334,8 +415,9 @@ func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Account
 		}
 	}
 	if needsSync {
-		a.syncAccountLocalIdentity(intendedEmail)
-		_ = a.credentials.writeOAuthFiles(intendedToken, intendedEmail)
+		if a.credentials.writeOAuthFiles(intendedToken, intendedEmail) {
+			a.syncAccountLocalIdentityLocked(intendedEmail)
+		}
 		a.credentials.ensureKeyringBypassMarker()
 		if a.credentials.shouldMirrorOSKeyring() {
 			_ = a.credentials.Set(ctx, intendedToken)
@@ -485,6 +567,7 @@ if [ ! -x "$swap_command" ]; then
 fi
 is_hub=0` + skipPermsInit + `
 is_subcmd=0
+is_meta=0
 expect_val=0
 checked_pos=0
 for arg in "$@"; do
@@ -499,7 +582,11 @@ for arg in "$@"; do
     is_hub=1
     break
   fi
-  case "$arg" in` + skipPermsCase + `
+  case "$arg" in
+    --help|-h|--version|-v)
+      is_meta=1
+      break
+      ;;` + skipPermsCase + `
     --add-dir|--agent|--conversation|--effort|--input-format|--json-schema|--log-file|--mode|--model|--output-format|--print|-p|--prompt|--print-timeout|--project|--prompt-interactive|-i|--resume|-r|--settings)
       expect_val=1
       continue
@@ -519,6 +606,9 @@ for arg in "$@"; do
       ;;
   esac
 done
+if [ "$is_meta" -eq 1 ]; then
+  exec "$real_command" "$@"
+fi
 if [ "${AGY_SWAP_SUPERVISED:-0}" != "1" ] && [ "${AGY_SWAP_NO_AUTO:-0}" != "1" ] && [ "$is_hub" -eq 0 ] && [ "$is_subcmd" -eq 0 ] && [ -n "$swap_command" ] && [ -x "$swap_command" ]; then
   if [ "${AGY_SWAP_AUTO:-0}" = "1" ] || { [ -n "$auto_swap_marker" ] && [ -f "$auto_swap_marker" ]; }; then
 ` + autoExecBlock + `
@@ -743,7 +833,7 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 	if !strings.HasPrefix(text, "#!") || (!strings.Contains(text, ".local/libexec/agy") && !strings.Contains(text, "Managed by agy-swap session guard")) {
 		return
 	}
-	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && strings.Contains(text, "conversations") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && !strings.Contains(text, "python3 -") {
+	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && strings.Contains(text, "conversations") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && strings.Contains(text, "is_meta=0") && !strings.Contains(text, "python3 -") {
 		syncAgyBinarySidecar(agyBin)
 		return
 	}

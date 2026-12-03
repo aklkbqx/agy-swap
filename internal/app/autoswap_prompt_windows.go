@@ -17,14 +17,19 @@ type promptReadResult struct {
 }
 
 func readPromptLineWithTimeout(ctx context.Context, in io.Reader, timeout time.Duration) (string, bool, error) {
+	line, timedOut, _, err := readPromptLineWithWake(ctx, in, timeout, nil)
+	return line, timedOut, err
+}
+
+func readPromptLineWithWake(ctx context.Context, in io.Reader, timeout time.Duration, wakeCheck func() bool) (string, bool, bool, error) {
 	if in == nil {
-		return "", true, nil
+		return "", true, false, nil
 	}
 	if ctx.Err() != nil {
-		return "", false, ctx.Err()
+		return "", false, false, ctx.Err()
 	}
 	if timeout <= 0 {
-		return "", true, nil
+		return "", true, false, nil
 	}
 	resCh := make(chan promptReadResult, 1)
 	go func() {
@@ -33,18 +38,35 @@ func readPromptLineWithTimeout(ctx context.Context, in io.Reader, timeout time.D
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return "", false, ctx.Err()
-	case <-timer.C:
-		return "", true, nil
-	case res := <-resCh:
-		if res.err != nil && !errors.Is(res.err, io.EOF) {
-			return "", false, res.err
+	var wakeTicker *time.Ticker
+	var wakeCh <-chan time.Time
+	if wakeCheck != nil {
+		interval := promptWakePollInterval
+		if interval <= 0 {
+			interval = time.Second
 		}
-		if errors.Is(res.err, io.EOF) && res.line == "" {
-			return "", true, nil
+		wakeTicker = time.NewTicker(interval)
+		defer wakeTicker.Stop()
+		wakeCh = wakeTicker.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return "", false, false, ctx.Err()
+		case <-timer.C:
+			return "", true, false, nil
+		case <-wakeCh:
+			if wakeCheck != nil && wakeCheck() {
+				return "", false, true, nil
+			}
+		case res := <-resCh:
+			if res.err != nil && !errors.Is(res.err, io.EOF) {
+				return "", false, false, res.err
+			}
+			if errors.Is(res.err, io.EOF) && res.line == "" {
+				return "", true, false, nil
+			}
+			return strings.TrimRight(res.line, "\r\n"), false, false, nil
 		}
-		return strings.TrimRight(res.line, "\r\n"), false, nil
 	}
 }

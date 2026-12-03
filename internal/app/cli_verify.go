@@ -37,6 +37,7 @@ func (a *Application) cmdVerify(ctx context.Context, args cliArgs) int {
 				fmt.Fprintf(a.Err, "%sCould not check %s: %s%s\n", a.p.Red, email, failure, a.p.Reset)
 				return 1
 			}
+			touchPoolWake(a.paths, "account_verified")
 			fmt.Fprintf(a.Out, "%s✓ %s can use Antigravity; no verification needed.%s\n", a.p.Green, email, a.p.Reset)
 			return 0
 		}
@@ -78,6 +79,10 @@ func (a *Application) checkNewAccount(ctx context.Context, email string) (*eligi
 	a.quota.RefreshEmailsForAdd(ctx, accounts, []string{email})
 	stop()
 	account, _ := accounts.Get(email)
+	return a.presentNewAccountEligibility(ctx, email, account)
+}
+
+func (a *Application) presentNewAccountEligibility(ctx context.Context, email string, account Account) (*eligibilityError, bool) {
 	ineligible, ok := accountEligibility(account)
 	if !ok {
 		return nil, false

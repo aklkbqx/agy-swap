@@ -363,11 +363,61 @@ func (a *Application) loadNotificationState() runtimeNotificationState {
 	}
 	return state
 }
-func (a *Application) saveNotificationState(state runtimeNotificationState) {
+func (a *Application) mergeRuntimeState(sentUpdates map[string]string, lastUpdates map[string]float64, autoSwap *AutoSwapState, preserveExistingNotify bool) {
 	if lock, err := acquireFileLock(a.paths.RuntimeState + ".lock"); err == nil {
 		defer func() { _ = lock.Close() }()
 	}
-	_ = atomicWriteJSON(a.paths.RuntimeState, state)
+	raw := map[string]json.RawMessage{}
+	if data, err := os.ReadFile(a.paths.RuntimeState); err == nil {
+		if json.Unmarshal(data, &raw) != nil || raw == nil {
+			raw = map[string]json.RawMessage{}
+		}
+	}
+	diskSent := map[string]string{}
+	if entry, ok := raw["sent"]; ok && (json.Unmarshal(entry, &diskSent) != nil || diskSent == nil) {
+		diskSent = map[string]string{}
+	}
+	diskLast := map[string]float64{}
+	if entry, ok := raw["last"]; ok && (json.Unmarshal(entry, &diskLast) != nil || diskLast == nil) {
+		diskLast = map[string]float64{}
+	}
+	for k, v := range sentUpdates {
+		if _, exists := diskSent[k]; !preserveExistingNotify || !exists {
+			diskSent[k] = v
+		}
+	}
+	for k, v := range lastUpdates {
+		if _, exists := diskLast[k]; !preserveExistingNotify || !exists {
+			diskLast[k] = v
+		}
+	}
+	if len(diskSent) > 0 {
+		if enc, err := json.Marshal(diskSent); err == nil {
+			raw["sent"] = enc
+		}
+	}
+	if len(diskLast) > 0 {
+		if enc, err := json.Marshal(diskLast); err == nil {
+			raw["last"] = enc
+		}
+	}
+	if autoSwap != nil {
+		if enc, err := json.Marshal(autoSwap); err == nil {
+			raw["auto_swap"] = enc
+		}
+	}
+	_ = atomicWriteJSON(a.paths.RuntimeState, raw)
+}
+
+func (a *Application) saveNotificationState(state runtimeNotificationState) {
+	a.mergeRuntimeState(state.Sent, state.Last, state.AutoSwap, state.AutoSwap != nil)
+}
+
+func (a *Application) saveWatchNotificationState(sentUpdates map[string]string, lastUpdates map[string]float64) {
+	if len(sentUpdates) == 0 && len(lastUpdates) == 0 {
+		return
+	}
+	a.mergeRuntimeState(sentUpdates, lastUpdates, nil, false)
 }
 
 func (a *Application) notifyIfDue(state *runtimeNotificationState, key, title, body string, cooldown time.Duration) {
@@ -451,6 +501,14 @@ func (a *Application) watchOnce(ctx context.Context, opts extendedOptions) (map[
 		}
 	}
 	state := a.loadNotificationState()
+	beforeSent := make(map[string]string, len(state.Sent))
+	for k, v := range state.Sent {
+		beforeSent[k] = v
+	}
+	beforeLast := make(map[string]float64, len(state.Last))
+	for k, v := range state.Last {
+		beforeLast[k] = v
+	}
 	now = time.Now().UTC()
 	summaries := make([]map[string]any, 0, accounts.Len())
 	for _, email := range accounts.Order {
@@ -460,7 +518,19 @@ func (a *Application) watchOnce(ctx context.Context, opts extendedOptions) (map[
 		summary := a.watchAccountSummary(email, accounts.ByEmail[email], settings, opts, failures[email], &state, now)
 		summaries = append(summaries, summary)
 	}
-	a.saveNotificationState(state)
+	sentUpdates := map[string]string{}
+	for k, v := range state.Sent {
+		if prev, ok := beforeSent[k]; !ok || prev != v {
+			sentUpdates[k] = v
+		}
+	}
+	lastUpdates := map[string]float64{}
+	for k, v := range state.Last {
+		if prev, ok := beforeLast[k]; !ok || prev != v {
+			lastUpdates[k] = v
+		}
+	}
+	a.saveWatchNotificationState(sentUpdates, lastUpdates)
 	return map[string]any{"observed_at": isoTime(now), "accounts": summaries, "errors": failures}, nil
 }
 
@@ -574,6 +644,84 @@ func (a *Application) clearHistory() error {
 	return nil
 }
 
+const (
+	EnduranceEventProactiveCompact = "proactive_compact"
+	EnduranceEventSwarmDrain       = "swarm_drain"
+	EnduranceEventWaitForReset     = "wait_for_reset"
+	EnduranceEventHandoffChainStep = "handoff_chain_step"
+	EnduranceEventMemPressurePace  = "mem_pressure_pace"
+
+	maxEnduranceDataKeys     = 16
+	maxEnduranceDataValueLen = 256
+)
+
+var allowedEnduranceEventKinds = map[string]bool{
+	EnduranceEventProactiveCompact: true,
+	EnduranceEventSwarmDrain:       true,
+	EnduranceEventWaitForReset:     true,
+	EnduranceEventHandoffChainStep: true,
+	EnduranceEventMemPressurePace:  true,
+}
+
+func isSensitiveEnduranceKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	for _, banned := range []string{"token", "secret", "refresh", "password", "authorization", "cookie", "credential", "private_key"} {
+		if strings.Contains(lower, banned) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeEnduranceEventData(data map[string]any) map[string]any {
+	if len(data) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(map[string]any, min(len(keys), maxEnduranceDataKeys))
+	for _, rawKey := range keys {
+		if len(out) >= maxEnduranceDataKeys {
+			break
+		}
+		key := cleanText(rawKey)
+		if key == "" || isSensitiveEnduranceKey(key) {
+			continue
+		}
+		switch v := data[rawKey].(type) {
+		case string:
+			cleaned := cleanText(v)
+			if len(cleaned) > maxEnduranceDataValueLen {
+				cleaned = cleaned[:maxEnduranceDataValueLen]
+			}
+			out[key] = cleaned
+		case bool, int, int32, int64, uint, uint32, uint64, float32, float64:
+			out[key] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// AppendEnduranceEvent appends a bounded endurance lifecycle event to
+// history-v1.jsonl using the standard historyEvent schema so existing
+// switch/quota readers and retention/size trimming stay untouched.
+func (a *Application) AppendEnduranceEvent(kind, email string, data map[string]any) error {
+	if a == nil {
+		return nil
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if !allowedEnduranceEventKinds[kind] {
+		return fmt.Errorf("unsupported endurance event kind %q", kind)
+	}
+	return a.appendHistory(kind, email, sanitizeEnduranceEventData(data))
+}
+
 // Recording failure must not pretend a successful credential change failed.
 func (a *Application) recordSwitch(email string) {
 	if err := a.appendHistory("switch", email, nil); err != nil && a.Err != nil {
@@ -581,23 +729,71 @@ func (a *Application) recordSwitch(email string) {
 	}
 }
 
+// resolveAccountIdentity ensures email has stable per-account installation_id
+// and installation_uuid persisted in accounts.json, returning them without
+// touching Antigravity's local session identity files.
+func (a *Application) resolveAccountIdentity(email string) (string, string) {
+	if a == nil || a.store == nil || strings.TrimSpace(email) == "" {
+		return "", ""
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		accounts, err := a.store.Load(false)
+		if err != nil || accounts == nil {
+			return "", ""
+		}
+		acc, ok := accounts.Get(email)
+		if !ok || acc == nil {
+			return "", ""
+		}
+		hadID := strings.TrimSpace(getString(acc, "installation_id")) != ""
+		hadUUID := strings.TrimSpace(getString(acc, "installation_uuid")) != ""
+		installID, installUUID := ensureAccountIdentity(acc)
+		if installID == "" && installUUID == "" {
+			return "", ""
+		}
+		if hadID && hadUUID {
+			return installID, installUUID
+		}
+		saveErr := a.store.Save(accounts)
+		if saveErr == nil || !errors.Is(saveErr, errStoreConflict) {
+			return installID, installUUID
+		}
+	}
+	return "", ""
+}
+
+// syncAccountLocalIdentityLocked writes email's installation identity files;
+// callers MUST already hold SessionLock.
+func (a *Application) syncAccountLocalIdentityLocked(email string) {
+	installID, installUUID := a.resolveAccountIdentity(email)
+	if installID != "" || installUUID != "" {
+		syncAccountIdentityFiles(a.paths.Home, installID, installUUID)
+	}
+}
+
+// syncAccountLocalIdentity ensures email has persisted per-account identity IDs
+// and syncs local installation files under SessionLock only when email matches
+// the currently active session on disk (preventing split-brain with a different
+// account's OAuth token).
 func (a *Application) syncAccountLocalIdentity(email string) {
 	if a == nil || a.store == nil || strings.TrimSpace(email) == "" {
 		return
 	}
-	accounts, err := a.store.Load(false)
-	if err != nil {
+	installID, installUUID := a.resolveAccountIdentity(email)
+	if installID == "" && installUUID == "" {
 		return
 	}
-	acc, ok := accounts.Get(email)
-	if !ok {
-		return
+	if a.paths.SessionLock != "" {
+		lock, err := acquireFileLock(a.paths.SessionLock)
+		if err != nil {
+			return
+		}
+		defer func() { _ = lock.Close() }()
 	}
-	hadID := strings.TrimSpace(getString(acc, "installation_id")) != ""
-	hadUUID := strings.TrimSpace(getString(acc, "installation_uuid")) != ""
-	installID, installUUID := ensureAccountIdentity(acc)
-	if !hadID || !hadUUID {
-		_ = a.store.Save(accounts)
+	if a.credentials != nil {
+		if active := a.credentials.StoredActiveEmail(); active != "" && !strings.EqualFold(active, email) {
+			return
+		}
 	}
 	syncAccountIdentityFiles(a.paths.Home, installID, installUUID)
 }
@@ -612,10 +808,11 @@ type ideReloadPlan struct {
 func (a *Application) applyAccountCore(ctx context.Context, token, email, overrideMode string) (bool, *ideReloadPlan) {
 	prevEmail := a.credentials.StoredActiveEmail()
 	prevRefresh := tokenRefreshToken(a.credentials.readOAuthToken())
-	// Sync per-account local installation UUIDs before writing session files and
-	// reloading IDE hubs so freshly restarted hubs pick up the target account's IDs.
-	a.syncAccountLocalIdentity(email)
-	if !a.credentials.ApplyWithoutReload(ctx, token, email) {
+	// Resolve per-account installation UUIDs first, then write OAuth session
+	// files, google_accounts.json, and installation identity files atomically
+	// inside SessionLock so local identity and credentials can never split-brain.
+	installID, installUUID := a.resolveAccountIdentity(email)
+	if !a.credentials.ApplyWithoutReloadWithIdentity(ctx, token, email, installID, installUUID) {
 		return false, nil
 	}
 	a.recordSwitch(email)
@@ -670,6 +867,12 @@ func (a *Application) applyAccountWithAsyncIDE(ctx context.Context, token, email
 	if timeout < 15*time.Second {
 		timeout = 15 * time.Second
 	}
+	settings, _ := a.loadSettings()
+	bootGateHoldCap := time.Duration(settings.AutoSwap.BootGateHoldCapMs) * time.Millisecond
+	if bootGateHoldCap <= 0 {
+		bootGateHoldCap = time.Duration(defaultBootGateHoldCapMs) * time.Millisecond
+	}
+	waitBootGate := settings.AutoSwap.BootGateEnabledOrDefault()
 	onDone := asyncIDEReloadDoneHook
 	go func(p ideReloadPlan) {
 		if onDone != nil {
@@ -677,6 +880,9 @@ func (a *Application) applyAccountWithAsyncIDE(ctx context.Context, token, email
 		}
 		reloadCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		if waitBootGate {
+			_ = WaitBootGateIdle(reloadCtx, a.paths, bootGateHoldCap)
+		}
 		a.reloadIDEForSwitchInternal(reloadCtx, p.mode, p.waitTimeout, p.email, p.isGCPTos, false)
 	}(*plan)
 	return true

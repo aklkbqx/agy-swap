@@ -94,6 +94,7 @@ type transcriptTokenReader struct {
 	lastModTime    time.Time
 	offset         int64
 	completeLatest int
+	completeStep   int
 	cachedLatest   int
 	lastReadBytes  int64
 }
@@ -110,21 +111,45 @@ func (r *transcriptTokenReader) reset() {
 	r.lastModTime = time.Time{}
 	r.offset = 0
 	r.completeLatest = 0
+	r.completeStep = 0
 	r.cachedLatest = 0
 	r.lastReadBytes = 0
 }
 
 func parseTranscriptUsageTokens(line string) (int, bool) {
+	tokens, _, ok := parseTranscriptUsageTokensWithStep(line)
+	return tokens, ok
+}
+
+func parseTranscriptUsageTokensWithStep(line string) (tokens, stepIndex int, ok bool) {
 	if !strings.Contains(line, "input_tokens") {
-		return 0, false
+		return 0, 0, false
 	}
 	var usage struct {
+		StepIndex int `json:"step_index"`
 		Input     int `json:"input_tokens"`
 		CacheRead int `json:"cache_read_tokens"`
 		Output    int `json:"output_tokens"`
 	}
 	if json.Unmarshal([]byte(strings.TrimSpace(line)), &usage) == nil && usage.Input+usage.CacheRead > 0 {
-		return usage.Input + usage.CacheRead + usage.Output, true
+		return usage.Input + usage.CacheRead + usage.Output, usage.StepIndex, true
+	}
+	return 0, 0, false
+}
+
+func parseDoneCheckpointStep(line string) (int, bool) {
+	if !strings.Contains(line, "CHECKPOINT") {
+		return 0, false
+	}
+	var entry struct {
+		Type      string `json:"type"`
+		Status    string `json:"status"`
+		StepIndex int    `json:"step_index"`
+	}
+	if json.Unmarshal([]byte(strings.TrimSpace(line)), &entry) == nil &&
+		strings.EqualFold(entry.Type, "CHECKPOINT") &&
+		strings.EqualFold(strings.TrimSpace(entry.Status), "DONE") {
+		return entry.StepIndex, true
 	}
 	return 0, false
 }
@@ -209,14 +234,14 @@ func (r *transcriptTokenReader) ReadTokens(path string) (int, bool) {
 			(r.lastFP.Exists && r.lastFP.Ino != 0 && openFP.Ino != 0 && r.lastFP.Ino == openFP.Ino))
 	inPlaceSameSize := r.lastFP.Exists && openFP.Size == r.offset && openFP.ModNano != r.lastFP.ModNano
 
-	startOffset, completeLatest := int64(0), 0
+	startOffset, completeLatest, completeStep := int64(0), 0, 0
 	if sameOpenFile && openInfo.Size() >= r.offset && !inPlaceSameSize {
-		startOffset, completeLatest = r.offset, r.completeLatest
+		startOffset, completeLatest, completeStep = r.offset, r.completeLatest, r.completeStep
 	} else {
-		r.offset, r.completeLatest = 0, 0
+		r.offset, r.completeLatest, r.completeStep = 0, 0, 0
 	}
 
-	nextOffset, newComplete, effectiveLatest, totalRead := scanTranscriptTokensFrom(f, startOffset, completeLatest)
+	nextOffset, newComplete, newCompleteStep, effectiveLatest, totalRead := scanTranscriptTokensFromWithStep(f, startOffset, completeLatest, completeStep)
 	r.path = path
 	r.lastFP = openFP
 	r.lastInfo = openInfo
@@ -224,41 +249,64 @@ func (r *transcriptTokenReader) ReadTokens(path string) (int, bool) {
 	r.lastModTime = openInfo.ModTime()
 	r.offset = nextOffset
 	r.completeLatest = newComplete
+	r.completeStep = newCompleteStep
 	r.cachedLatest = effectiveLatest
 	r.lastReadBytes = totalRead
 	return effectiveLatest, effectiveLatest > 0
 }
 
 func scanTranscriptTokensFrom(f *os.File, startOffset int64, completeLatest int) (nextOffset int64, newComplete, effectiveLatest int, totalRead int64) {
+	nextOffset, newComplete, _, effectiveLatest, totalRead = scanTranscriptTokensFromWithStep(f, startOffset, completeLatest, 0)
+	return nextOffset, newComplete, effectiveLatest, totalRead
+}
+
+func scanTranscriptTokensFromWithStep(f *os.File, startOffset int64, completeLatest, completeStep int) (nextOffset int64, newComplete, newCompleteStep, effectiveLatest int, totalRead int64) {
 	if startOffset > 0 {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			startOffset, completeLatest = 0, 0
+			startOffset, completeLatest, completeStep = 0, 0, 0
 			_, _ = f.Seek(0, io.SeekStart)
 		}
 	}
 	nextOffset = startOffset
 	newComplete = completeLatest
+	newCompleteStep = completeStep
 	effectiveLatest = completeLatest
+	effectiveStep := completeStep
 	reader := bufio.NewReaderSize(f, 64*1024)
 	for {
 		line, rawBytes, complete, readErr := readTranscriptLineWithBytes(reader, maxTranscriptLineBytes)
 		totalRead += rawBytes
 		if complete {
-			if tokens, ok := parseTranscriptUsageTokens(line); ok {
+			if cpStep, isCP := parseDoneCheckpointStep(line); isCP {
+				if cpStep == 0 || newCompleteStep == 0 || cpStep >= newCompleteStep {
+					newComplete = 0
+					effectiveLatest = 0
+					newCompleteStep = cpStep
+					effectiveStep = cpStep
+				}
+			} else if tokens, step, ok := parseTranscriptUsageTokensWithStep(line); ok {
 				newComplete = tokens
 				effectiveLatest = tokens
+				newCompleteStep = step
+				effectiveStep = step
 			}
 			nextOffset += rawBytes
 		} else if rawBytes > 0 {
-			if tokens, ok := parseTranscriptUsageTokens(line); ok {
+			if cpStep, isCP := parseDoneCheckpointStep(line); isCP {
+				if cpStep == 0 || effectiveStep == 0 || cpStep >= effectiveStep {
+					effectiveLatest = 0
+					effectiveStep = cpStep
+				}
+			} else if tokens, step, ok := parseTranscriptUsageTokensWithStep(line); ok {
 				effectiveLatest = tokens
+				effectiveStep = step
 			}
 		}
 		if readErr != nil {
 			break
 		}
 	}
-	return nextOffset, newComplete, effectiveLatest, totalRead
+	return nextOffset, newComplete, newCompleteStep, effectiveLatest, totalRead
 }
 
 // readTranscriptContextTokens estimates the conversation's current context

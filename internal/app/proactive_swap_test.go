@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -92,4 +93,77 @@ func TestProactiveSwapPossibleNeverTripsCircuit(t *testing.T) {
 	if st := a2.loadAutoSwapState(); st.CircuitOpen {
 		t.Fatalf("dry run opened the circuit: %+v", st)
 	}
+}
+
+func TestProactiveSwapFallbackAwarenessForAllowFallbackAndAskTTY(t *testing.T) {
+	now := time.Now().UTC()
+	need := autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}
+
+	setup := func(t *testing.T, policy string, tty bool) (*Application, *Accounts, AppSettings) {
+		t.Helper()
+		a, _, _ := newPhaseTestApp(t)
+		a.stdinTTY = tty
+		a.stdoutTTY = tty
+		a.quota = nil
+		accs := NewAccounts()
+
+		active := seedFamilyQuotaAccount("active@example.invalid", "g1-ultra-tier", "Google AI Ultra", 8, 0, now)
+		seedModelCatalog(active, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("active@example.invalid", active)
+
+		pro := seedFamilyQuotaAccount("tase05@example.invalid", "g1-pro-tier", "Google AI Pro", 73, 0, now)
+		seedModelCatalog(pro, []string{"gemini-4-hydrogen-high"}, []string{"gemini-4-neon"}, now)
+		accs.Set("tase05@example.invalid", pro)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.ModelPolicy = policy
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		return a, accs, settings
+	}
+
+	cases := []struct {
+		name   string
+		policy string
+		tty    bool
+		want   bool
+	}{
+		{name: "allow-fallback non-TTY allows ready fallback", policy: "allow-fallback", tty: false, want: true},
+		{name: "allow-fallback TTY allows ready fallback", policy: "allow-fallback", tty: true, want: true},
+		{name: "ask on interactive TTY stays fail-closed without same-model backup", policy: "ask", tty: true, want: false},
+		{name: "ask non-TTY stays fail-closed without same-model backup", policy: "ask", tty: false, want: false},
+		{name: "same-model-only TTY stays fail-closed", policy: "same-model-only", tty: true, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, accs, settings := setup(t, tc.policy, tc.tty)
+			if got := a.proactiveSwapPossible("active@example.invalid", "", need, now); got != tc.want {
+				t.Fatalf("proactiveSwapPossible = %v, want %v", got, tc.want)
+			}
+			if got := a.ensureProactiveSwapReadyFor(context.Background(), accs, settings, "active@example.invalid", "", need, now); got != tc.want {
+				t.Fatalf("ensureProactiveSwapReadyFor = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("ask on interactive TTY still allows proactive swap when same-model backup is ready", func(t *testing.T) {
+		a, accs, settings := setup(t, "ask", true)
+		ultra := seedFamilyQuotaAccount("ultra2@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+		seedModelCatalog(ultra, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("ultra2@example.invalid", ultra)
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		if !a.proactiveSwapPossible("active@example.invalid", "", need, now) {
+			t.Fatal("proactiveSwapPossible must be true when a same-model backup exists under ask policy")
+		}
+		if !a.ensureProactiveSwapReadyFor(context.Background(), accs, settings, "active@example.invalid", "", need, now) {
+			t.Fatal("ensureProactiveSwapReadyFor must be true when a same-model backup exists under ask policy")
+		}
+	})
 }

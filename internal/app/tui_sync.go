@@ -21,6 +21,12 @@ const (
 	// tuiActivityGap is the shortest time between two reads that activity
 	// asks for, so a busy Antigravity costs at most one call every 10 s.
 	tuiActivityGap = 10 * time.Second
+	// tuiActivityMaxDefer caps how long continuous log writes can postpone an
+	// activity-driven refresh before forcing a read anyway.
+	tuiActivityMaxDefer = 2 * time.Minute
+	// tuiPassiveLimitRefreshGap rate-limits upstream quota verification after
+	// passive log limit hits so stale snapshots still get refreshed.
+	tuiPassiveLimitRefreshGap = time.Minute
 )
 
 // fileStamp is what a file looked like: enough to see that it changed.
@@ -92,9 +98,10 @@ type tuiActivity struct {
 	files     map[string]fileStamp
 	listedAt  time.Time
 	minGap    time.Duration
-	// at is when a log last grew; read is when the active account was read
-	// because of it.
-	at, read time.Time
+	maxDefer  time.Duration
+	// at is when a log last grew; firstAt is when the current unread burst
+	// started; read is when the active account was read because of it.
+	at, firstAt, read time.Time
 }
 
 func newTUIActivity(scanner *LogScanner) *tuiActivity {
@@ -145,9 +152,7 @@ func (w *tuiActivity) poll(now time.Time) {
 			}
 			w.files, w.listedAt = files, now
 			if atChanged {
-				w.mu.Lock()
-				w.at = now
-				w.mu.Unlock()
+				w.recordActivity(now)
 			}
 			return
 		}
@@ -160,14 +165,22 @@ func (w *tuiActivity) poll(now time.Time) {
 		}
 	}
 	if atChanged {
-		w.mu.Lock()
-		w.at = now
-		w.mu.Unlock()
+		w.recordActivity(now)
+	}
+}
+
+func (w *tuiActivity) recordActivity(now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.at = now
+	if w.firstAt.IsZero() || !w.firstAt.After(w.read) {
+		w.firstAt = now
 	}
 }
 
 // due says the active account should be read: Antigravity wrote since the
-// last such read, has paused for a moment, and the last read is not too recent.
+// last such read, has paused for a moment (or exceeded maxDefer under
+// continuous writes), and the last read is not too recent.
 func (w *tuiActivity) due(now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -175,13 +188,27 @@ func (w *tuiActivity) due(now time.Time) bool {
 	if gap <= 0 {
 		gap = tuiActivityGap
 	}
-	return w.at.After(w.read) && now.Sub(w.at) >= tuiActivityQuiet && now.Sub(w.read) >= gap
+	if !w.at.After(w.read) || now.Sub(w.read) < gap {
+		return false
+	}
+	if now.Sub(w.at) >= tuiActivityQuiet {
+		return true
+	}
+	maxDefer := w.maxDefer
+	if maxDefer <= 0 {
+		maxDefer = tuiActivityMaxDefer
+	}
+	if maxDefer < gap {
+		maxDefer = gap
+	}
+	return !w.firstAt.IsZero() && w.firstAt.After(w.read) && now.Sub(w.firstAt) >= maxDefer
 }
 
 func (w *tuiActivity) markRead(now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.read = now
+	w.firstAt = time.Time{}
 }
 
 func (w *tuiActivity) lastRead() time.Time {
@@ -363,6 +390,41 @@ func (s *tuiState) dueEmailsForMode(now time.Time, tried map[string]time.Time, b
 		}
 	}
 	return due
+}
+
+// passiveLimitRefreshEmails returns the active account when a passive log
+// limit hit should still schedule a rate-limited upstream quota refresh so
+// stale snapshots do not remain frozen indefinitely behind repeated log hits.
+func (s *tuiState) passiveLimitRefreshEmails(now time.Time, tried map[string]time.Time, backoff func(email string) time.Time, minGap time.Duration) []string {
+	if s == nil || s.accounts == nil || s.active == "" {
+		return nil
+	}
+	if minGap <= 0 {
+		minGap = tuiPassiveLimitRefreshGap
+	}
+	for _, email := range s.accounts.Order {
+		if !strings.EqualFold(email, s.active) {
+			continue
+		}
+		account := s.accounts.ByEmail[email]
+		if account == nil || (getString(account, "token_data") == "" && getString(account, "secret_ref") == "") {
+			return nil
+		}
+		if _, ineligible := accountEligibility(account); ineligible {
+			return nil
+		}
+		if backoff != nil && backoff(email).After(now) {
+			return nil
+		}
+		if tried != nil && !tried[email].IsZero() && now.Sub(tried[email]) < minGap {
+			return nil
+		}
+		if age, ok := quotaAge(account, now); ok && age < minGap {
+			return nil
+		}
+		return []string{email}
+	}
+	return nil
 }
 
 func containsEmailFold(list []string, target string) bool {

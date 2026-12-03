@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func sessionTestJWT(email, padding string) string {
@@ -280,5 +282,112 @@ func TestPreparedSessionRollsBackAfterFirstOAuthWrite(t *testing.T) {
 	accounts, err := os.ReadFile(paths.GoogleAccounts)
 	if err != nil || string(accounts) != string(oldAccounts) {
 		t.Fatal("previous account mirror changed after rollback")
+	}
+}
+
+func encodeUTF16LE(s string, withBOM bool) []byte {
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, 0, len(u)*2+2)
+	if withBOM {
+		out = append(out, 0xFF, 0xFE)
+	}
+	for _, r := range u {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], r)
+		out = append(out, b[0], b[1])
+	}
+	return out
+}
+
+func TestDecodeWindowsCredentialBlob(t *testing.T) {
+	payload := `{"token":{"access_token":"ya29.win","refresh_token":"1//win"}}`
+	wrapped := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(payload))
+
+	cases := []struct {
+		name string
+		blob []byte
+		want string
+	}{
+		{name: "plain utf8", blob: []byte(payload), want: payload},
+		{name: "utf8 bom and trailing nul", blob: append(append([]byte{0xEF, 0xBB, 0xBF}, []byte(payload)...), 0, 0), want: payload},
+		{name: "utf16le without bom", blob: encodeUTF16LE(payload, false), want: payload},
+		{name: "utf16le with bom", blob: encodeUTF16LE(payload, true), want: payload},
+		{name: "utf16le wrapped keyring", blob: encodeUTF16LE(wrapped, false), want: wrapped},
+		{name: "empty", blob: nil, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decodeWindowsCredentialBlob(tc.blob)
+			if got != tc.want {
+				t.Fatalf("decodeWindowsCredentialBlob(%s) = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCurrentDetectsFlatOAuthCredentialsAndBOMTokenFiles(t *testing.T) {
+	paths := testPaths(t)
+	if err := os.MkdirAll(filepath.Dir(paths.OAuthCredentials), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	flatCreds := `{"access_token":"ya29.flat","refresh_token":"1//flat-refresh","token_type":"Bearer","scope":"openid email"}`
+	if err := os.WriteFile(paths.OAuthCredentials, append([]byte{0xEF, 0xBB, 0xBF}, []byte(flatCreds)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c := NewCredentials(paths)
+	c.backend = &preparedSessionBackend{}
+	got := c.Current(context.Background())
+	if !hasOAuthSession(got) {
+		t.Fatalf("Current() did not detect flat oauth_creds.json session: got %q", got)
+	}
+	decoded := decodeToken(got)
+	inner := tokenObject(decoded)
+	if inner == nil || getString(inner, "access_token") != "ya29.flat" || getString(inner, "refresh_token") != "1//flat-refresh" {
+		t.Fatalf("normalized oauth_creds.json missing nested token fields: %#v", decoded)
+	}
+
+	// OAuthToken with UTF-8 BOM or go-keyring-base64 wrapper must be read and take precedence.
+	if err := os.MkdirAll(filepath.Dir(paths.OAuthToken), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrappedJSON := `{"token":{"access_token":"ya29.bom","refresh_token":"1//bom-refresh"}}`
+	wrappedFile := "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(wrappedJSON))
+	if err := os.WriteFile(paths.OAuthToken, append([]byte{0xEF, 0xBB, 0xBF}, []byte(wrappedFile)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got2 := c.Current(context.Background())
+	if tokenAccessToken(got2) != "ya29.bom" || tokenRefreshToken(got2) != "1//bom-refresh" {
+		t.Fatalf("Current() did not decode BOM go-keyring-base64 OAuthToken file: got %q", got2)
+	}
+
+	// Clearing removes both and Current() returns empty.
+	if !c.Clear(context.Background()) {
+		t.Fatal("Clear() returned false")
+	}
+	if after := c.Current(context.Background()); after != "" {
+		t.Fatalf("Current() after Clear() = %q, want empty", after)
+	}
+}
+
+func TestSurfaceSessionDetectsUnsavedFlatOAuthCredentials(t *testing.T) {
+	paths := testPaths(t)
+	if err := os.MkdirAll(filepath.Dir(paths.OAuthCredentials), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	flatCreds := `{"access_token":"ya29.win-existing","refresh_token":"1//win-existing"}`
+	if err := os.WriteFile(paths.OAuthCredentials, []byte(flatCreds), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	creds := NewCredentials(paths)
+	creds.backend = &preparedSessionBackend{}
+	app := &Application{paths: paths, credentials: creds}
+	if !app.hasAnySurfaceSession() {
+		t.Fatal("hasAnySurfaceSession() returned false when oauth_creds.json holds a valid session")
+	}
+	accounts := NewAccounts()
+	unsaved := app.unsavedSurfaceSession(context.Background(), accounts)
+	if !hasOAuthSession(unsaved) || tokenRefreshToken(unsaved) != "1//win-existing" {
+		t.Fatalf("unsavedSurfaceSession() = %q, want normalized oauth_creds.json session", unsaved)
 	}
 }

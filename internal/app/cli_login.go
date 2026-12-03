@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -128,10 +129,7 @@ func (a *Application) cmdAdd(ctx context.Context, args cliArgs) int {
 	return a.addLoginFlow(ctx)
 }
 
-func (a *Application) restoreSessionBackup(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot) {
-	if lock, err := acquireFileLock(a.paths.SessionLock); err == nil {
-		defer func() { _ = lock.Close() }()
-	}
+func (a *Application) restoreSessionBackupLocked(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot) {
 	if !restoreFiles(snapshot) {
 		fmt.Fprintln(a.Err, "Session file rollback failed; restore from your local backup")
 	}
@@ -154,6 +152,80 @@ func (a *Application) restoreSessionBackup(ctx context.Context, fileSession, mir
 	}
 }
 
+func (a *Application) restoreSessionBackup(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot) {
+	if lock, err := acquireFileLock(a.paths.SessionLock); err == nil {
+		defer func() { _ = lock.Close() }()
+	}
+	a.restoreSessionBackupLocked(ctx, fileSession, mirrorKeyring, backupSecure, snapshot)
+}
+
+func (a *Application) restoreSessionBackupIfUnchanged(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot, preSwapAt, loginToken, previousToken string) {
+	if lock, err := acquireFileLock(a.paths.SessionLock); err == nil {
+		defer func() { _ = lock.Close() }()
+	}
+	// Never clobber a newer account written by a concurrent supervised auto-swap.
+	if st := a.loadAutoSwapState(); st.LastSwapAt != "" && st.LastSwapAt != preSwapAt {
+		diskNow := a.credentials.Current(ctx)
+		if diskNow != "" && diskNow != loginToken && diskNow != previousToken {
+			return
+		}
+	}
+	a.restoreSessionBackupLocked(ctx, fileSession, mirrorKeyring, backupSecure, snapshot)
+}
+
+func (a *Application) isConcurrentSupervisorSwapToken(ctx context.Context, token, preSwapAt string) bool {
+	if strings.TrimSpace(token) == "" {
+		return false
+	}
+	st := a.loadAutoSwapState()
+	if st.LastSwapAt == "" || st.LastSwapAt == preSwapAt || st.LastSwapEmail == "" {
+		return false
+	}
+	accounts, err := a.store.Load(false)
+	if err != nil || accounts == nil {
+		return false
+	}
+	matched := a.matchAccountByToken(ctx, accounts, token)
+	return matched != "" && strings.EqualFold(matched, st.LastSwapEmail)
+}
+
+func (a *Application) finalizeAddedAccountSession(ctx context.Context, savedEmail, savedToken, previousToken string, diskCleared bool, restoreFn func()) {
+	savedAccounts, loadErr := a.store.Load(false)
+	if loadErr != nil || savedAccounts == nil {
+		return
+	}
+	activeEmail := firstString(savedEmail, a.activeEmail(ctx, savedAccounts, savedToken))
+	if inelig, hasInelig := accountEligibility(savedAccounts.ByEmail[activeEmail]); hasInelig {
+		if diskCleared && previousToken != "" && restoreFn != nil {
+			restoreFn()
+			if inelig.Suspended {
+				fmt.Fprintf(a.Out, "%sKept your previous active session because %s appears suspended.%s\n", a.p.Gray, activeEmail, a.p.Reset)
+			} else {
+				fmt.Fprintf(a.Out, "%sKept your previous active session while %s awaits Google verification.%s\n", a.p.Gray, activeEmail, a.p.Reset)
+			}
+		} else if !diskCleared {
+			if inelig.Suspended {
+				fmt.Fprintf(a.Out, "%sKept your current active session because %s appears suspended.%s\n", a.p.Gray, activeEmail, a.p.Reset)
+			} else {
+				fmt.Fprintf(a.Out, "%sKept your current active session while %s awaits Google verification.%s\n", a.p.Gray, activeEmail, a.p.Reset)
+			}
+		} else {
+			fmt.Fprintf(a.Out, "%sNote: %s is the active session, and Antigravity cannot use it until verification finishes.%s\n", a.p.Yellow, activeEmail, a.p.Reset)
+		}
+		return
+	}
+	if a.hasLiveSupervisedSession() {
+		if diskCleared && restoreFn != nil {
+			restoreFn()
+		}
+		fmt.Fprintf(a.Out, "%sSupervised auto-swap session(s) active; kept current session and notified supervisor(s) to evaluate %s.%s\n", a.p.Gray, activeEmail, a.p.Reset)
+		return
+	}
+	if activeEmail != "" && savedToken != "" {
+		_ = a.credentials.Apply(ctx, savedToken, activeEmail)
+	}
+}
+
 func (a *Application) addLoginFlow(ctx context.Context) int {
 	// Snapshot active session under a brief lock, then release before interactive
 	// prompts and browser login so other terminals are not blocked for up to 120s.
@@ -173,8 +245,9 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 	if snapErr != nil {
 		return a.storeError(snapErr)
 	}
-	restore := func() {
-		a.restoreSessionBackup(ctx, fileSession, mirrorKeyring, backupSecure, snapshot)
+	preSwapAt := a.loadAutoSwapState().LastSwapAt
+	restoreSafe := func(loginToken string) {
+		a.restoreSessionBackupIfUnchanged(ctx, fileSession, mirrorKeyring, backupSecure, snapshot, preSwapAt, loginToken, current)
 	}
 	if current != "" || a.hasAnySurfaceSession() {
 		accounts, err := a.store.Load(false)
@@ -209,7 +282,6 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 			for {
 				answer, readErr := a.readLine(ctx, a.p.Cyan+"Save this account? [y/N] (type 'n' to login a different account): "+a.p.Reset)
 				if readErr != nil {
-					restore()
 					fmt.Fprintf(a.Out, "%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
 					return 1
 				}
@@ -221,7 +293,7 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 				if save {
 					code, savedEmail, savedToken := a.saveTokenAccountDetail(ctx, candidate)
 					if code == 0 && savedEmail != "" && savedToken != "" {
-						_ = a.credentials.Apply(ctx, savedToken, savedEmail)
+						a.finalizeAddedAccountSession(ctx, savedEmail, savedToken, current, false, nil)
 					}
 					return code
 				}
@@ -234,7 +306,6 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		for {
 			answer, readErr := a.readLine(ctx, a.p.Cyan+"Install Antigravity CLI ('agy') now? [Y/n]: "+a.p.Reset)
 			if readErr != nil {
-				restore()
 				fmt.Fprintf(a.Out, "%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
 				return 1
 			}
@@ -245,7 +316,6 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 			}
 			if installNow {
 				if code := a.cmdInstallAgy(ctx, extendedOptions{}, nil); code != 0 {
-					restore()
 					return code
 				}
 			}
@@ -256,7 +326,6 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 	for {
 		resp, readErr := a.readLine(ctx, a.p.Cyan+"Press Enter when ready to start login (no password is required here; 'q' to cancel)..."+a.p.Reset)
 		if readErr != nil {
-			restore()
 			fmt.Fprintf(a.Out, "%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
 			return 1
 		}
@@ -265,45 +334,55 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		}
 		lower := strings.ToLower(resp)
 		if lower == "q" || lower == "cancel" || lower == "exit" || lower == "n" || lower == "no" {
-			restore()
 			fmt.Fprintln(a.Out, "Login cancelled.")
 			return 0
 		}
 		fmt.Fprintln(a.Out, "Please press Enter to start login, or type 'q' to return.")
 	}
+	clearLoginSentinel := writeLoginInProgress(a.paths)
+	defer clearLoginSentinel()
 	clearLock, clearLockErr := acquireFileLock(a.paths.SessionLock)
 	if clearLockErr != nil {
-		restore()
+		restoreSafe("")
 		return a.storeError(clearLockErr)
 	}
 	cleared := a.credentials.clearUnlocked(ctx)
 	_ = clearLock.Close()
 	if !cleared {
-		restore()
+		restoreSafe("")
 		fmt.Fprintln(a.Err, "Could not clear the active session before login")
 		return 1
 	}
 	finishLoginSave := func(newToken string) int {
+		liveSup := a.hasLiveSupervisedSession()
+		if liveSup {
+			// Restore the active session BEFORE writing accounts.json/.pool-wake
+			// so waking supervisors never see disk pointing to newToken prematurely.
+			restoreSafe(newToken)
+			clearLoginSentinel()
+		}
 		code, savedEmail, savedToken := a.saveTokenAccountDetail(ctx, newToken)
 		if code != 0 {
-			restore()
+			if !liveSup {
+				restoreSafe(newToken)
+			}
 			return code
 		}
-		if savedAccounts, loadErr := a.store.Load(false); loadErr == nil {
-			activeEmail := firstString(savedEmail, a.activeEmail(ctx, savedAccounts, savedToken))
-			if _, verify := accountEligibility(savedAccounts.ByEmail[activeEmail]); verify {
-				if current != "" {
-					restore()
-					fmt.Fprintf(a.Out, "%sKept your previous active session while %s awaits Google verification.%s\n", a.p.Gray, activeEmail, a.p.Reset)
-				} else {
-					fmt.Fprintf(a.Out, "%sNote: %s is the active session, and Antigravity cannot use it until verification finishes.%s\n", a.p.Yellow, activeEmail, a.p.Reset)
+		if liveSup {
+			if savedAccounts, loadErr := a.store.Load(false); loadErr == nil && savedAccounts != nil {
+				if inelig, hasInelig := accountEligibility(savedAccounts.ByEmail[savedEmail]); hasInelig {
+					if inelig.Suspended {
+						fmt.Fprintf(a.Out, "%sKept your previous active session because %s appears suspended.%s\n", a.p.Gray, savedEmail, a.p.Reset)
+					} else {
+						fmt.Fprintf(a.Out, "%sKept your previous active session while %s awaits Google verification.%s\n", a.p.Gray, savedEmail, a.p.Reset)
+					}
+					return code
 				}
-				return code
 			}
-			if activeEmail != "" && savedToken != "" {
-				_ = a.credentials.Apply(ctx, savedToken, activeEmail)
-			}
+			fmt.Fprintf(a.Out, "%sSupervised auto-swap session(s) active; kept current session and notified supervisor(s) to evaluate %s.%s\n", a.p.Gray, savedEmail, a.p.Reset)
+			return code
 		}
+		a.finalizeAddedAccountSession(ctx, savedEmail, savedToken, current, true, func() { restoreSafe(newToken) })
 		return code
 	}
 	fmt.Fprintf(a.Out, "\n%sLaunching interactive 'agy' login...%s\n", a.p.Green, a.p.Reset)
@@ -320,7 +399,11 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 	command.Stderr = a.Err
 	prepareLoginCommand(command)
 	if err := command.Start(); err != nil {
-		restore()
+		restoreSafe("")
+		if ctx.Err() != nil {
+			fmt.Fprintf(a.Out, "\n%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
+			return 1
+		}
 		fmt.Fprintf(a.Err, "\n%sCould not launch 'agy': %v%s\n", a.p.Red, err, a.p.Reset)
 		return 1
 	}
@@ -336,16 +419,16 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		case <-ctx.Done():
 			stopLoginCommand(command, commandDone)
 			restoreLoginTerm()
-			restore()
+			restoreSafe("")
 			fmt.Fprintf(a.Out, "\n%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
 			return 1
 		case commandErr := <-commandDone:
 			restoreLoginTerm()
 			token = a.credentials.Current(ctx)
-			if token != "" && token != current {
+			if token != "" && token != current && !a.isConcurrentSupervisorSwapToken(ctx, token, preSwapAt) {
 				return finishLoginSave(token)
 			}
-			restore()
+			restoreSafe("")
 			if ctx.Err() != nil {
 				fmt.Fprintf(a.Out, "\n%sLogin cancelled.%s\n", a.p.Yellow, a.p.Reset)
 				return 1
@@ -358,7 +441,7 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 			return 1
 		case <-poll.C:
 			token = a.credentials.Current(ctx)
-			if token != "" && token != current {
+			if token != "" && token != current && !a.isConcurrentSupervisorSwapToken(ctx, token, preSwapAt) {
 				stopLoginCommand(command, commandDone)
 				restoreLoginTerm()
 				return finishLoginSave(token)
@@ -366,7 +449,7 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		case <-timeout.C:
 			stopLoginCommand(command, commandDone)
 			restoreLoginTerm()
-			restore()
+			restoreSafe("")
 			fmt.Fprintf(a.Out, "\n%sTimed out waiting for login (120s).%s\n", a.p.Red, a.p.Reset)
 			if current != "" {
 				fmt.Fprintf(a.Out, "%sAttempted to restore the previous session; any rollback errors are reported above.%s\n", a.p.Gray, a.p.Reset)
@@ -379,6 +462,34 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 func (a *Application) saveTokenAccount(ctx context.Context, token string) int {
 	code, _, _ := a.saveTokenAccountDetail(ctx, token)
 	return code
+}
+
+func applyProbedAddFields(account, probed Account, probeErr error) {
+	if account == nil || probed == nil {
+		return
+	}
+	if snap := getMap(probed["quota_snapshot"]); snap != nil {
+		account["quota_snapshot"] = deepCopyMap(snap)
+		reconcileSnapshotLogLimits(account)
+	}
+	if pc := getMap(probed["cloud_project_cache"]); pc != nil {
+		account["cloud_project_cache"] = deepCopyMap(pc)
+	}
+	if ga := strings.TrimSpace(getString(probed, "gemini_absent_in_models")); ga != "" {
+		account["gemini_absent_in_models"] = ga
+	} else if probeErr == nil {
+		delete(account, "gemini_absent_in_models")
+	}
+	if gf, ok := probed["gemini_from_models"].(bool); ok && gf {
+		account["gemini_from_models"] = true
+	} else if probeErr == nil {
+		delete(account, "gemini_from_models")
+	}
+	if elig := getMap(probed["eligibility"]); elig != nil {
+		account["eligibility"] = deepCopyMap(elig)
+	} else if probeErr == nil || shouldClearEligibility(account, probeErr) {
+		delete(account, "eligibility")
+	}
 }
 
 func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) (int, string, string) {
@@ -410,29 +521,107 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 		fmt.Fprintf(a.Err, "%sToken identity does not match the selected Google account.%s\n", a.p.Red, a.p.Reset)
 		return 1, "", ""
 	}
-	accounts, err := a.store.Load(false)
-	if err != nil {
-		return a.storeError(err), "", ""
+
+	// Probe tier, quota, model catalog, and eligibility in memory BEFORE
+	// writing accounts.json so waking supervisors never race on an un-onboarded
+	// or un-probed account.
+	var probeAcc Account
+	hadBackoff := false
+	if existingAccounts, loadErr := a.store.Load(false); loadErr == nil && existingAccounts != nil {
+		if existing, ok := existingAccounts.Get(email); ok && existing != nil {
+			probeAcc = copyAccount(existing)
+			hadBackoff = strings.TrimSpace(getString(existing, "backoff_until")) != ""
+		}
 	}
-	account, exists := accounts.Get(email)
-	if !exists {
-		account = newAccount(email, name, token)
+	if probeAcc == nil {
+		probeAcc = newAccount(email, name, token)
 	} else {
-		account["name"] = name
-		account["token_data"] = token
+		probeAcc["email"] = email
+		probeAcc["name"] = name
+		probeAcc["token_data"] = token
+		delete(probeAcc, "secret_ref")
+		clearAccountReauthRequiredOnAccount(probeAcc)
+		delete(probeAcc, "backoff_until")
 	}
-	oldRef, saved := a.saveAccountSecret(ctx, account, token)
-	if !saved {
-		fmt.Fprintln(a.Err, "Vault unavailable; token stored in the private accounts file.")
+	probed := false
+	var probeErr error
+	if a.quota != nil && !a.demo {
+		if settings, setErr := a.loadSettings(); setErr == nil {
+			a.applyQuotaSettings(settings)
+		}
+		stopProbe := a.spinner("Checking Antigravity access...")
+		probeErr = a.quota.ProbeForAdd(ctx, &probeAcc)
+		stopProbe()
+		probed = true
+		if updated := getString(probeAcc, "token_data"); updated != "" && updated != token {
+			token = updated
+		}
 	}
-	accounts.Set(email, account)
-	if err := a.store.Save(accounts); err != nil {
-		return a.storeError(err), "", ""
+
+	var (
+		savedAccount Account
+		oldRef       string
+		savedVault   bool
+		secretFields map[string]any
+		vaultWritten bool
+	)
+	for attempt := 0; attempt < 2; attempt++ {
+		accounts, loadErr := a.store.Load(false)
+		if loadErr != nil {
+			return a.storeError(loadErr), "", ""
+		}
+		account, exists := accounts.Get(email)
+		if !exists {
+			account = newAccount(email, name, token)
+		} else {
+			account["name"] = name
+			account["token_data"] = token
+		}
+		clearAccountReauthRequiredOnAccount(account)
+		delete(account, "backoff_until")
+		if probed {
+			applyProbedAddFields(account, probeAcc, probeErr)
+		}
+		if !vaultWritten {
+			oldRef, savedVault = a.saveAccountSecret(ctx, account, token)
+			if !savedVault {
+				fmt.Fprintln(a.Err, "Vault unavailable; token stored in the private accounts file.")
+			}
+			secretFields = captureSecretFields(account)
+			vaultWritten = true
+		} else {
+			restoreSecretFields(account, secretFields)
+		}
+		accounts.Set(email, account)
+		saveErr := a.store.Save(accounts)
+		if saveErr == nil {
+			savedAccount = accounts.ByEmail[email]
+			break
+		}
+		if !errors.Is(saveErr, errStoreConflict) || attempt == 1 {
+			return a.storeError(saveErr), "", ""
+		}
 	}
-	if saved {
+	if savedVault {
 		a.deleteReplacedSecrets(ctx, []string{oldRef})
 	}
-	fmt.Fprintf(a.Out, "\n%s✓ Successfully saved account: %s <%s>%s [%s]\n", a.p.Green, name, email, a.p.Reset, tierBadge(accounts.ByEmail[email], a.p))
-	_, _ = a.checkNewAccount(ctx, email)
+	if hadBackoff && a.store != nil {
+		zero := time.Time{}
+		_ = a.store.SaveQuotaCache(map[string]QuotaCacheUpdate{email: {BackoffUntil: &zero}})
+	}
+	if a.quota != nil {
+		a.quota.noteRead(email, nil)
+	}
+	fmt.Fprintf(a.Out, "\n%s✓ Successfully saved account: %s <%s>%s [%s]\n", a.p.Green, name, email, a.p.Reset, tierBadge(savedAccount, a.p))
+	if inelig, hasInelig := a.presentNewAccountEligibility(ctx, email, savedAccount); hasInelig {
+		if inelig.Suspended {
+			touchPoolWake(a.paths, "account_suspended")
+		}
+	} else {
+		if probeErr != nil {
+			fmt.Fprintf(a.Err, "%sWarning: could not fetch initial quota (%v); will verify automatically when needed.%s\n", a.p.Yellow, probeErr, a.p.Reset)
+		}
+		touchPoolWake(a.paths, "account_added")
+	}
 	return 0, email, token
 }

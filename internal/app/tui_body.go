@@ -3,6 +3,7 @@ package app
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 func (a *Application) tuiListTitle(state *tuiState) string {
@@ -82,36 +83,97 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 	}
 
 	nameLeft := p.White + p.Bold + view.name + p.Reset + "  " + p.Gray + view.email + p.Reset
-	// Find best alternate candidate for Auto-swap relay preview.
-	bestName, bestPct := "", -1.0
-	for _, em := range emails {
-		if strings.EqualFold(em, selectedEmail) {
-			continue
+	relayRight := muted + tuiT(lang, "relay_standby") + p.Reset
+	circuitOpen := false
+	if a.store != nil {
+		circuitOpen = a.loadAutoSwapState().CircuitOpen
+	}
+	if circuitOpen {
+		relayRight = p.Red + "! breaker OPEN" + p.Reset
+	} else {
+		cfg := state.settings.AutoSwap
+		switchIn := float64(cfg.SwitchInPct)
+		if cfg.SwitchInPct <= 0 {
+			switchIn = float64(defaultSettings().AutoSwap.SwitchInPct)
 		}
-		candView := a.tuiAccountView(state, em, now)
-		if candView.needsAttention || candView.verify != nil || len(candView.pools) == 0 {
-			continue
-		}
-		minFrac := 1.0
-		for _, pv := range candView.pools {
-			if pv.limiting.fraction < minFrac {
-				minFrac = pv.limiting.fraction
+		activeRank := accountTierRank(account)
+		activeUnrestricted := !catalogLooksRestricted(account)
+
+		bestName, bestPct, bestScore := "", -1.0, 1<<30
+		fbName, fbPct := "", -1.0
+		for _, em := range emails {
+			if strings.EqualFold(em, selectedEmail) {
+				continue
+			}
+			candAcc := state.accounts.ByEmail[em]
+			if candAcc == nil || accountIsProtected(candAcc) || accountIsSuspended(candAcc) || accountTokenReauthRequired(candAcc) {
+				continue
+			}
+			if cfg.ExcludeFreeTier && accountIsFreeTier(candAcc) {
+				continue
+			}
+			candRank := accountTierRank(candAcc)
+			if cfg.TierPolicy == "same-tier-only" && activeRank >= 0 && candRank != activeRank {
+				continue
+			}
+			candView := a.tuiAccountView(state, em, now)
+			if candView.needsAttention || candView.verify != nil || len(candView.pools) == 0 {
+				continue
+			}
+			candPct, known := tuiBestReadySharedPoolPct(candAcc, now)
+			if !known || candPct < switchIn {
+				continue
+			}
+			candFrac := candPct / 100
+			if activeUnrestricted && catalogLooksRestricted(candAcc) {
+				if candFrac > fbPct {
+					fbPct = candFrac
+					fbName = candView.name
+				}
+				continue
+			}
+			score := tierPriorityScore(activeRank, candRank, cfg.TierPolicy, cfg.PreferPaidTiers)
+			if bestName == "" || score < bestScore || (score == bestScore && candFrac > bestPct) {
+				bestScore = score
+				bestPct = candFrac
+				bestName = candView.name
 			}
 		}
-		if minFrac > bestPct {
-			bestPct = minFrac
-			bestName = candView.name
+		if bestName != "" {
+			relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, cfg.SwitchOutPct)) + p.Reset +
+				p.secondary() + "○ " + bestName + " (" + poolPercent(bestPct) + ")" + p.Reset
+		} else if fbName != "" {
+			relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, cfg.SwitchOutPct)) + p.Reset +
+				p.Yellow + "○ " + fbName + " (" + poolPercent(fbPct) + " · limited models)" + p.Reset
 		}
-	}
-	relayRight := muted + tuiT(lang, "relay_standby") + p.Reset
-	if bestName != "" {
-		relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, state.settings.AutoSwap.SwitchOutPct)) + p.Reset +
-			p.secondary() + "○ " + bestName + " (" + poolPercent(bestPct) + ")" + p.Reset
 	}
 	return []string{
 		rowSpread(p.Gray+metaLeft+p.Reset, metaRight, width, p),
 		rowSpread(nameLeft, relayRight, width, p),
 	}
+}
+
+// tuiBestReadySharedPoolPct returns the highest remaining percentage across
+// shared pools (gemini, third_party) that are not currently in cooldown, so a
+// 0% third_party pool does not hide a healthy Gemini standby on the relay strip.
+func tuiBestReadySharedPoolPct(account Account, now time.Time) (float64, bool) {
+	bestPct := -1.0
+	for _, pool := range []string{poolGemini, poolThirdParty} {
+		pct, known := bestSharedPoolRemainingPctAt(account, pool, now)
+		if !known {
+			continue
+		}
+		if wait, hasWait := accountCooldown(account, now, pool); hasWait && wait > 0 {
+			continue
+		}
+		if pct > bestPct {
+			bestPct = pct
+		}
+	}
+	if bestPct < 0 {
+		return 0, false
+	}
+	return bestPct, true
 }
 
 // tuiHorizonDesktopBody renders Horizon v7's vertical Obsidian Console (72..112 cols).

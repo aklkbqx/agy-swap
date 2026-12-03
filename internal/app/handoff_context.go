@@ -9,18 +9,25 @@ import (
 	"strings"
 )
 
-// buildHandoffContextMarkdown builds the Tier-2 Redacted Context Bundle
-// (max 192 KB) containing untruncated redacted post-checkpoint turns, full
-// redacted checkpoint, full failed traces, Q&A decisions, non-shell tool
-// summaries, and scoped git diffs — with zero convID or thinking blocks.
-func buildHandoffContextMarkdown(
+const (
+	maxTaskBrainFeatureFileBytes = 256 * 1024
+	maxTaskBrainProgressBytes    = 512 * 1024
+	maxTaskBrainProgressLines    = 40
+	maxTaskBrainProgressOutBytes = 4 * 1024
+)
+
+// buildHandoffContextMarkdownWithSet builds the Tier-2 Redacted Context Bundle
+// using the full dynamic HandoffRedactionSet and optional pre-rendered extra
+// sections (such as redacted swarm board tails, subagent tails, or worktree
+// diff previews).
+func buildHandoffContextMarkdownWithSet(
 	scan *handoffTranscriptScan,
 	gitState compactGitState,
-	convID string,
-	redactEmails []string,
+	set HandoffRedactionSet,
+	extraSections []string,
 	maxBytes int,
 ) string {
-	if scan == nil {
+	if scan == nil && len(extraSections) == 0 {
 		return ""
 	}
 	if maxBytes <= 0 {
@@ -28,23 +35,30 @@ func buildHandoffContextMarkdown(
 	}
 
 	var sections []string
-	if turnsSec := renderContextTurnsSection(scan.seenCheckpoint, scan.postCheckpointTurns()); turnsSec != "" {
-		sections = append(sections, turnsSec)
+	if scan != nil {
+		if turnsSec := renderContextTurnsSection(scan.seenCheckpoint, scan.postCheckpointTurns()); turnsSec != "" {
+			sections = append(sections, turnsSec)
+		}
+		if cpSec := renderContextCheckpointSection(scan.latestCheckpoint); cpSec != "" {
+			sections = append(sections, cpSec)
+		}
+		if failedSec := renderContextFailedCommandsSectionWithSet(scan.recentCommands(), set); failedSec != "" {
+			sections = append(sections, failedSec)
+		}
+		if qaSec := renderContextQASection(scan.recentQAs()); qaSec != "" {
+			sections = append(sections, qaSec)
+		}
+		if toolSec := renderContextNonShellSection(scan.recentNonShellTools()); toolSec != "" {
+			sections = append(sections, toolSec)
+		}
 	}
-	if cpSec := renderContextCheckpointSection(scan.latestCheckpoint); cpSec != "" {
-		sections = append(sections, cpSec)
-	}
-	if failedSec := renderContextFailedCommandsSection(scan.recentCommands(), convID, redactEmails); failedSec != "" {
-		sections = append(sections, failedSec)
-	}
-	if qaSec := renderContextQASection(scan.recentQAs()); qaSec != "" {
-		sections = append(sections, qaSec)
-	}
-	if toolSec := renderContextNonShellSection(scan.recentNonShellTools()); toolSec != "" {
-		sections = append(sections, toolSec)
-	}
-	if diffSec := renderContextScopedDiffSection(gitState.scopedDiff, convID, redactEmails); diffSec != "" {
+	if diffSec := renderContextScopedDiffSectionWithSet(gitState.scopedDiff, set); diffSec != "" {
 		sections = append(sections, diffSec)
+	}
+	for _, extra := range extraSections {
+		if cleaned := redactHandoffExtraSection(extra, set); cleaned != "" {
+			sections = append(sections, cleaned)
+		}
 	}
 	if len(sections) == 0 {
 		return ""
@@ -92,6 +106,20 @@ func buildHandoffContextMarkdown(
 	return res
 }
 
+func redactHandoffExtraSection(raw string, set HandoffRedactionSet) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	redacted := redactHandoffTextPreservingLayout(trimmed, set)
+	clean, _ := CanaryScanRendered(redacted, set)
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		return ""
+	}
+	return "\n" + clean + "\n"
+}
+
 func renderContextTurnsSection(seenCheckpoint bool, turns []handoffTurn) string {
 	if len(turns) == 0 {
 		return ""
@@ -123,7 +151,7 @@ func renderContextCheckpointSection(latestCheckpoint string) string {
 	return "\n## Full Redacted Checkpoint\n" + digest + "\n"
 }
 
-func renderContextFailedCommandsSection(cmds []handoffCmdOutcome, convID string, redactEmails []string) string {
+func renderContextFailedCommandsSectionWithSet(cmds []handoffCmdOutcome, set HandoffRedactionSet) string {
 	var sb strings.Builder
 	count := 0
 	for _, c := range cmds {
@@ -141,8 +169,8 @@ func renderContextFailedCommandsSection(cmds []handoffCmdOutcome, convID string,
 			sb.WriteString("\n## Failed Command Traces\n")
 		}
 		count++
-		sb.WriteString("\n### `" + redactHandoffTextWithEmails(c.Command, convID, redactEmails) + "`\n")
-		sb.WriteString("```text\n" + redactHandoffTextWithEmails(body, convID, redactEmails) + "\n```\n")
+		sb.WriteString("\n### `" + RedactHandoffTextWithSet(c.Command, set) + "`\n")
+		sb.WriteString("```text\n" + RedactHandoffTextWithSet(body, set) + "\n```\n")
 	}
 	return sb.String()
 }
@@ -187,11 +215,11 @@ func renderContextNonShellSection(tools []handoffToolAction) string {
 	return sb.String()
 }
 
-func renderContextScopedDiffSection(scopedDiff, convID string, redactEmails []string) string {
+func renderContextScopedDiffSectionWithSet(scopedDiff string, set HandoffRedactionSet) string {
 	if strings.TrimSpace(scopedDiff) == "" {
 		return ""
 	}
-	redacted := redactHandoffTextWithEmails(scopedDiff, convID, redactEmails)
+	redacted := RedactHandoffTextWithSet(scopedDiff, set)
 	if redacted == "" {
 		return ""
 	}
@@ -258,9 +286,15 @@ func injectContextBundleTOC(briefMD, toc string) string {
 	if strings.TrimSpace(toc) == "" {
 		return briefMD
 	}
-	// Insert right before the first content section after Workspace so the
-	// agent sees the on-demand context pointer immediately near the top.
-	for _, anchor := range []string{"\n## Latest Request & Exchange\n", "\n## Live Progress & Active Plan\n", "\n## Checkpoint Digest\n"} {
+	// Insert right before the first content section after Workspace/Session Mode
+	// so the agent sees the on-demand context pointer immediately near the top.
+	for _, anchor := range []string{
+		"\n## Canonical Goal Anchor\n",
+		"\n## Ground-Truth Execution Ledger\n",
+		"\n## Latest Request & Exchange\n",
+		"\n## Live Progress & Active Plan\n",
+		"\n## Checkpoint Digest\n",
+	} {
 		if idx := strings.Index(briefMD, anchor); idx >= 0 {
 			return briefMD[:idx] + "\n" + strings.TrimPrefix(toc, "\n") + briefMD[idx:]
 		}
@@ -271,63 +305,270 @@ func injectContextBundleTOC(briefMD, toc string) string {
 // collectTaskTrackerPointer detects active .task-brain or .beads trackers in
 // cwd and returns a compact pointer summary without failing on missing files.
 func collectTaskTrackerPointer(cwd string) string {
+	return collectTaskTrackerSummary(cwd, false)
+}
+
+// collectDeepTaskTrackerSummary reads deep state from .task-brain (feature
+// counts, active acceptance criteria, and the trailing 40 lines of progress.md)
+// and .beads/issues.jsonl (in_progress issues plus top 5 ready issues).
+func collectDeepTaskTrackerSummary(cwd string) string {
+	return collectTaskTrackerSummary(cwd, true)
+}
+
+var taskBrainHomeDirFunc = os.UserHomeDir
+
+func collectTaskTrackerSummary(cwd string, deep bool) string {
 	cwd = strings.TrimSpace(cwd)
 	if cwd == "" {
 		return ""
 	}
 	var lines []string
 	tbDir := filepath.Join(cwd, ".task-brain")
+	hasLocalTB := false
 	if info, err := os.Stat(tbDir); err == nil && info.IsDir() {
-		lines = append(lines, collectTaskBrainSummary(tbDir)...)
+		hasLocalTB = true
+		lines = append(lines, collectTaskBrainSummary(tbDir, deep)...)
 	}
 	beadsDir := filepath.Join(cwd, ".beads")
+	hasLocalBeads := false
 	if info, err := os.Stat(beadsDir); err == nil && info.IsDir() {
+		hasLocalBeads = true
 		lines = append(lines, collectBeadsSummary(".beads", beadsDir)...)
-	} else if info, err := os.Stat(filepath.Join(tbDir, ".beads")); err == nil && info.IsDir() {
+	} else if tbBeadsInfo, tbBeadsErr := os.Stat(filepath.Join(tbDir, ".beads")); tbBeadsErr == nil && tbBeadsInfo.IsDir() {
+		hasLocalBeads = true
 		lines = append(lines, collectBeadsSummary(".task-brain/.beads", filepath.Join(tbDir, ".beads"))...)
+	}
+	if !hasLocalTB || !hasLocalBeads {
+		if centralDir, repoName, ok := resolveCentralTaskBrainProjectDir(cwd); ok {
+			labelPrefix := "~/.agents/task-brain/projects/" + repoName
+			if !hasLocalTB {
+				lines = append(lines, collectTaskBrainSummaryWithLabel(centralDir, labelPrefix, deep)...)
+			}
+			if !hasLocalBeads {
+				centralBeads := filepath.Join(centralDir, ".beads")
+				if bInfo, bErr := os.Lstat(centralBeads); bErr == nil && bInfo.Mode()&os.ModeSymlink == 0 && bInfo.IsDir() {
+					lines = append(lines, collectBeadsSummary(labelPrefix+"/.beads", centralBeads)...)
+				}
+			}
+		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-func collectTaskBrainSummary(tbDir string) []string {
-	var lines []string
-	featurePath := filepath.Join(tbDir, "feature-list.json")
-	raw, err := os.ReadFile(featurePath)
-	if err != nil || len(raw) == 0 || len(raw) > 128*1024 {
-		lines = append(lines, "- `.task-brain/` present")
-		return lines
+func resolveCentralTaskBrainProjectDir(cwd string) (dir, repoName string, ok bool) {
+	home, err := taskBrainHomeDirFunc()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", "", false
 	}
-	var doc struct {
-		Features []struct {
-			ID     string `json:"id"`
-			Title  string `json:"title"`
-			Status string `json:"status"`
-		} `json:"features"`
+	projectsRoot := filepath.Clean(filepath.Join(strings.TrimSpace(home), ".agents", "task-brain", "projects"))
+	rootInfo, rootErr := os.Lstat(projectsRoot)
+	if rootErr != nil || !rootInfo.IsDir() {
+		return "", "", false
 	}
-	if json.Unmarshal(raw, &doc) != nil {
-		lines = append(lines, "- `.task-brain/feature-list.json` present")
-		return lines
+	resolvedRoot, err := filepath.EvalSymlinks(projectsRoot)
+	if err != nil {
+		resolvedRoot = projectsRoot
 	}
-	lines = append(lines, "- `.task-brain/feature-list.json`:")
-	shown := 0
-	for _, f := range doc.Features {
-		status := strings.ToLower(strings.TrimSpace(f.Status))
-		if status != "in_progress" && status != "pending" && status != "blocked" {
+	resolvedRoot = filepath.Clean(resolvedRoot)
+
+	cleanCwd := filepath.Clean(cwd)
+	candidates := []string{filepath.Base(cleanCwd)}
+	if evalCwd, evalErr := filepath.EvalSymlinks(cleanCwd); evalErr == nil {
+		if b := filepath.Base(filepath.Clean(evalCwd)); b != "" && b != candidates[0] {
+			candidates = append(candidates, b)
+		}
+	}
+	for _, name := range candidates {
+		if !isSafeConversationIDSegment(name) {
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("  - `%s` [%s] %s", strings.TrimSpace(f.ID), status, truncateRunes(strings.TrimSpace(f.Title), 140)))
-		shown++
-		if shown >= 5 {
-			break
+		cand := filepath.Join(projectsRoot, name)
+		if filepath.Dir(cand) != projectsRoot {
+			continue
+		}
+		info, lerr := os.Lstat(cand)
+		if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		resolvedCand, evalErr := filepath.EvalSymlinks(cand)
+		if evalErr != nil || !isPathWithinRoot(resolvedRoot, resolvedCand) {
+			continue
+		}
+		return cand, name, true
+	}
+	return "", "", false
+}
+
+type taskBrainFeatureDoc struct {
+	Features []taskBrainFeatureItem `json:"features"`
+}
+
+type taskBrainFeatureItem struct {
+	ID                 string   `json:"id"`
+	Title              string   `json:"title"`
+	Description        string   `json:"description"`
+	Status             string   `json:"status"`
+	AcceptanceCriteria []string `json:"acceptance_criteria"`
+	Criteria           []string `json:"criteria"`
+	Steps              []string `json:"steps"`
+}
+
+func (f taskBrainFeatureItem) displayTitle() string {
+	if t := strings.TrimSpace(f.Title); t != "" {
+		return t
+	}
+	return strings.TrimSpace(f.Description)
+}
+
+func (f taskBrainFeatureItem) activeCriteria() []string {
+	if len(f.AcceptanceCriteria) > 0 {
+		return f.AcceptanceCriteria
+	}
+	if len(f.Criteria) > 0 {
+		return f.Criteria
+	}
+	return f.Steps
+}
+
+func collectTaskBrainSummary(tbDir string, deep bool) []string {
+	return collectTaskBrainSummaryWithLabel(tbDir, ".task-brain", deep)
+}
+
+func collectTaskBrainSummaryWithLabel(tbDir, labelPrefix string, deep bool) []string {
+	var lines []string
+	featurePath := filepath.Join(tbDir, "feature-list.json")
+	raw, err := readBoundedRegularFile(featurePath, maxTaskBrainFeatureFileBytes)
+	if err != nil || len(raw) == 0 {
+		lines = append(lines, "- `"+labelPrefix+"/` present")
+	} else {
+		var doc taskBrainFeatureDoc
+		if json.Unmarshal(raw, &doc) != nil {
+			lines = append(lines, "- `"+labelPrefix+"/feature-list.json` present")
+		} else {
+			lines = append(lines, formatTaskBrainFeatureLinesWithLabel(labelPrefix, doc.Features, deep)...)
 		}
 	}
-	if shown == 0 {
-		lines = []string{"- `.task-brain/feature-list.json` (no active features)"}
-	}
-	if _, statErr := os.Stat(filepath.Join(tbDir, "progress.md")); statErr == nil {
-		lines = append(lines, "- `.task-brain/progress.md` available")
+
+	progressPath := filepath.Join(tbDir, "progress.md")
+	if info, statErr := os.Lstat(progressPath); statErr == nil && info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
+		if deep {
+			if tailLines := readTailLines(progressPath, maxTaskBrainProgressLines, maxTaskBrainProgressOutBytes); len(tailLines) > 0 {
+				lines = append(lines, fmt.Sprintf("- `%s/progress.md` (tail %d lines):\n```text\n%s\n```", labelPrefix, len(tailLines), strings.Join(tailLines, "\n")))
+			} else {
+				lines = append(lines, "- `"+labelPrefix+"/progress.md` available")
+			}
+		} else {
+			lines = append(lines, "- `"+labelPrefix+"/progress.md` available")
+		}
 	}
 	return lines
+}
+
+func formatTaskBrainFeatureLinesWithLabel(labelPrefix string, features []taskBrainFeatureItem, deep bool) []string {
+	var verified, inProgress, pending, blocked int
+	var active []taskBrainFeatureItem
+	for _, f := range features {
+		status := strings.ToLower(strings.TrimSpace(f.Status))
+		switch status {
+		case "verified", "done", "completed":
+			verified++
+		case "in_progress":
+			inProgress++
+			active = append(active, f)
+		case "blocked":
+			blocked++
+			active = append(active, f)
+		case "pending", "todo", "open", "":
+			pending++
+			active = append(active, f)
+		}
+	}
+
+	header := fmt.Sprintf("- `%s/feature-list.json` (verified=%d, in_progress=%d, pending=%d", labelPrefix, verified, inProgress, pending)
+	if blocked > 0 {
+		header += fmt.Sprintf(", blocked=%d", blocked)
+	}
+	header += fmt.Sprintf(", total=%d):", len(features))
+	if len(active) == 0 {
+		return []string{strings.TrimSuffix(header, ":") + " — no active features"}
+	}
+
+	lines := []string{header}
+	limit := 5
+	if deep {
+		limit = 6
+	}
+	shown := 0
+	for _, f := range active {
+		if shown >= limit {
+			break
+		}
+		status := strings.ToLower(strings.TrimSpace(f.Status))
+		if status == "" {
+			status = "pending"
+		}
+		lines = append(lines, fmt.Sprintf("  - `%s` [%s] %s", strings.TrimSpace(f.ID), status, truncateRunes(f.displayTitle(), 140)))
+		shown++
+		if deep && (status == "in_progress" || (inProgress == 0 && shown == 1)) {
+			criteria := f.activeCriteria()
+			critCap := 5
+			if status != "in_progress" {
+				critCap = 3
+			}
+			emitted := 0
+			for _, crit := range criteria {
+				trimmed := strings.TrimSpace(crit)
+				if trimmed == "" {
+					continue
+				}
+				lines = append(lines, "    - AC: "+truncateRunes(trimmed, 160))
+				emitted++
+				if emitted >= critCap {
+					break
+				}
+			}
+		}
+	}
+	return lines
+}
+
+func readTailLines(path string, maxLines, maxBytes int) []string {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || info.IsDir() || info.Size() <= 0 || info.Size() > maxTaskBrainProgressBytes {
+		return nil
+	}
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil || len(raw) == 0 || isLikelyBinaryData(raw) {
+		return nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	for len(rawLines) > 0 && strings.TrimSpace(rawLines[len(rawLines)-1]) == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+	if len(rawLines) == 0 {
+		return nil
+	}
+	if maxLines > 0 && len(rawLines) > maxLines {
+		rawLines = rawLines[len(rawLines)-maxLines:]
+	}
+	if maxBytes > 0 {
+		var kept []string
+		used := 0
+		for i := len(rawLines) - 1; i >= 0; i-- {
+			line := rawLines[i]
+			cost := len(line) + 1
+			if used+cost > maxBytes && len(kept) > 0 {
+				break
+			}
+			kept = append(kept, line)
+			used += cost
+		}
+		for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+			kept[i], kept[j] = kept[j], kept[i]
+		}
+		rawLines = kept
+	}
+	return rawLines
 }
 
 func collectBeadsSummary(label, beadsDir string) []string {
@@ -337,27 +578,52 @@ func collectBeadsSummary(label, beadsDir string) []string {
 		return []string{"- `" + label + "/` present"}
 	}
 	defer func() { _ = f.Close() }()
-	var active []string
+	var inProgress []string
+	var ready []string
+	var openFallback []string
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 16*1024), 256*1024)
 	for scanner.Scan() {
 		var item struct {
-			ID     string `json:"id"`
-			Title  string `json:"title"`
-			Status string `json:"status"`
+			ID           string   `json:"id"`
+			Title        string   `json:"title"`
+			Status       string   `json:"status"`
+			BlockedBy    []string `json:"blocked_by"`
+			Dependencies []any    `json:"dependencies"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &item) != nil {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(item.Status), "in_progress") {
-			active = append(active, fmt.Sprintf("  - `%s` [in_progress] %s", strings.TrimSpace(item.ID), truncateRunes(strings.TrimSpace(item.Title), 140)))
-			if len(active) >= 5 {
-				break
+		status := strings.ToLower(strings.TrimSpace(item.Status))
+		entry := fmt.Sprintf("  - `%s` [%s] %s", strings.TrimSpace(item.ID), status, truncateRunes(strings.TrimSpace(item.Title), 140))
+		switch status {
+		case "in_progress":
+			if len(inProgress) < 8 {
+				inProgress = append(inProgress, entry)
+			}
+		case "ready":
+			if len(ready) < 5 {
+				ready = append(ready, entry)
+			}
+		case "open":
+			if len(item.BlockedBy) == 0 && len(item.Dependencies) == 0 && len(openFallback) < 5 {
+				openFallback = append(openFallback, fmt.Sprintf("  - `%s` [ready] %s", strings.TrimSpace(item.ID), truncateRunes(strings.TrimSpace(item.Title), 140)))
 			}
 		}
 	}
-	if len(active) == 0 {
+	if len(ready) < 5 && len(openFallback) > 0 {
+		need := 5 - len(ready)
+		if need > len(openFallback) {
+			need = len(openFallback)
+		}
+		ready = append(ready, openFallback[:need]...)
+	}
+	if len(inProgress) == 0 && len(ready) == 0 {
 		return []string{"- `" + label + "/` present"}
 	}
-	return append([]string{"- `" + label + "/`:"}, active...)
+	out := make([]string, 0, 1+len(inProgress)+len(ready))
+	out = append(out, "- `"+label+"/`:")
+	out = append(out, inProgress...)
+	out = append(out, ready...)
+	return out
 }

@@ -394,7 +394,7 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 		t.Fatal(err)
 	}
 
-	// Seed an active non-CLI IDE turn so hub-restart waitForIDEIdle would block for 1.5s if synchronous.
+	// Seed an active non-CLI IDE turn so hub-restart waitForIDEIdle would block for 30s if synchronous.
 	logDir := filepath.Join(a.paths.Home, ".gemini", "antigravity-cli", "logs")
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -407,7 +407,7 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 
 	settings, _ := a.loadSettings()
 	settings.IDE.ReloadMode = "hub-restart"
-	settings.IDE.WaitForIdleTimeoutMs = 1500
+	settings.IDE.WaitForIdleTimeoutMs = 30000
 	if err := a.store.SaveSettings(settings); err != nil {
 		t.Fatal(err)
 	}
@@ -425,8 +425,31 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 	asyncIDEReloadDoneHook = func() { doneCh <- struct{}{} }
 	defer func() { asyncIDEReloadDoneHook = origDone }()
 
+	completed := fmt.Sprintf("I%s 1 conv.go:1] Sending user message to conversation ide-turn-1\nI%s 1 conv.go:2] Stream completed for ide-turn-1\n", ts, ts)
+	pendingAsync := 0
+	// Registered AFTER global-hook restores so LIFO teardown unblocks ideLog and
+	// drains every detached reload goroutine BEFORE restoring package globals.
+	defer func() {
+		if pendingAsync <= 0 {
+			return
+		}
+		if cleanupErr := os.WriteFile(ideLog, []byte(completed), 0o600); cleanupErr != nil {
+			_ = os.Remove(ideLog)
+		}
+		timer := time.NewTimer(6 * time.Second)
+		defer timer.Stop()
+		for pendingAsync > 0 {
+			select {
+			case <-doneCh:
+				pendingAsync--
+			case <-timer.C:
+				return
+			}
+		}
+	}()
+
 	// 1. hub-restart with an active IDE turn must apply credentials + history
-	// synchronously and return immediately without stalling on waitForIDEIdle.
+	// synchronously and return before the detached waitForIDEIdle finishes.
 	reqCtx, cancelReq := context.WithCancel(context.Background())
 	start := time.Now()
 	ok := a.applyAccountWithAsyncIDE(reqCtx, getString(accB, "token_data"), "b@example.invalid", "hub-restart")
@@ -435,8 +458,15 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 	if !ok {
 		t.Fatal("applyAccountWithAsyncIDE returned false")
 	}
-	if elapsed > 300*time.Millisecond {
-		t.Fatalf("applyAccountWithAsyncIDE blocked for %v on IDE idle wait; want < 300ms", elapsed)
+	pendingAsync++
+	select {
+	case <-doneCh:
+		pendingAsync--
+		t.Fatal("detached IDE reload already finished before applyAccountWithAsyncIDE returned while ideLog was still active")
+	default:
+	}
+	if elapsed >= 25*time.Second {
+		t.Fatalf("applyAccountWithAsyncIDE blocked for %v on 30s IDE idle wait; want < 25s", elapsed)
 	}
 	if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "b@example.invalid") {
 		t.Fatalf("StoredActiveEmail after sync apply = %q, want b@example.invalid", got)
@@ -447,13 +477,13 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 	}
 
 	// Unblock IDE log so background goroutine exits cleanly before test ends.
-	completed := fmt.Sprintf("I%s 1 conv.go:1] Sending user message to conversation ide-turn-1\nI%s 1 conv.go:2] Stream completed for ide-turn-1\n", ts, ts)
-	if err := os.WriteFile(ideLog, []byte(completed), 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(ideLog, []byte(completed), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+		pendingAsync--
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for async hub-restart reload goroutine to finish")
 	}
 
@@ -462,10 +492,12 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 	if !a.applyAccountWithAsyncIDE(rpcCtx, getString(accA, "token_data"), "a@example.invalid", "rpc-fast") {
 		t.Fatal("applyAccountWithAsyncIDE rpc-fast returned false")
 	}
+	pendingAsync++
 	cancelRPC()
 	select {
 	case <-doneCh:
-	case <-time.After(3 * time.Second):
+		pendingAsync--
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for async rpc-fast reload goroutine to finish")
 	}
 	if rpcHits.Load() < 1 {

@@ -345,3 +345,49 @@ func TestRunRecoveryCleanSummaryHandsCheckpointToNextAccount(t *testing.T) {
 		t.Fatalf("brief must carry a's checkpoint digest, got:\n%s", brief)
 	}
 }
+
+func TestIsKnownSubagentConversationDetectsSwarmIDEAndRejectsSymlinks(t *testing.T) {
+	home := t.TempDir()
+	coordID := "11111111-aaaa-bbbb-cccc-000000000001"
+	swarmWorkerID := "22222222-aaaa-bbbb-cccc-000000000002"
+	ideSubagentID := "33333333-aaaa-bbbb-cccc-000000000003"
+	symlinkedID := "44444444-aaaa-bbbb-cccc-000000000004"
+
+	cliSwarmDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", coordID, ".system_generated", "swarm")
+	ideSubDir := filepath.Join(home, ".gemini", "antigravity", "brain", coordID, ".system_generated", "subagents")
+	cliSubDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", coordID, ".system_generated", "subagents")
+	for _, d := range []string{cliSwarmDir, ideSubDir, cliSubDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cliSwarmDir, "members.json"), []byte(`{"members":[{"name":"worker-1","conversation_id":"`+swarmWorkerID+`"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ideSubDir, "helper.json"), []byte(`{"conversationId":"`+ideSubagentID+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	owners := map[string]conversationOwnerRecord{
+		coordID: {Email: "a@example.invalid", FirstSeen: time.Now().UTC()},
+	}
+	if !isKnownSubagentConversation(home, owners, swarmWorkerID) {
+		t.Fatal("expected swarm worker in swarm/members.json to be recognized as subagent")
+	}
+	if !isKnownSubagentConversation(home, owners, ideSubagentID) {
+		t.Fatal("expected IDE subagent under .gemini/antigravity/brain to be recognized as subagent")
+	}
+
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "outside.json")
+		if err := os.WriteFile(outside, []byte(`{"conversationId":"`+symlinkedID+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(cliSubDir, symlinkedID+".json")); err != nil {
+			t.Fatal(err)
+		}
+		if isKnownSubagentConversation(home, owners, symlinkedID) {
+			t.Fatal("symlinked subagent JSON must not be followed")
+		}
+	}
+}

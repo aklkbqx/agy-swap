@@ -537,6 +537,7 @@ func (a *Application) cmdSetLimit(_ context.Context, args cliArgs) int {
 		if err := a.store.Save(accounts); err != nil {
 			return a.storeError(err)
 		}
+		touchPoolWake(a.paths, "limit_cleared")
 		fmt.Fprintf(a.Out, "%s✓ Cleared rate limit cooldown for '%s'.%s\n", a.p.Green, email, a.p.Reset)
 		return 0
 	}

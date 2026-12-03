@@ -293,7 +293,7 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		return 0
 	}
 	switch command {
-	case "completion", "donate", "sponsor", "history", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
+	case "completion", "doctor", "donate", "sponsor", "history", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
 	default:
 		a.reconcileActiveSession(ctx)
 	}
@@ -570,6 +570,9 @@ func (a *Application) cmdAccount(ctx context.Context, opts extendedOptions, posi
 		}
 		if err := a.store.Save(accounts); err != nil {
 			return a.extendedError("account "+sub, opts, err)
+		}
+		if !protect {
+			touchPoolWake(a.paths, "account_unprotected")
 		}
 		data := map[string]any{"email": email, "protected": protect}
 		if opts.JSON {

@@ -11,16 +11,24 @@ import (
 // without altering the exported managedLaunch struct in run_pty.go.
 type managedRunOpts struct {
 	ResumeFallbackArmed bool
+	HasSwarm            bool
+	RawTTY              bool
+	SwarmTracker        *swarmWorkerQuotaTracker
+	OnAuthReady         func()
+	OnCompletedTurn     func()
 }
 
 // pendingResumeFallback tracks a one-shot clean-summary fallback for a resumed
-// session. Before the resumed child completes its first turn, a post-resume
-// fatal error or early non-zero exit drains and relaunches ONCE on the same
-// account using the pre-built 2-Tier brief, without burning swap budget, dwell,
-// or tripping the circuit breaker.
+// session or a one-shot slash-prefix downgrade for a clean-summary relaunch.
+// Before the relaunched child completes its first turn, a post-relaunch fatal
+// error or early non-zero exit drains and relaunches ONCE on the same account
+// without burning swap budget, dwell, or tripping the circuit breaker.
 type pendingResumeFallback struct {
 	active             bool
 	used               bool
+	prefixDowngrade    bool
+	slashPrefix        string
+	modeState          handoffModeState
 	briefFile          string
 	briefRes           handoffBriefResult
 	targetEmail        string
@@ -72,7 +80,34 @@ func detectTranscriptActiveWork(home, convID, cwd, fallbackPrompt string) bool {
 			return true
 		}
 	}
-	return scan.activeStepCount() > 0 || scan.lastTurnInterrupted
+	return scan.activeStepCount() > 0 || scan.hasIncompletePreCheckpointSteps() || scan.lastTurnInterrupted
+}
+
+func toSessionResumeReviveHints(h SessionOrchestrationHints) sessionResumeReviveHints {
+	return sessionResumeReviveHints{
+		SwarmActive:           h.SwarmActive,
+		CoordLastReadSeq:      h.CoordLastReadSeq,
+		MonitorName:           h.MonitorName,
+		UnfinishedWorkers:     append([]string(nil), h.UnfinishedWorkers...),
+		AliveSubagents:        h.AliveSubagents,
+		InterruptedTasks:      h.InterruptedTasks,
+		DirtyWorktreeBranches: append([]string(nil), h.DirtyWorktreeBranches...),
+		UndeliveredCount:      h.UndeliveredCount,
+	}
+}
+
+func stripContinueFlags(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		if arg == "-c" || arg == "--continue" {
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
 }
 
 // handoffRedactEmails collects active and saved account emails so the 2-Tier
@@ -126,15 +161,19 @@ func (a *Application) handleFatalHaltPersistence(sessionEmail string, class agyE
 		if email == "" && a.credentials != nil {
 			email = normalizeEmail(a.credentials.StoredActiveEmail())
 		}
+		reason := "VALIDATION_REQUIRED detected in child session"
 		if email != "" {
 			a.markAccountVerifyRequired(email, strings.TrimSpace(line), now)
+			reason = fmt.Sprintf("VALIDATION_REQUIRED detected for %s", email)
 		}
+		a.tripAutoSwapCircuitLocked(now, reason)
 	}
 }
 
 // runOneShotResumeFallback transitions a failed pre-first-turn resumed session
-// ONCE to the pre-built 2-Tier clean handoff brief on the same account without
-// burning swap budget, dwell, or tripping the circuit breaker.
+// (or a failed pre-first-turn slash-prefix clean-summary launch) ONCE to a
+// clean relaunch on the same account without burning swap budget, dwell, or
+// tripping the circuit breaker.
 func (a *Application) runOneShotResumeFallback(s *runNowSession, pending *pendingResumeFallback, reason string) (runRecovery, bool) {
 	if pending == nil || !pending.active || pending.used || strings.TrimSpace(pending.briefFile) == "" {
 		return runRecovery{}, false
@@ -150,7 +189,10 @@ func (a *Application) runOneShotResumeFallback(s *runNowSession, pending *pendin
 		baseArgs = withModelFlag(baseArgs, pending.activeModelArg)
 	}
 	lead := "Resumed cross-account session failed before completing its first turn; continuing cleanly from the handoff brief."
-	args := buildHandoffRelaunchArgsForRecovery(
+	if pending.prefixDowngrade {
+		lead = "Previous relaunch with slash-mode prefix failed before completing its first turn; continuing cleanly from the handoff brief."
+	}
+	args := buildHandoffRelaunchArgsForRecoveryWithHints(
 		baseArgs,
 		"clean-summary",
 		pending.briefFile,
@@ -158,6 +200,9 @@ func (a *Application) runOneShotResumeFallback(s *runNowSession, pending *pendin
 		pending.briefRes.ActiveWork,
 		lead,
 		pending.fallbackModel,
+		pending.modeState,
+		"",
+		sessionResumeReviveHints{},
 	)
 	return runRecovery{Args: args}, true
 }
@@ -217,35 +262,54 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 	}
 	a.syncAccountLocalIdentity(actual)
 
-	relaunchArgs := append([]string(nil), currentArgs...)
+	relaunchArgs := stripContinueFlags(currentArgs)
 	uiMode := "relaunch"
 	var briefRes handoffBriefResult
-	if convID := extractConversationArg(currentArgs); convID != "" {
+	convID := extractConversationArg(currentArgs)
+	if convID == "" {
+		convID = findLatestConversationID(a.paths.Home, s.cwd)
+	}
+	if convID != "" {
 		owner := a.conversationOwner(convID)
 		if owner != "" && !strings.EqualFold(owner, actual) {
-			mode := resolveRelaunchHandoffMode(
+			mode := a.resolveSessionRelaunchHandoffMode(
+				accounts,
 				s.handoffMode,
 				owner,
 				actual,
+				convID,
 				settings.AutoSwap.AllowCrossAccountResume,
-				a.isAccountFreeTier(actual),
 			)
 			if mode == "clean-summary" {
 				budget := settings.AutoSwap.HandoffMaxBytes
 				if budget <= 0 {
 					budget = defaultHandoffMaxBytes
 				}
-				built, buildErr := buildCleanHandoffBriefWithOptions(a.paths.Home, convID, s.cwd, handoffBriefOptions{
+				redactionSet := a.buildHandoffRedactionSet(accounts, convID, actual, owner)
+				orch := HarvestSessionOrchestration(a.paths.Home, convID, s.cwd, "", &redactionSet)
+				targetAcc, _ := accounts.Get(actual)
+				targetPaid := isConfirmedPaidAccount(targetAcc)
+				built, buildErr := buildCleanHandoffBriefWithChain(a.paths.Home, convID, s.cwd, handoffBriefOptions{
 					MaxBytes:        budget,
 					ContextMaxBytes: defaultHandoffContextMaxBytes,
 					FallbackPrompt:  extractInitialPromptFromArgs(s.opts.RunArgs),
-					RedactEmails:    a.handoffRedactEmails(accounts, actual),
+					RedactEmails:    redactionSet.Emails,
+				}, handoffBriefExtra{
+					ForceActiveWork:     orch.Active || orch.Hints.SwarmActive || orch.Hints.AliveSubagents > 0 || orch.Hints.InterruptedTasks > 0,
+					RedactionSet:        redactionSet,
+					Chain:               s.chain,
+					OrchestrationTier1:  orch.Tier1Markdown,
+					OrchestrationTier2:  orch.Tier2Markdown,
+					ExtraStagedFiles:    orch.StagedPatches,
+					TargetConfirmedPaid: targetPaid,
+					UnfinishedWorkers:   len(orch.Hints.UnfinishedWorkers),
 				})
 				if buildErr == nil {
-					if briefPath, _, writeErr := writeHandoffBriefWithContext(a.paths.Home, s.cwd, built.Markdown, built.ContextMarkdown); writeErr == nil && briefPath != "" {
+					if briefPath, _, writeErr := writeHandoffBriefWithContextAndSet(a.paths.Home, s.cwd, built.Markdown, built.ContextMarkdown, redactionSet); writeErr == nil && briefPath != "" {
 						briefRes = built
 						uiMode = "clean-summary"
-						relaunchArgs = buildHandoffRelaunchArgsForRecovery(
+						slashPrefix := selectRelaunchSlashPrefix(s.modeState, len(orch.Hints.UnfinishedWorkers), built.ActiveWork, targetPaid)
+						relaunchArgs = buildHandoffRelaunchArgsForRecoveryWithHints(
 							s.opts.RunArgs,
 							"clean-summary",
 							briefPath,
@@ -253,6 +317,9 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 							built.ActiveWork,
 							"Session adopted the active account after another terminal switched.",
 							false,
+							s.modeState,
+							slashPrefix,
+							sessionResumeReviveHints{},
 						)
 					}
 				}
@@ -264,32 +331,76 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 	tierLabel, remPct, remKnown := a.targetQuotaSummary(actual, need.Family)
 	s.ui.Switched("adopted", actual, tierLabel, remPct, remKnown, time.Since(swapStart), briefRes, uiMode)
 	return runRecovery{
-		Args:           relaunchArgs,
-		History:        recoveryHistory{Class: child.Class, At: autoSwapNow(), Step: recoverySwitch},
-		AuthMismatches: authMismatches + 1,
+		Args:             relaunchArgs,
+		History:          recoveryHistory{Class: child.Class, At: autoSwapNow(), Step: recoverySwitch},
+		AuthMismatches:   authMismatches + 1,
+		CrossAccountPeer: true,
 	}, true
 }
 
 type childLogWatchState struct {
 	seenAuthLoaded     bool
+	authReadyFired     bool
 	sawTurnError       bool
+	turnActive         bool
+	sawStreamGen       bool
+	primaryConvID      string
 	observedConvID     string
 	firstLabel         string
 	firstSlug          string
 	lastSlug           string
 	currentLabel       string
 	currentLabelFamily string
+	onAuthReady        func()
+	onCompletedTurn    func()
+}
+
+func isAgyStreamGenerateLine(line string) bool {
+	return strings.Contains(line, "streamGenerateContent") &&
+		!strings.Contains(line, "llm_monitor.go") &&
+		!strings.Contains(line, "runner.go")
+}
+
+func isAgyTurnCompletionSignalLine(line string) bool {
+	return strings.Contains(line, "doRefreshQuota: starting reload") ||
+		strings.Contains(line, "Full redraw completed (RerenderAll)")
+}
+
+func (st *childLogWatchState) recordHealthyTurn(trig *childTrigger) {
+	st.turnActive = false
+	st.sawStreamGen = false
+	trig.recordCompletedTurn()
+	trig.clearBlocked()
+	if st.onCompletedTurn != nil {
+		st.onCompletedTurn()
+	}
 }
 
 func (st *childLogWatchState) observeMetadata(a *Application, line, expectedEmail string, model *sessionModel, trig *childTrigger) (mismatchEmail string) {
-	if ideTurnSendRE.MatchString(line) {
-		st.sawTurnError = false
+	if m := ideTurnSendRE.FindStringSubmatch(line); len(m) == 2 {
+		if st.primaryConvID == "" {
+			st.primaryConvID = m[1]
+		}
+		if strings.EqualFold(m[1], st.primaryConvID) {
+			st.sawTurnError = false
+			st.turnActive = true
+			st.sawStreamGen = false
+		}
+	}
+	if text, ok := extractHandleUserInputText(line); ok {
+		trig.recordUserInput(text)
 	}
 	if strings.Contains(line, "keyringAuth: loaded token") {
 		st.seenAuthLoaded = true
 	}
 	if containsASCIIFold(line, "applyauthresult:") {
 		st.seenAuthLoaded = true
+		if !st.authReadyFired {
+			st.authReadyFired = true
+			if st.onAuthReady != nil {
+				st.onAuthReady()
+			}
+		}
 		if actual := parseApplyAuthResultEmail(line); actual != "" && expectedEmail != "" && !strings.EqualFold(actual, expectedEmail) {
 			return actual
 		}
@@ -327,6 +438,26 @@ func (st *childLogWatchState) observeMetadata(a *Application, line, expectedEmai
 	return ""
 }
 
+// triggerModelLabelForFamily returns currentLabel only when its model family is
+// compatible with errFamily. When a Gemini session hits a Third-party (claude)
+// quota error, clearing the mismatched Gemini model label prevents candidate
+// selection from requiring a Gemini model on a Claude target account.
+func triggerModelLabelForFamily(currentLabel, currentLabelFamily, errFamily string) string {
+	currentLabel = strings.TrimSpace(currentLabel)
+	errFamily = strings.ToLower(strings.TrimSpace(errFamily))
+	if currentLabel == "" || errFamily == "" {
+		return currentLabel
+	}
+	labelFam := strings.ToLower(strings.TrimSpace(firstString(currentLabelFamily, modelFamily(currentLabel))))
+	if labelFam == "" {
+		return currentLabel
+	}
+	if !familiesOverlap(nil, labelFam, errFamily) {
+		return ""
+	}
+	return currentLabel
+}
+
 // handleChildLogLine processes one line from watchChildLogFile and reports
 // whether the watcher should drain and terminate the child process.
 func (a *Application) handleChildLogLine(
@@ -342,6 +473,38 @@ func (a *Application) handleChildLogLine(
 	guardCache *reactiveGuardCache,
 	assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision,
 ) bool {
+	return a.handleChildLogLineWithNotifier(watchCtx, st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, nil, assessRecover)
+}
+
+func (a *Application) handleChildLogLineWithNotifier(
+	watchCtx context.Context,
+	st *childLogWatchState,
+	line string,
+	launchTime time.Time,
+	expectedEmail string,
+	model *sessionModel,
+	trig *childTrigger,
+	retried *retriedErrorGate,
+	swarmPaused *swarmWorkerQuotaTracker,
+	guardCache *reactiveGuardCache,
+	notifier *reactiveBlockedNotifier,
+	assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision,
+) bool {
+	if m := ideTurnSendRE.FindStringSubmatch(line); len(m) == 2 {
+		isCoord := st.primaryConvID == "" || strings.EqualFold(m[1], st.primaryConvID)
+		if isCoord {
+			if st.turnActive && st.sawStreamGen && !st.sawTurnError {
+				st.recordHealthyTurn(trig)
+			}
+			st.primaryConvID = m[1]
+			swarmPaused.noteCoordinatorProgress()
+		}
+	} else if _, ok := extractHandleUserInputText(line); ok {
+		if st.turnActive && st.sawStreamGen && !st.sawTurnError {
+			st.recordHealthyTurn(trig)
+		}
+		swarmPaused.noteCoordinatorProgress()
+	}
 	if actual := st.observeMetadata(a, line, expectedEmail, model, trig); actual != "" {
 		trig.setAuthMismatch(actual)
 		return true
@@ -354,13 +517,18 @@ func (a *Application) handleChildLogLine(
 		trig.setFatal(fatalInfo, st.currentLabel, firstString(fatalInfo.Family, st.currentLabelFamily), line, true)
 		return true
 	}
+	if st.turnActive && isAgyStreamGenerateLine(line) {
+		st.sawStreamGen = true
+	}
+	if isResumeFirstTurnCompletedLine(line) && !st.sawTurnError {
+		st.recordHealthyTurn(trig)
+	} else if st.turnActive && st.sawStreamGen && !st.sawTurnError && isAgyTurnCompletionSignalLine(line) {
+		st.recordHealthyTurn(trig)
+	}
 	if trig.resumeFallbackArmed() {
 		if isPostResumeFatalLine(line) {
 			st.sawTurnError = true
 			return trig.setPostResumeFallback(strings.TrimSpace(line))
-		}
-		if isResumeFirstTurnCompletedLine(line) && !st.sawTurnError {
-			trig.markFirstTurnCompleted()
 		}
 	}
 	now := time.Now()
@@ -377,21 +545,140 @@ func (a *Application) handleChildLogLine(
 		return false
 	}
 	effFamily := firstString(info.Family, st.currentLabelFamily)
-	if !admitReactiveRecovery(watchCtx, guardCache, assessRecover, trig, info, st.currentLabel, effFamily, now) {
+	effLabel := triggerModelLabelForFamily(st.currentLabel, st.currentLabelFamily, info.Family)
+	if !admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, info, effLabel, effFamily, now) {
 		return false
 	}
-	trig.set(info, st.currentLabel, effFamily)
+	trig.set(info, effLabel, effFamily)
 	return true
 }
 
-func buildRelaunchArgsAndFallback(
+func crossFamilyModelMismatch(targetFamily, activeLabel, activeSlug string) bool {
+	targetFamily = strings.ToLower(strings.TrimSpace(targetFamily))
+	if targetFamily == "" {
+		return false
+	}
+	activeFam := strings.ToLower(strings.TrimSpace(firstString(modelFamily(activeLabel), modelFamily(activeSlug))))
+	if activeFam == "" {
+		return false
+	}
+	return !familiesOverlap(nil, activeFam, targetFamily)
+}
+
+func accountHasUsableFamilyQuota(acc Account, family string, switchInPct int, now time.Time) bool {
+	if acc == nil || strings.TrimSpace(family) == "" {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if wait, hasWait := accountCooldown(acc, now, family); hasWait && wait > 0 {
+		return false
+	}
+	pct, known := accountFamilyRemainingPct(acc, family)
+	if !known {
+		return false
+	}
+	minPct := float64(switchInPct)
+	if switchInPct <= 0 {
+		minPct = float64(defaultSettings().AutoSwap.SwitchInPct)
+	}
+	return pct >= minPct
+}
+
+func resolveCatalogModelForFamily(targetAcc Account, family string) string {
+	family = strings.ToLower(strings.TrimSpace(family))
+	if targetAcc == nil || family == "" {
+		return ""
+	}
+	catalog, _, ok := storedModelCatalog(targetAcc)
+	if !ok {
+		return ""
+	}
+	var exactPrimary, exactAny, poolAny string
+	for _, item := range getSlice(catalog["available"]) {
+		id, _ := item.(string)
+		if !validCatalogModelID(id) {
+			continue
+		}
+		idFam := modelFamily(id)
+		if idFam == "" || !familiesOverlap(targetAcc, idFam, family) {
+			continue
+		}
+		if poolAny == "" {
+			poolAny = id
+		}
+		if strings.EqualFold(idFam, family) {
+			if exactAny == "" {
+				exactAny = id
+			}
+			lower := strings.ToLower(id)
+			if exactPrimary == "" && !strings.Contains(lower, "lite") && !strings.Contains(lower, "image") && !strings.Contains(lower, "tts") {
+				exactPrimary = id
+			}
+		}
+	}
+	return firstNonEmpty(exactPrimary, exactAny, poolAny)
+}
+
+func stripModelFlag(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return append(out, args[i:]...)
+		case arg == "-m" || arg == "--model":
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(arg, "--model=") || strings.HasPrefix(arg, "-m="):
+		default:
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
+func resolveRelaunchModelOverride(s *runNowSession, spec recoveryRelaunchSpec) (modelOverride string, stripOrigModel bool) {
+	if crossFamilyModelMismatch(spec.targetFamily, spec.activeModelLabel, spec.activeModelSlug) {
+		activeFam := firstString(modelFamily(spec.activeModelLabel), modelFamily(spec.activeModelSlug))
+		if !accountHasUsableFamilyQuota(spec.targetAccount, activeFam, s.settings.AutoSwap.SwitchInPct, autoSwapNow()) {
+			if famModel := resolveCatalogModelForFamily(spec.targetAccount, spec.targetFamily); famModel != "" {
+				return famModel, false
+			}
+			origModel := extractModelFlagValue(s.opts.RunArgs)
+			origMismatch := origModel != "" && crossFamilyModelMismatch(spec.targetFamily, origModel, "")
+			return "", origMismatch
+		}
+	}
+	return resolveCleanSummaryModelOverride(
+		s.opts.RunArgs,
+		s.activeModelOverride,
+		spec.activeModelLabel,
+		spec.activeModelSlug,
+		spec.activeModelChanged,
+		spec.targetAccount,
+	), false
+}
+
+func buildRelaunchArgsAndFallbackWithHints(
 	s *runNowSession,
 	spec recoveryRelaunchSpec,
 	handoffMode string,
 	handoffFile string,
 	briefRes handoffBriefResult,
+	modeState handoffModeState,
+	slashPrefix string,
+	reviveHints sessionResumeReviveHints,
 ) ([]string, pendingResumeFallback) {
 	lead := recoveryPromptLead(spec.class, spec.step)
+	if spec.class == agyErrClassProactive && spec.step == recoverySwitch && !spec.hasSeedCP {
+		lead = proactiveLowQuotaPromptLead
+	}
 	if spec.fallback {
 		lead = ""
 	}
@@ -400,32 +687,54 @@ func buildRelaunchArgsAndFallback(
 	if spec.fallback {
 		s.activeModelOverride = ""
 	} else {
-		modelOverride = resolveCleanSummaryModelOverride(
-			s.opts.RunArgs,
-			s.activeModelOverride,
-			spec.activeModelLabel,
-			spec.activeModelSlug,
-			spec.activeModelChanged,
-			spec.targetAccount,
-		)
+		var stripOrig bool
+		modelOverride, stripOrig = resolveRelaunchModelOverride(s, spec)
 		if handoffMode == "clean-summary" {
 			s.activeModelOverride = modelOverride
 			if modelOverride != "" {
 				baseArgs = withModelFlag(baseArgs, modelOverride)
+			} else if stripOrig {
+				baseArgs = stripModelFlag(baseArgs)
 			}
 		}
 	}
-	args := buildHandoffRelaunchArgsForRecovery(baseArgs, handoffMode, handoffFile, spec.convID, briefRes.ActiveWork, lead, spec.fallback)
+	args := buildHandoffRelaunchArgsForRecoveryWithHints(
+		baseArgs,
+		handoffMode,
+		handoffFile,
+		spec.convID,
+		briefRes.ActiveWork,
+		lead,
+		spec.fallback,
+		modeState,
+		slashPrefix,
+		reviveHints,
+	)
 	var resumeFallback pendingResumeFallback
-	if handoffMode == "resume" && strings.TrimSpace(spec.convID) != "" && strings.TrimSpace(handoffFile) != "" {
+	switch {
+	case handoffMode == "resume" && strings.TrimSpace(spec.convID) != "" && strings.TrimSpace(handoffFile) != "":
 		resumeFallback = pendingResumeFallback{
 			active:         true,
+			modeState:      modeState.clone(),
 			briefFile:      handoffFile,
 			briefRes:       briefRes,
 			targetEmail:    spec.targetEmail,
 			convID:         spec.convID,
 			fallbackModel:  spec.fallback,
 			activeModelArg: modelOverride,
+		}
+	case handoffMode == "clean-summary" && briefRes.ActiveWork && strings.TrimSpace(slashPrefix) != "" && strings.TrimSpace(handoffFile) != "":
+		resumeFallback = pendingResumeFallback{
+			active:          true,
+			prefixDowngrade: true,
+			slashPrefix:     strings.TrimSpace(slashPrefix),
+			modeState:       modeState.clone(),
+			briefFile:       handoffFile,
+			briefRes:        briefRes,
+			targetEmail:     spec.targetEmail,
+			convID:          spec.convID,
+			fallbackModel:   spec.fallback,
+			activeModelArg:  modelOverride,
 		}
 	}
 	return args, resumeFallback

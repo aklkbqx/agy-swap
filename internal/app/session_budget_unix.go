@@ -47,7 +47,7 @@ func lookupProcessCWDs(pidArgs []string) map[int]string {
 func discoverLocalSessions(_ string) ([]LocalSessionInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,tty=,stat=,pcpu=,lstart=,command=").Output()
+	out, err := exec.CommandContext(ctx, "ps", "-axo", "pid=,ppid=,tty=,stat=,pcpu=,rss=,lstart=,command=").Output()
 	if err != nil {
 		return nil, err
 	}

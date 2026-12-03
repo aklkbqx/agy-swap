@@ -202,6 +202,9 @@ func confirmInjectedCommandInLog(ctx context.Context, logPath string, offset int
 	}
 	for {
 		raw, next := readLogChunkFrom(logPath, pos, 512*1024)
+		if next < pos {
+			carry = ""
+		}
 		pos = next
 		if len(raw) > 0 {
 			carry += string(raw)
@@ -245,20 +248,59 @@ func extractHandleUserInputText(line string) (string, bool) {
 // logTurnTracker incrementally tails a child session's log file to track
 // whether an agent turn is currently open or has completed.
 type logTurnTracker struct {
-	mu           sync.Mutex
-	logPath      string
-	offset       int64
-	partial      string
-	openStreams  map[string]int64
-	seq          int64
-	sawCompleted bool
+	mu            sync.Mutex
+	logPath       string
+	offset        int64
+	partial       string
+	openStreams   map[string]int64
+	seq           int64
+	sawCompleted  bool
+	swarmPaused   *swarmWorkerQuotaTracker
+	primaryConvID string
+	latestConvID  string
+	latestOpenAt  time.Time
+	openBaseCP    int
+	screen        *screenTracker
+	home          string
+	now           func() time.Time
+	cpLastPath    string
+	cpLastFP      FileFingerprint
 }
 
 func newLogTurnTracker(logPath string, initialOffset int64) *logTurnTracker {
+	return newLogTurnTrackerWithSignals(logPath, initialOffset, nil, "")
+}
+
+func newLogTurnTrackerWithSignals(logPath string, initialOffset int64, screen *screenTracker, home string) *logTurnTracker {
 	return &logTurnTracker{
 		logPath:     logPath,
 		offset:      initialOffset,
 		openStreams: map[string]int64{},
+		swarmPaused: newSwarmWorkerQuotaTracker(),
+		screen:      screen,
+		home:        strings.TrimSpace(home),
+	}
+}
+
+func (t *logTurnTracker) nowTime() time.Time {
+	if t != nil && t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+func (t *logTurnTracker) popLatestStreamLocked() {
+	latestID := ""
+	var latestSeq int64
+	for id, seq := range t.openStreams {
+		if seq > latestSeq {
+			latestSeq = seq
+			latestID = id
+		}
+	}
+	if latestID != "" {
+		delete(t.openStreams, latestID)
+		t.sawCompleted = true
 	}
 }
 
@@ -267,8 +309,16 @@ func (t *logTurnTracker) state() ptyTurnState {
 		return ptyTurnUnknown
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	if t.swarmPaused == nil {
+		t.swarmPaused = newSwarmWorkerQuotaTracker()
+	}
+	now := t.nowTime()
 	chunk, nextOffset := readLogChunkFrom(t.logPath, t.offset, 512*1024)
+	if nextOffset < t.offset {
+		t.offset = nextOffset
+		t.partial = ""
+	}
+	openedNewConv := ""
 	if len(chunk) > 0 {
 		t.offset = nextOffset
 		text := t.partial + string(chunk)
@@ -280,9 +330,22 @@ func (t *logTurnTracker) state() ptyTurnState {
 			t.partial = ""
 		}
 		for _, line := range lines {
+			if _, ok := extractHandleUserInputText(line); ok {
+				t.swarmPaused.noteCoordinatorProgress()
+				continue
+			}
 			if m := ideTurnSendRE.FindStringSubmatch(line); len(m) == 2 {
 				t.seq++
 				t.openStreams[m[1]] = t.seq
+				t.latestConvID = m[1]
+				t.latestOpenAt = now
+				openedNewConv = m[1]
+				if t.primaryConvID == "" {
+					t.primaryConvID = m[1]
+				}
+				if strings.EqualFold(m[1], t.primaryConvID) {
+					t.swarmPaused.noteCoordinatorProgress()
+				}
 				continue
 			}
 			if m := ideTurnCompleteRE.FindStringSubmatch(line); len(m) == 2 {
@@ -295,40 +358,211 @@ func (t *logTurnTracker) state() ptyTurnState {
 				t.sawCompleted = true
 				continue
 			}
-			if containsASCIIFold(line, "agent executor error:") || containsASCIIFold(line, "resource_exhausted") || containsASCIIFold(line, "resourceexhausted, http 429") {
-				latestID := ""
-				var latestSeq int64
-				for id, seq := range t.openStreams {
-					if seq > latestSeq {
-						latestSeq = seq
-						latestID = id
+			t.swarmPaused.observe(line, now)
+			if !isRealAgyLogErrorLine(line) {
+				continue
+			}
+			if isQuotaExhaustedOutputLine(line) {
+				info := classifyAgyErrorLine(line)
+				if info.Class == agyErrClassQuota || info.Class == agyErrClassRateLimit {
+					if t.swarmPaused.suppresses(line, info.Class, now) {
+						t.popLatestStreamLocked()
+					} else {
+						// Session-wide or multi-worker quota exhaustion aborts
+						// all in-flight streams so multi-stream swarms do not
+						// stay stuck in ptyTurnActive.
+						clear(t.openStreams)
+						t.sawCompleted = true
 					}
+					continue
 				}
-				if latestID != "" {
-					delete(t.openStreams, latestID)
-					t.sawCompleted = true
-				}
+			}
+			if containsASCIIFold(line, "agent executor error:") || containsASCIIFold(line, "resource_exhausted") || containsASCIIFold(line, "resourceexhausted, http 429") {
+				t.popLatestStreamLocked()
 			}
 		}
 	}
+	if openedNewConv != "" && t.home != "" {
+		home := t.home
+		t.mu.Unlock()
+		baseCP := 0
+		if cps, err := readTranscriptCheckpoints(home, openedNewConv); err == nil {
+			baseCP = len(cps)
+		}
+		t.mu.Lock()
+		if t.latestConvID == openedNewConv {
+			t.openBaseCP = baseCP
+			t.cpLastFP = FileFingerprint{}
+		}
+	}
 	if len(t.openStreams) > 0 {
+		if t.screen != nil && !t.latestOpenAt.IsZero() && t.screen.becameIdleSince(t.latestOpenAt) {
+			clear(t.openStreams)
+			t.sawCompleted = true
+			t.mu.Unlock()
+			return ptyTurnIdle
+		}
+		if t.home != "" && t.latestConvID != "" && !t.latestOpenAt.IsZero() {
+			tp := conversationTranscriptPath(t.home, t.latestConvID)
+			fp := StatFingerprint(tp)
+			if fp.Exists && (tp != t.cpLastPath || !fp.Equal(t.cpLastFP)) {
+				home, convID, baseCP, openAt := t.home, t.latestConvID, t.openBaseCP, t.latestOpenAt
+				t.cpLastPath = tp
+				t.cpLastFP = fp
+				t.mu.Unlock()
+				if cps, err := readTranscriptCheckpoints(home, convID); err == nil {
+					if _, ok := newCheckpointSince(cps, baseCP, openAt); ok {
+						t.mu.Lock()
+						clear(t.openStreams)
+						t.sawCompleted = true
+						t.mu.Unlock()
+						return ptyTurnIdle
+					}
+				}
+				t.mu.Lock()
+			}
+		}
+		t.mu.Unlock()
 		return ptyTurnActive
 	}
-	if t.sawCompleted {
+	sawCompleted := t.sawCompleted
+	t.mu.Unlock()
+	if sawCompleted {
 		return ptyTurnIdle
 	}
 	return ptyTurnUnknown
 }
 
-func (a *Application) startManagedWatchers(
-	ctx context.Context,
+func (a *Application) buildProactiveRequestSwap(
 	monitorCtx context.Context,
+	logStop <-chan struct{},
 	l managedLaunch,
+	opts managedRunOpts,
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	trig *childTrigger,
+	assess func(context.Context, agyErrorInfo, string, string) reactiveSwapDecision,
+) func(info agyErrorInfo, label, family string) bool {
+	return func(info agyErrorInfo, label, family string) bool {
+		if assess != nil {
+			if dec := assess(monitorCtx, info, label, family); !dec.Feasible {
+				return false
+			}
+		}
+		if !trig.set(info, label, family) {
+			return false
+		}
+		offset := logFileSize(l.SessionLogPath)
+		hasSwarm := opts.HasSwarm || (opts.SwarmTracker != nil && opts.SwarmTracker.PausedWorkers() > 0)
+		if !hasSwarm && l.SessionLogPath != "" {
+			if cid := extractConversationIDFromLog(l.SessionLogPath); cid != "" && hasSwarmOrSubagents(a.paths.Home, cid) {
+				hasSwarm = true
+			}
+		}
+		handle.signalGraceful(cmd)
+		a.escalateChildDrainWithCap(monitorCtx, logStop, cmd, handle, l.SessionLogPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
+		return true
+	}
+}
+
+func (a *Application) maybeTriggerPTYQuotaBanner(
+	ctx context.Context,
+	stop <-chan struct{},
 	cmd *exec.Cmd,
 	handle *managedChildHandle,
 	bridge *ptyBridge,
 	model *sessionModel,
 	trig *childTrigger,
+	guardCache *reactiveGuardCache,
+	notifier *reactiveBlockedNotifier,
+	assess func(context.Context, agyErrorInfo, string, string) reactiveSwapDecision,
+	l managedLaunch,
+	opts managedRunOpts,
+	now time.Time,
+) bool {
+	if bridge == nil || bridge.screen == nil || trig == nil {
+		return false
+	}
+	if trig.snapshot().Class != agyErrClassNone {
+		return false
+	}
+	info, _, ok := bridge.scanQuotaBanner()
+	if !ok {
+		return false
+	}
+	curLabel, curFamily := model.get()
+	effFamily := firstString(info.Family, curFamily)
+	effLabel := triggerModelLabelForFamily(curLabel, curFamily, info.Family)
+	if !admitReactiveRecoveryWithNotifier(ctx, guardCache, notifier, assess, trig, info, effLabel, effFamily, now) {
+		return false
+	}
+	if !trig.set(info, effLabel, effFamily) {
+		return false
+	}
+	offset := logFileSize(l.SessionLogPath)
+	hasSwarm := opts.HasSwarm || (opts.SwarmTracker != nil && opts.SwarmTracker.PausedWorkers() > 0)
+	if !hasSwarm && l.SessionLogPath != "" {
+		if cid := extractConversationIDFromLog(l.SessionLogPath); cid != "" && hasSwarmOrSubagents(a.paths.Home, cid) {
+			hasSwarm = true
+		}
+	}
+	handle.signalGraceful(cmd)
+	a.escalateChildDrainWithCap(ctx, stop, cmd, handle, l.SessionLogPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
+	return true
+}
+
+func (a *Application) watchPTYQuotaBanners(
+	ctx context.Context,
+	stop <-chan struct{},
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	bridge *ptyBridge,
+	model *sessionModel,
+	trig *childTrigger,
+	errOut io.Writer,
+	assess func(context.Context, agyErrorInfo, string, string) reactiveSwapDecision,
+	l managedLaunch,
+	opts managedRunOpts,
+) {
+	if bridge == nil || bridge.screen == nil {
+		return
+	}
+	poll := max(autoSwapPollInterval, 250*time.Millisecond)
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	guardCache := newReactiveGuardCache()
+	if errOut == nil {
+		errOut = a.Err
+	}
+	notifier := newReactiveBlockedNotifier(errOut, a.color, true)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if trig.snapshot().Class != agyErrClassNone {
+			return
+		}
+		if a.maybeTriggerPTYQuotaBanner(ctx, stop, cmd, handle, bridge, model, trig, guardCache, notifier, assess, l, opts, time.Now()) {
+			return
+		}
+	}
+}
+
+func (a *Application) startManagedWatchersWithOpts(
+	ctx context.Context,
+	monitorCtx context.Context,
+	l managedLaunch,
+	opts managedRunOpts,
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	bridge *ptyBridge,
+	model *sessionModel,
+	trig *childTrigger,
+	errOut io.Writer,
 	watchQuota, interactiveTTY, onPTY bool,
 ) (logStop chan struct{}, logDone <-chan struct{}, monitorDone <-chan struct{}) {
 	if watchQuota && interactiveTTY {
@@ -339,39 +573,49 @@ func (a *Application) startManagedWatchers(
 			defer close(done)
 			assess := l.recoverAssessor()
 			if l.SessionLogPath != "" {
-				a.watchChildLogFile(ctx, logStop, cmd, handle, l.SessionLogPath, l.InitialLogOffset, l.LaunchTime, l.SessionEmail, model, trig, assess)
+				watchOpts := opts
+				watchOpts.RawTTY = onPTY
+				a.watchChildLogFileWithOpts(ctx, logStop, cmd, handle, l.SessionLogPath, l.InitialLogOffset, l.LaunchTime, l.SessionEmail, model, trig, errOut, assess, watchOpts)
 				return
 			}
-			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, assess)
+			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, errOut, assess)
 		}()
 	}
-	if onPTY && l.Monitor != nil && logStop != nil {
+	if onPTY && logStop != nil {
+		assess := l.recoverAssessor()
 		if bridge != nil && l.SessionLogPath != "" {
-			tracker := newLogTurnTracker(l.SessionLogPath, l.InitialLogOffset)
+			tracker := newLogTurnTrackerWithSignals(l.SessionLogPath, l.InitialLogOffset, bridge.screen, a.paths.Home)
 			bridge.setTurnState(tracker.state)
 		}
+		var monWg sync.WaitGroup
 		done := make(chan struct{})
 		monitorDone = done
-		sess := &monitorSession{
-			bridge:     bridge,
-			model:      model,
-			logPath:    l.SessionLogPath,
-			args:       append([]string(nil), l.Args...),
-			launchTime: l.LaunchTime,
-			email:      l.SessionEmail,
-			requestSwap: func(info agyErrorInfo, label, family string) bool {
-				if !trig.set(info, label, family) {
-					return false
-				}
-				offset := logFileSize(l.SessionLogPath)
-				handle.signalGraceful(cmd)
-				a.escalateChildDrain(monitorCtx, logStop, cmd, handle, l.SessionLogPath, offset)
-				return true
-			},
+		if bridge != nil && watchQuota {
+			monWg.Add(1)
+			go func() {
+				defer monWg.Done()
+				a.watchPTYQuotaBanners(monitorCtx, logStop, cmd, handle, bridge, model, trig, errOut, assess, l, opts)
+			}()
+		}
+		if l.Monitor != nil {
+			sess := &monitorSession{
+				bridge:      bridge,
+				model:       model,
+				logPath:     l.SessionLogPath,
+				args:        append([]string(nil), l.Args...),
+				launchTime:  l.LaunchTime,
+				email:       l.SessionEmail,
+				requestSwap: a.buildProactiveRequestSwap(monitorCtx, logStop, l, opts, cmd, handle, trig, assess),
+			}
+			monWg.Add(1)
+			go func() {
+				defer monWg.Done()
+				l.Monitor(monitorCtx, logStop, sess)
+			}()
 		}
 		go func() {
-			defer close(done)
-			l.Monitor(monitorCtx, logStop, sess)
+			monWg.Wait()
+			close(done)
 		}()
 	}
 	return logStop, logDone, monitorDone

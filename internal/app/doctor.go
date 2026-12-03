@@ -14,6 +14,10 @@ import (
 	"github.com/aklkbqx/agy-swap/v2/internal/config"
 )
 
+const maxDoctorWorktreeScan = 64
+
+var doctorStaleWorktreeAge = 24 * time.Hour
+
 type doctorCheck struct {
 	Name    string `json:"name"`
 	Status  string `json:"status"`
@@ -112,6 +116,9 @@ func (a *Application) collectDoctorChecks(ctx context.Context, refresh bool) ([]
 	} else {
 		add("history", "ok", "not created yet")
 	}
+	mcpHealth := CheckMCPOAuthTokensHealth(a.paths)
+	add("mcp_oauth_tokens", mcpHealth.Status, mcpHealth.Message)
+	a.checkStaleCleanWorktrees(ctx, add)
 	a.collectSafetyPostureChecks(accounts, add)
 	if refresh {
 		if release, releaseErr := a.releaseAssetCheck(ctx); releaseErr != nil {
@@ -344,6 +351,113 @@ func readIDEAccountTelemetryEnabled(home string) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+func discoverDoctorWorktreeDirs(worktreesRoot string, limit int) []string {
+	topEntries, err := os.ReadDir(worktreesRoot)
+	if err != nil {
+		return nil
+	}
+	dirs := make([]string, 0)
+	for _, entry := range topEntries {
+		if len(dirs) >= limit {
+			break
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(worktreesRoot, entry.Name())
+		if _, gitStatErr := os.Lstat(filepath.Join(candidate, ".git")); gitStatErr == nil {
+			dirs = append(dirs, candidate)
+			continue
+		}
+		subEntries, subErr := os.ReadDir(candidate)
+		if subErr != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			if len(dirs) >= limit {
+				break
+			}
+			if !sub.IsDir() {
+				continue
+			}
+			subDir := filepath.Join(candidate, sub.Name())
+			if _, gitStatErr := os.Lstat(filepath.Join(subDir, ".git")); gitStatErr == nil {
+				dirs = append(dirs, subDir)
+			}
+		}
+	}
+	return dirs
+}
+
+func worktreeLatestModTime(dir string) time.Time {
+	var latest time.Time
+	if info, err := os.Lstat(dir); err == nil {
+		latest = info.ModTime()
+	}
+	if gitInfo, err := os.Lstat(filepath.Join(dir, ".git")); err == nil && gitInfo.ModTime().After(latest) {
+		latest = gitInfo.ModTime()
+	}
+	return latest
+}
+
+// checkStaleCleanWorktrees performs a strictly non-mutating advisory check of
+// Antigravity CLI worktrees. It NEVER deletes anything and fails closed
+// (preserving worktrees as dirty) whenever git status is non-empty or errors.
+func (a *Application) checkStaleCleanWorktrees(ctx context.Context, add func(name, status, message string)) {
+	home := strings.TrimSpace(a.paths.Home)
+	if home == "" {
+		return
+	}
+	worktreesRoot := filepath.Join(home, ".gemini", "antigravity-cli", "worktrees")
+	info, statErr := os.Lstat(worktreesRoot)
+	if statErr != nil || !info.IsDir() {
+		return
+	}
+	worktrees := discoverDoctorWorktreeDirs(worktreesRoot, maxDoctorWorktreeScan)
+	if len(worktrees) == 0 {
+		return
+	}
+	gitBin, lookErr := exec.LookPath("git")
+	if lookErr != nil || gitBin == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	now := time.Now()
+	cleanStale := 0
+	dirtyStale := 0
+	for _, dir := range worktrees {
+		if ctx.Err() != nil {
+			break
+		}
+		modTime := worktreeLatestModTime(dir)
+		if !modTime.IsZero() && now.Sub(modTime) < doctorStaleWorktreeAge {
+			continue
+		}
+		statusCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		out, statusErr := exec.CommandContext(statusCtx, gitBin, "-C", dir, "status", "--porcelain").Output()
+		cancel()
+		if statusErr != nil || strings.TrimSpace(string(out)) != "" {
+			dirtyStale++
+			continue
+		}
+		cleanStale++
+	}
+
+	switch {
+	case cleanStale > 0 && dirtyStale > 0:
+		add("stale_worktrees", "warning", fmt.Sprintf("%d stale clean worktree(s) eligible for manual cleanup (%d dirty worktree(s) preserved untouched); inspect before removing", cleanStale, dirtyStale))
+	case cleanStale > 0:
+		add("stale_worktrees", "warning", fmt.Sprintf("%d stale clean worktree(s) eligible for manual cleanup under %s; inspect before removing", cleanStale, worktreesRoot))
+	case dirtyStale > 0:
+		add("stale_worktrees", "ok", fmt.Sprintf("0 stale clean worktrees (%d dirty worktree(s) preserved untouched)", dirtyStale))
+	default:
+		add("stale_worktrees", "ok", fmt.Sprintf("%d active/recent worktree(s), 0 stale clean", len(worktrees)))
+	}
 }
 
 func (a *Application) cmdDoctor(ctx context.Context, opts extendedOptions) int {

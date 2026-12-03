@@ -85,3 +85,74 @@ func TestDueEmailsFollowTheScheduleAndActivity(t *testing.T) {
 		t.Fatalf("backing off, due = %v", got)
 	}
 }
+
+func TestTUIActivityMaxDeferForcesDueUnderContinuousLogWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cli.log")
+	if err := os.WriteFile(path, []byte("start\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := &tuiActivity{list: func() []string { return []string{path} }}
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	w.poll(now)
+
+	// Simulate continuous log writes every 2s (< tuiActivityQuiet=3s) for 2 minutes.
+	content := "start\n"
+	for step := 2 * time.Second; step < tuiActivityMaxDefer; step += 2 * time.Second {
+		content += "x\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tick := now.Add(step)
+		w.poll(tick)
+		if w.due(tick) {
+			t.Fatalf("due fired early at %v before maxDefer=%v", step, tuiActivityMaxDefer)
+		}
+	}
+	// At firstAt (2s) + tuiActivityMaxDefer, due must fire despite ongoing writes.
+	ceilingTick := now.Add(2*time.Second + tuiActivityMaxDefer)
+	content += "ceiling\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.poll(ceilingTick)
+	if !w.due(ceilingTick) {
+		t.Fatal("expected tuiActivity.due to fire once continuous writes hit tuiActivityMaxDefer")
+	}
+	w.markRead(ceilingTick)
+	if w.due(ceilingTick.Add(5 * time.Second)) {
+		t.Fatal("markRead must reset firstAt and clear due")
+	}
+}
+
+func TestPassiveLimitRefreshEmailsRateLimitsActiveRefresh(t *testing.T) {
+	now := time.Date(2030, 1, 1, 12, 10, 0, 0, time.UTC)
+	stale := scheduledAccount(now.Add(-7*time.Minute), 0.12, 0.0, now.Add(48*time.Hour))
+	stale["token_data"] = "tok"
+	accounts := NewAccounts()
+	accounts.Set("active@example.com", stale)
+	state := newTUIState(accounts, "")
+	state.active = "active@example.com"
+	noBackoff := func(string) time.Time { return time.Time{} }
+	tried := map[string]time.Time{}
+
+	if got := state.passiveLimitRefreshEmails(now, tried, noBackoff, tuiPassiveLimitRefreshGap); len(got) != 1 || got[0] != "active@example.com" {
+		t.Fatalf("stale active account after passive limit hit = %v, want [active@example.com]", got)
+	}
+	// Rate-limited within tuiPassiveLimitRefreshGap via tried map.
+	tried["active@example.com"] = now.Add(-20 * time.Second)
+	if got := state.passiveLimitRefreshEmails(now, tried, noBackoff, tuiPassiveLimitRefreshGap); len(got) != 0 {
+		t.Fatalf("recently tried active account = %v, want nil", got)
+	}
+	// Allowed again after gap elapses, unless backed off.
+	tried["active@example.com"] = now.Add(-2 * time.Minute)
+	if got := state.passiveLimitRefreshEmails(now, tried, func(string) time.Time { return now.Add(time.Minute) }, tuiPassiveLimitRefreshGap); len(got) != 0 {
+		t.Fatalf("backed-off active account = %v, want nil", got)
+	}
+	// Skipped if the API snapshot itself is already fresh (< 1m).
+	fresh := scheduledAccount(now.Add(-15*time.Second), 0.12, 0.0, now.Add(48*time.Hour))
+	fresh["token_data"] = "tok"
+	accounts.Set("active@example.com", fresh)
+	if got := state.passiveLimitRefreshEmails(now, map[string]time.Time{}, noBackoff, tuiPassiveLimitRefreshGap); len(got) != 0 {
+		t.Fatalf("fresh snapshot active account = %v, want nil", got)
+	}
+}

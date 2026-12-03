@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"sync"
@@ -25,10 +26,37 @@ const (
 	// proactiveCompactCommand is sent without arguments: arguments make agy run
 	// an extra planner turn and break the prompt cache.
 	proactiveCompactCommand        = "/compact"
+	proactiveSwarmDrainPrompt      = "Account quota is nearly exhausted and agy-swap is preparing to switch accounts. Do not spawn new workers; wait for or summarize in-flight worker tasks on the board, and do not kill workers whose branches or edits are not landed."
 	proactivePreCompactJitterMinMs = 500
 	proactivePreCompactJitterMaxMs = 1500
 	defaultProactiveMaxPreemptions = 2
+	proactiveVerifyBackoffMin      = 2 * time.Minute
+	proactiveVerifyBackoffMax      = 5 * time.Minute
 )
+
+// SwarmActivitySnapshot summarizes live swarm and subagent activity so
+// proactive compaction can coordinate clean worker drains before swapping.
+type SwarmActivitySnapshot struct {
+	ActiveWorkers   int
+	ActiveSubagents int
+	PausedWorkers   int
+	HasSwarm        bool
+}
+
+// proactiveVerifyBackoffDelay returns a randomized 2m–5m local backoff after a
+// transient verifySwapReady == false so the compactor stays alive without
+// hammering Google or burning the attempt.
+func proactiveVerifyBackoffDelay() time.Duration {
+	span := proactiveVerifyBackoffMax - proactiveVerifyBackoffMin
+	if span <= 0 {
+		return proactiveVerifyBackoffMin
+	}
+	return proactiveVerifyBackoffMin + time.Duration(rand.IntN(int(span/time.Second)+1))*time.Second
+}
+
+func compactAttemptKey(email string, attemptIdx int) string {
+	return fmt.Sprintf("%s#%d", normalizeEmail(email), max(0, attemptIdx))
+}
 
 func isProactiveCompactMode(mode string) bool {
 	return strings.EqualFold(strings.TrimSpace(mode), "turn-boundary")
@@ -63,6 +91,9 @@ type compactCheckpointResult struct {
 
 type compactPlan struct {
 	email, convID, label, family string
+	attemptIdx                   int
+	swarmSnap                    SwarmActivitySnapshot
+	skipCompact                  bool
 }
 
 type compactAttemptOutcome uint8
@@ -71,6 +102,16 @@ const (
 	compactOutcomeSubmitted compactAttemptOutcome = iota
 	compactOutcomePreempted
 	compactOutcomeAborted
+	compactOutcomeBackoff
+)
+
+type compactWaitStatus uint8
+
+const (
+	compactWaitTimedOut compactWaitStatus = iota
+	compactWaitFound
+	compactWaitQuotaError
+	compactWaitAborted
 )
 
 // proactiveQuotaPoller queries the local <20ms IDE/CLI hub quota RPC at most
@@ -177,21 +218,48 @@ type proactiveCompactor struct {
 	timing             injectTiming
 	maxPreemptions     int
 
-	quotaPct        func(email, family string) (float64, bool)
-	quotaPoller     *proactiveQuotaPoller
-	contextSize     func(convID string) (int, bool)
-	swapPossible    func(email string, need autoSwapNeed) bool
-	verifySwapReady func(ctx context.Context, email string, need autoSwapNeed) bool
-	convID          func(sess *monitorSession) string
-	convOwner       func(convID string) string
-	checkpoints     func(convID string) ([]transcriptCheckpoint, error)
-	paceSleep       func(context.Context, time.Duration)
+	// Swarm drain interface ready for Wave 2/3 three-stage drain wiring.
+	SwarmActivityFunc  func() SwarmActivitySnapshot
+	SwarmDrainDeadline time.Duration
+	swarmProbe         *swarmActivityProbe
+	onSwarmDrain       func(email, stage string, snap SwarmActivitySnapshot)
+	onCompactDone      func(email string)
 
-	mu          sync.Mutex
-	attempted   map[string]bool
-	preemptions map[string]int
-	last        *compactCheckpointResult
-	screen      *screenTracker
+	quotaPct              func(email, family string) (float64, bool)
+	quotaPoller           *proactiveQuotaPoller
+	contextSize           func(convID string) (int, bool)
+	swapPossible          func(email string, need autoSwapNeed) bool
+	verifySwapReady       func(ctx context.Context, email string, need autoSwapNeed) bool
+	reverifyBeforeSwap    func(ctx context.Context, email string, need autoSwapNeed) bool
+	poolWatch             *MultiFileWatch
+	manualCompactCooldown time.Duration
+	convID                func(sess *monitorSession) string
+	convOwner             func(convID string) string
+	checkpoints           func(convID string) ([]transcriptCheckpoint, error)
+	paceSleep             func(context.Context, time.Duration)
+	now                   func() time.Time
+	verifyBackoffFn       func() time.Duration
+
+	mu                     sync.Mutex
+	currentAttempt         int
+	attempted              map[string]bool
+	swarmDrained           map[string]bool
+	preemptions            map[string]int
+	lastAttemptAt          map[string]time.Time
+	turnsSinceAttempt      map[string]int
+	verifyBackoff          map[string]time.Time
+	injectingCompact       bool
+	manualCompactInFlight  bool
+	manualCompactStartedAt time.Time
+	lastManualCompactAt    time.Time
+	manualCompactBaseline  int
+	manualCompactConvID    string
+	manualLogPath          string
+	manualLogOffset        int64
+	manualLogPartial       string
+	lastInputCompactAt     int64
+	last                   *compactCheckpointResult
+	screen                 *screenTracker
 }
 
 // cachedStoreQuotaReader gates Store.Load(false) on a MultiFileWatch over
@@ -265,27 +333,66 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 	minGap := time.Duration(s.settings.Quota.ActiveMinGapSeconds) * time.Second
 	quotaReader := newCachedStoreQuotaReader(a.store)
 	tokenReader := newTranscriptTokenReader()
+	drainSec := cfg.SwarmDrainDeadlineSeconds
+	if drainSec <= 0 {
+		drainSec = defaultSwarmDrainDeadline
+	}
+	var tracker *swarmWorkerQuotaTracker
+	if s.swarmTracker != nil {
+		tracker = s.swarmTracker
+	}
+	probe := newSwarmActivityProbe(home, tracker)
+	verifyFn := func(ctx context.Context, email string, need autoSwapNeed) bool {
+		settings, err := a.loadSettings()
+		if err != nil {
+			return false
+		}
+		if profile != "" || need.Family != "" || need.Model != "" {
+			return a.ensureProactiveSwapReadyFor(ctx, nil, settings, email, profile, need, autoSwapNow())
+		}
+		return a.ensureProactiveSwapReady(ctx, nil, settings, email, autoSwapNow())
+	}
+	var watchPaths []string
+	for _, pth := range []string{a.paths.Accounts, a.store.QuotaCachePath(), a.paths.Settings, a.paths.PoolWakePath()} {
+		if strings.TrimSpace(pth) != "" {
+			watchPaths = append(watchPaths, pth)
+		}
+	}
+	var poolWatch *MultiFileWatch
+	if len(watchPaths) > 0 {
+		poolWatch = NewMultiFileWatch(watchPaths...)
+		poolWatch.Changed() // prime baseline fingerprints
+	}
 	return &proactiveCompactor{
 		cfg:                cfg,
 		poll:               proactiveCompactPoll,
 		checkpointDeadline: proactiveCompactCheckpointDeadline,
 		timing:             defaultInjectTiming(cfg),
 		maxPreemptions:     defaultProactiveMaxPreemptions,
-		quotaPoller:        newProactiveQuotaPoller(home, minGap, fetchLocalHubQuota, quotaReader.familyRemainingPct),
-		contextSize:        func(convID string) (int, bool) { return tokenReader.ReadForConversation(home, convID) },
+		SwarmDrainDeadline: time.Duration(drainSec) * time.Second,
+		swarmProbe:         probe,
+		onSwarmDrain: func(email, stage string, snap SwarmActivitySnapshot) {
+			_ = a.AppendEnduranceEvent(EnduranceEventSwarmDrain, email, map[string]any{
+				"stage":            stage,
+				"active_workers":   snap.ActiveWorkers,
+				"active_subagents": snap.ActiveSubagents,
+				"paused_workers":   snap.PausedWorkers,
+				"has_swarm":        snap.HasSwarm,
+			})
+		},
+		onCompactDone: func(email string) {
+			_ = a.AppendEnduranceEvent(EnduranceEventProactiveCompact, email, map[string]any{
+				"mode": cfg.Mode,
+			})
+		},
+		quotaPoller: newProactiveQuotaPoller(home, minGap, fetchLocalHubQuota, quotaReader.familyRemainingPct),
+		contextSize: func(convID string) (int, bool) { return tokenReader.ReadForConversation(home, convID) },
 		swapPossible: func(email string, need autoSwapNeed) bool {
 			return a.proactiveSwapPossible(email, profile, need, autoSwapNow())
 		},
-		verifySwapReady: func(ctx context.Context, email string, need autoSwapNeed) bool {
-			settings, err := a.loadSettings()
-			if err != nil {
-				return false
-			}
-			if profile != "" || need.Family != "" || need.Model != "" {
-				return a.ensureProactiveSwapReadyFor(ctx, nil, settings, email, profile, need, autoSwapNow())
-			}
-			return a.ensureProactiveSwapReady(ctx, nil, settings, email, autoSwapNow())
-		},
+		verifySwapReady:    verifyFn,
+		reverifyBeforeSwap: verifyFn,
+		poolWatch:          poolWatch,
 		convID: func(sess *monitorSession) string {
 			args := runArgs
 			if sess != nil && len(sess.args) > 0 {
@@ -297,11 +404,15 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 			}
 			return sessionConversationID(logPath, args, home, cwd)
 		},
-		convOwner:   a.conversationOwner,
-		checkpoints: func(convID string) ([]transcriptCheckpoint, error) { return readTranscriptCheckpoints(home, convID) },
-		paceSleep:   autoSwapPaceSleep,
-		attempted:   map[string]bool{},
-		preemptions: map[string]int{},
+		convOwner:         a.conversationOwner,
+		checkpoints:       func(convID string) ([]transcriptCheckpoint, error) { return readTranscriptCheckpoints(home, convID) },
+		paceSleep:         autoSwapPaceSleep,
+		attempted:         map[string]bool{},
+		swarmDrained:      map[string]bool{},
+		preemptions:       map[string]int{},
+		lastAttemptAt:     map[string]time.Time{},
+		turnsSinceAttempt: map[string]int{},
+		verifyBackoff:     map[string]time.Time{},
 	}
 }
 
@@ -348,6 +459,7 @@ func (p *proactiveCompactor) run(ctx context.Context, stop <-chan struct{}, sess
 	if !isProactiveCompactMode(p.cfg.Mode) {
 		return
 	}
+	p.primeManualLogCursor(sess.logPath)
 	ticker := time.NewTicker(p.poll)
 	defer ticker.Stop()
 	for {
@@ -358,9 +470,17 @@ func (p *proactiveCompactor) run(ctx context.Context, stop <-chan struct{}, sess
 			return
 		case <-ticker.C:
 		}
+		p.refreshPoolWatch()
+		p.observeManualCompact(sess)
 		if plan, ok := p.eligibleWithContext(ctx, sess); ok {
 			outcome := p.attemptOutcome(ctx, stop, sess, plan)
-			if outcome == compactOutcomePreempted && !p.wasAttempted(plan.email) {
+			if outcome == compactOutcomePreempted && !p.wasAttemptedFor(plan.email, plan.attemptIdx) {
+				continue
+			}
+			if outcome == compactOutcomeBackoff {
+				continue
+			}
+			if !p.wasAttemptedFor(plan.email, plan.attemptIdx) && p.inVerifyBackoff(plan.email, p.nowUTC()) {
 				continue
 			}
 			return
@@ -378,19 +498,36 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 	if !isProactiveCompactMode(p.cfg.Mode) {
 		return compactPlan{}, false
 	}
-	email := strings.ToLower(strings.TrimSpace(sess.email))
-	if email == "" || p.wasAttempted(email) || !sess.bridge.readyToType(p.timing.Idle) {
+	p.refreshPoolWatch()
+	p.observeManualCompact(sess)
+	email := normalizeEmail(sess.email)
+	now := p.nowUTC()
+	attemptIdx := p.currentAttemptIdx()
+	if email == "" || p.isBlockedForAttempt(email, attemptIdx, now) || p.inVerifyBackoff(email, now) || !sess.bridge.readyToType(p.timing.Idle) {
 		return compactPlan{}, false
 	}
 	label, family := sess.model.get()
 	if family == "" {
 		return compactPlan{}, false
 	}
-	if pct, known := p.currentQuotaPct(ctx, email, family); !known || pct > float64(p.cfg.PreCompactPct) {
+	pct, known := p.currentQuotaPct(ctx, email, family)
+	if !known {
+		return compactPlan{}, false
+	}
+	maxPossibleThreshold := max(p.cfg.PreCompactPct, max(maxSwarmDrainThresholdPct, p.cfg.SwitchOutPct))
+	if pct > float64(maxPossibleThreshold) {
 		return compactPlan{}, false
 	}
 	convID := p.convID(sess)
 	if convID == "" {
+		return compactPlan{}, false
+	}
+	if p.isManualCompactBlocking(convID, now) {
+		return compactPlan{}, false
+	}
+	snap := p.swarmActivityFor(convID)
+	threshold := max(computeSwarmDrainThresholdPct(p.cfg.PreCompactPct, snap), p.cfg.SwitchOutPct)
+	if pct > float64(threshold) {
 		return compactPlan{}, false
 	}
 	if p.convOwner != nil {
@@ -398,23 +535,46 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 			return compactPlan{}, false
 		}
 	}
-	if tokens, ok := p.contextSize(convID); !ok || tokens < p.cfg.PreCompactMinContextTokens {
-		return compactPlan{}, false
+	hasActiveSwarmWork := snap.ActiveWorkers > 0 || snap.ActiveSubagents > 0
+	swarmInFlight := hasActiveSwarmWork || snap.PausedWorkers > 0
+	switchOutReached := p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)
+	skipCompact := false
+	switch {
+	case switchOutReached && pct <= 0:
+		skipCompact = true
+	case !swarmInFlight:
+		if tokens, ok := p.contextSize(convID); !ok || tokens < p.cfg.PreCompactMinContextTokens {
+			if !switchOutReached {
+				return compactPlan{}, false
+			}
+			skipCompact = true
+		} else if pct <= 0 {
+			skipCompact = true
+		}
+	case pct <= 0:
+		skipCompact = true
 	}
 	if !p.swapPossible(email, autoSwapNeed{Family: family, Model: label}) {
 		return compactPlan{}, false
 	}
-	return compactPlan{email: email, convID: convID, label: label, family: family}, true
+	return compactPlan{email: email, convID: convID, label: label, family: family, attemptIdx: attemptIdx, swarmSnap: snap, skipCompact: skipCompact}, true
 }
 
 // attemptOutcome sends /compact once, confirms agy received it, waits for a
 // new checkpoint, and asks for the swap. Preemptions before /compact is
-// submitted do not burn the account's attempt until the preemption retry cap.
+// submitted do not burn the account's attempt until the preemption retry cap;
+// transient verifySwapReady == false applies a 2m–5m local backoff instead of
+// burning the attempt or terminating the monitor.
 func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan struct{}, sess *monitorSession, plan compactPlan) compactAttemptOutcome {
+	p.observeManualCompact(sess)
+	if p.isManualCompactBlocking(plan.convID, p.nowUTC()) {
+		return compactOutcomePreempted
+	}
 	if p.verifySwapReady != nil && !p.verifySwapReady(ctx, plan.email, autoSwapNeed{Family: plan.family, Model: plan.label}) {
-		p.markAttempted(plan.email)
+		p.setVerifyBackoff(plan.email, p.nowUTC())
 		return compactOutcomeSubmitted
 	}
+	p.clearVerifyBackoff(plan.email)
 	sleepPace := p.paceSleep
 	if sleepPace == nil {
 		sleepPace = autoSwapPaceSleep
@@ -429,8 +589,38 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 		return compactOutcomeAborted
 	default:
 	}
+	p.observeManualCompact(sess)
+	if p.isManualCompactBlocking(plan.convID, p.nowUTC()) {
+		return compactOutcomePreempted
+	}
 	if sess.bridge.input.touchedSince(sleepStart) || !sess.bridge.readyToType(p.timing.Idle) {
-		p.recordPreemption(plan.email)
+		p.recordPreemptionFor(plan.email, plan.attemptIdx)
+		return compactOutcomePreempted
+	}
+	if plan.skipCompact {
+		if !p.canStillSwapBeforeDrain(ctx, plan) {
+			p.setVerifyBackoff(plan.email, p.nowUTC())
+			return compactOutcomeBackoff
+		}
+		info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family}
+		if !sess.requestSwap(info, plan.label, plan.family) {
+			p.setVerifyBackoff(plan.email, p.nowUTC())
+			return compactOutcomeBackoff
+		}
+		p.markAttemptedFor(plan.email, plan.attemptIdx)
+		return compactOutcomeSubmitted
+	}
+	// Stage 1 & Stage 2: when swarm workers or subagents are active or paused,
+	// send a drain prompt and await quiescence (up to SwarmDrainDeadline) once
+	// per (email, attemptIdx) before injecting /compact in Stage 3.
+	if (plan.swarmSnap.ActiveWorkers > 0 || plan.swarmSnap.ActiveSubagents > 0 || plan.swarmSnap.PausedWorkers > 0) &&
+		!p.wasSwarmDrainedFor(plan.email, plan.attemptIdx) {
+		if outcome, ok := p.runSwarmDrainStages(ctx, stop, sess, plan); !ok {
+			return outcome
+		}
+	}
+	p.observeManualCompact(sess)
+	if p.isManualCompactBlocking(plan.convID, p.nowUTC()) {
 		return compactOutcomePreempted
 	}
 	baseline := 0
@@ -439,91 +629,637 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 	}
 	offset := logFileSize(sess.logPath)
 	sentAt := time.Now()
-	if err := sess.bridge.inject(ctx, proactiveCompactCommand, p.timing); err != nil {
+	sentAtNano := sentAt.UnixNano()
+	p.setInjectingCompact(true)
+	err := sess.bridge.inject(ctx, proactiveCompactCommand, p.timing)
+	if err != nil {
+		p.setInjectingCompact(false)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return compactOutcomeAborted
 		}
 		if errors.Is(err, errInjectInterrupted) || errors.Is(err, errInjectRaced) || errors.Is(err, errInjectNotReady) {
-			p.recordPreemption(plan.email)
+			p.observeManualCompact(sess)
+			p.recordPreemptionFor(plan.email, plan.attemptIdx)
 			return compactOutcomePreempted
 		}
-		p.markAttempted(plan.email)
+		p.markAttemptedFor(plan.email, plan.attemptIdx)
 		return compactOutcomeSubmitted
 	}
-
-	// /compact has been submitted; mark attempted now so this account is never
-	// compacted more than once per supervised run.
-	p.markAttempted(plan.email)
+	if sess.bridge.input.manualCompactSince(sentAtNano) {
+		p.setInjectingCompact(false)
+		p.NoteManualCompact(plan.convID, p.nowUTC())
+		return compactOutcomePreempted
+	}
 
 	if sess.logPath != "" {
-		if err := confirmInjectedCommandInLog(ctx, sess.logPath, offset, proactiveCompactCommand, p.timing.Deadline); err != nil {
-			return compactOutcomeSubmitted
+		confirmErr := confirmInjectedCommandInLog(ctx, sess.logPath, offset, proactiveCompactCommand, p.timing.Deadline)
+		p.advanceManualLogOffset(sess.logPath, logFileSize(sess.logPath))
+		p.setInjectingCompact(false)
+		if confirmErr != nil {
+			if errors.Is(confirmErr, context.Canceled) || errors.Is(confirmErr, context.DeadlineExceeded) {
+				return compactOutcomeAborted
+			}
+			// /compact was not confirmed in the session log; back off locally
+			// without permanently burning this account's compact attempt.
+			p.setVerifyBackoff(plan.email, p.nowUTC())
+			return compactOutcomeBackoff
 		}
+		if sess.bridge.input.manualCompactSince(sentAtNano) {
+			p.NoteManualCompact(plan.convID, p.nowUTC())
+			return compactOutcomePreempted
+		}
+	} else {
+		p.setInjectingCompact(false)
 	}
-	cp, ok := p.awaitCheckpoint(ctx, stop, plan.convID, baseline, sentAt)
-	if !ok {
+	cp, waitStatus := p.awaitCheckpointWithLog(ctx, stop, plan.convID, baseline, sentAt, sess.logPath, offset)
+	switch waitStatus {
+	case compactWaitFound:
+		// Checkpoint produced; re-verify swap feasibility before draining child.
+	case compactWaitQuotaError:
+		// /compact itself failed with 429/quota exhaustion; back off without
+		// permanently burning the attempt so reactive/later recovery paths stay open.
+		p.setVerifyBackoff(plan.email, p.nowUTC())
+		return compactOutcomeBackoff
+	case compactWaitAborted:
+		return compactOutcomeAborted
+	default:
+		// Timed out without a 429; mark this attempt slot tried so we do not
+		// spam /compact in a tight loop on the same child launch.
+		p.markAttemptedFor(plan.email, plan.attemptIdx)
 		return compactOutcomeSubmitted
+	}
+	if !p.canStillSwapBeforeDrain(ctx, plan) {
+		p.setVerifyBackoff(plan.email, p.nowUTC())
+		return compactOutcomeBackoff
 	}
 	p.recordCheckpoint(compactCheckpointResult{Email: plan.email, ConvID: plan.convID, Checkpoint: cp})
 	info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family}
-	_ = sess.requestSwap(info, plan.label, plan.family)
+	if !sess.requestSwap(info, plan.label, plan.family) {
+		_, _ = p.takeCheckpoint(plan.email)
+		p.setVerifyBackoff(plan.email, p.nowUTC())
+		return compactOutcomeBackoff
+	}
+	p.markAttemptedFor(plan.email, plan.attemptIdx)
+	if p.onCompactDone != nil {
+		p.onCompactDone(plan.email)
+	}
 	return compactOutcomeSubmitted
 }
 
-func (p *proactiveCompactor) awaitCheckpoint(ctx context.Context, stop <-chan struct{}, convID string, baseline int, sentAt time.Time) (transcriptCheckpoint, bool) {
+func (p *proactiveCompactor) runSwarmDrainStages(ctx context.Context, stop <-chan struct{}, sess *monitorSession, plan compactPlan) (compactAttemptOutcome, bool) {
+	if err := sess.bridge.inject(ctx, proactiveSwarmDrainPrompt, p.timing); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return compactOutcomeAborted, false
+		}
+		if errors.Is(err, errInjectInterrupted) || errors.Is(err, errInjectRaced) || errors.Is(err, errInjectNotReady) {
+			p.recordPreemptionFor(plan.email, plan.attemptIdx)
+			return compactOutcomePreempted, false
+		}
+		// Non-preemption error on drain prompt: proceed directly to Stage 3 /compact.
+		return compactOutcomeSubmitted, true
+	}
+	p.markSwarmDrainedFor(plan.email, plan.attemptIdx)
+	p.emitSwarmDrain(plan.email, "drain_prompt", plan.swarmSnap)
+
+	deadlineDur := p.SwarmDrainDeadline
+	if deadlineDur <= 0 {
+		deadlineDur = time.Duration(defaultSwarmDrainDeadline) * time.Second
+	}
+	pollDur := min(p.poll, 2*time.Second)
+	if pollDur <= 0 {
+		pollDur = 2 * time.Second
+	}
+	deadline := time.NewTimer(deadlineDur)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollDur)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return compactOutcomeAborted, false
+		case <-ctx.Done():
+			return compactOutcomeAborted, false
+		case <-deadline.C:
+			p.emitSwarmDrain(plan.email, "deadline_elapsed", p.swarmActivityFor(plan.convID))
+			return compactOutcomeSubmitted, true
+		case <-ticker.C:
+			cur := p.swarmActivityFor(plan.convID)
+			if cur.ActiveWorkers == 0 && cur.ActiveSubagents == 0 && sess.bridge.readyToType(p.timing.Idle) {
+				p.emitSwarmDrain(plan.email, "quiesced", cur)
+				return compactOutcomeSubmitted, true
+			}
+		}
+	}
+}
+
+func (p *proactiveCompactor) wasSwarmDrainedFor(email string, attemptIdx int) bool {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return false
+	}
+	key := compactAttemptKey(email, attemptIdx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.swarmDrained[key]
+}
+
+func (p *proactiveCompactor) markSwarmDrainedFor(email string, attemptIdx int) {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return
+	}
+	key := compactAttemptKey(email, attemptIdx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.swarmDrained == nil {
+		p.swarmDrained = map[string]bool{}
+	}
+	p.swarmDrained[key] = true
+}
+
+func (p *proactiveCompactor) emitSwarmDrain(email, stage string, snap SwarmActivitySnapshot) {
+	if p != nil && p.onSwarmDrain != nil {
+		p.onSwarmDrain(email, stage, snap)
+	}
+}
+
+func (p *proactiveCompactor) swarmActivityFor(convID string) SwarmActivitySnapshot {
+	if p == nil {
+		return SwarmActivitySnapshot{}
+	}
+	if p.SwarmActivityFunc != nil {
+		return p.SwarmActivityFunc()
+	}
+	if p.swarmProbe != nil && strings.TrimSpace(convID) != "" {
+		return p.swarmProbe.Snapshot(convID)
+	}
+	return SwarmActivitySnapshot{}
+}
+
+func (p *proactiveCompactor) awaitCheckpointWithLog(ctx context.Context, stop <-chan struct{}, convID string, baseline int, sentAt time.Time, logPath string, logOffset int64) (transcriptCheckpoint, compactWaitStatus) {
 	deadline := time.NewTimer(p.checkpointDeadline)
 	defer deadline.Stop()
 	ticker := time.NewTicker(min(p.poll, 500*time.Millisecond))
 	defer ticker.Stop()
+	pos := logOffset
+	var partial string
+	checkLogQuotaErr := func() bool {
+		if strings.TrimSpace(logPath) == "" {
+			return false
+		}
+		chunk, next := readLogChunkFrom(logPath, pos, 512*1024)
+		if next < pos {
+			pos = next
+			partial = ""
+		}
+		if len(chunk) == 0 {
+			return false
+		}
+		pos = next
+		text := partial + string(chunk)
+		lines := strings.Split(text, "\n")
+		if chunk[len(chunk)-1] != '\n' {
+			partial = lines[len(lines)-1]
+			lines = lines[:len(lines)-1]
+		} else {
+			partial = ""
+		}
+		for _, line := range lines {
+			if !isRealAgyLogErrorLine(line) {
+				continue
+			}
+			cls := classifyAgyErrorLine(line).Class
+			if cls == agyErrClassQuota || cls == agyErrClassRateLimit {
+				return true
+			}
+		}
+		return false
+	}
 	for {
 		if cps, err := p.checkpoints(convID); err == nil {
 			if cp, ok := newCheckpointSince(cps, baseline, sentAt); ok {
-				return cp, true
+				return cp, compactWaitFound
 			}
+		}
+		if checkLogQuotaErr() {
+			return transcriptCheckpoint{}, compactWaitQuotaError
 		}
 		select {
 		case <-stop:
-			return transcriptCheckpoint{}, false
+			return transcriptCheckpoint{}, compactWaitAborted
 		case <-ctx.Done():
-			return transcriptCheckpoint{}, false
+			return transcriptCheckpoint{}, compactWaitAborted
 		case <-deadline.C:
-			return transcriptCheckpoint{}, false
+			return transcriptCheckpoint{}, compactWaitTimedOut
 		case <-ticker.C:
 		}
 	}
 }
 
-func (p *proactiveCompactor) wasAttempted(email string) bool {
+func (p *proactiveCompactor) nowUTC() time.Time {
+	if p != nil && p.now != nil {
+		return p.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (p *proactiveCompactor) swarmActivity() SwarmActivitySnapshot {
+	return p.swarmActivityFor("")
+}
+
+// SetAttempt advances the supervisor's relaunch attempt index so revisited
+// accounts can re-arm across multi-hour rotations once dwell and turn gates pass.
+func (p *proactiveCompactor) SetAttempt(attemptIdx int) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.attempted[email]
+	p.currentAttempt = max(0, attemptIdx)
+}
+
+// RecordCompletedTurn notes a healthy completed turn on email so a revisited
+// account satisfies the >= 1 completed-turn re-arm gate.
+func (p *proactiveCompactor) RecordCompletedTurn(email string) {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.turnsSinceAttempt == nil {
+		p.turnsSinceAttempt = map[string]int{}
+	}
+	p.turnsSinceAttempt[email]++
+}
+
+func (p *proactiveCompactor) currentAttemptIdx() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.currentAttempt
+}
+
+func (p *proactiveCompactor) isBlockedForAttempt(email string, attemptIdx int, now time.Time) bool {
+	email = normalizeEmail(email)
+	if email == "" {
+		return true
+	}
+	key := compactAttemptKey(email, attemptIdx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.attempted[key] || p.attempted[email] {
+		return true
+	}
+	if lastAt, ok := p.lastAttemptAt[email]; ok && !lastAt.IsZero() {
+		minDwell := time.Duration(max(p.cfg.MinDwellSeconds, minAutoSwapDwellSeconds)) * time.Second
+		if p.turnsSinceAttempt[email] < 1 || now.Sub(lastAt) < minDwell {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *proactiveCompactor) inVerifyBackoff(email string, now time.Time) bool {
+	email = normalizeEmail(email)
+	if email == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until, ok := p.verifyBackoff[email]
+	return ok && now.Before(until)
+}
+
+func (p *proactiveCompactor) setVerifyBackoff(email string, now time.Time) {
+	email = normalizeEmail(email)
+	if email == "" {
+		return
+	}
+	delay := proactiveVerifyBackoffDelay()
+	if p.verifyBackoffFn != nil {
+		delay = p.verifyBackoffFn()
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.verifyBackoff == nil {
+		p.verifyBackoff = map[string]time.Time{}
+	}
+	p.verifyBackoff[email] = now.Add(delay)
+}
+
+func (p *proactiveCompactor) clearVerifyBackoff(email string) {
+	email = normalizeEmail(email)
+	if email == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.verifyBackoff, email)
+}
+
+func (p *proactiveCompactor) clearAllVerifyBackoff() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	clear(p.verifyBackoff)
+}
+
+func (p *proactiveCompactor) refreshPoolWatch() {
+	if p == nil || p.poolWatch == nil {
+		return
+	}
+	if p.poolWatch.Changed() {
+		p.clearAllVerifyBackoff()
+	}
+}
+
+func (p *proactiveCompactor) canStillSwapBeforeDrain(ctx context.Context, plan compactPlan) bool {
+	need := autoSwapNeed{Family: plan.family, Model: plan.label}
+	if p.reverifyBeforeSwap != nil {
+		return p.reverifyBeforeSwap(ctx, plan.email, need)
+	}
+	if p.swapPossible != nil {
+		return p.swapPossible(plan.email, need)
+	}
+	return true
+}
+
+func isCompactSlashCommand(text string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(text))
+	return trimmed == proactiveCompactCommand || strings.HasPrefix(trimmed, proactiveCompactCommand+" ")
+}
+
+func (p *proactiveCompactor) setInjectingCompact(active bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.injectingCompact = active
+	p.mu.Unlock()
+}
+
+func (p *proactiveCompactor) manualCompactCooldownDuration() time.Duration {
+	if p != nil && p.manualCompactCooldown > 0 {
+		return p.manualCompactCooldown
+	}
+	sec := max(p.cfg.MinDwellSeconds, 60)
+	if sec > 300 {
+		sec = 300
+	}
+	return time.Duration(sec) * time.Second
+}
+
+func (p *proactiveCompactor) primeManualLogCursor(logPath string) {
+	if p == nil || strings.TrimSpace(logPath) == "" {
+		return
+	}
+	size := logFileSize(logPath)
+	p.mu.Lock()
+	if p.manualLogPath != logPath {
+		p.manualLogPath = logPath
+		p.manualLogOffset = size
+		p.manualLogPartial = ""
+	}
+	p.mu.Unlock()
+}
+
+func (p *proactiveCompactor) advanceManualLogOffset(logPath string, newOffset int64) {
+	if p == nil || strings.TrimSpace(logPath) == "" {
+		return
+	}
+	p.mu.Lock()
+	if p.manualLogPath == "" || p.manualLogPath == logPath {
+		p.manualLogPath = logPath
+		if newOffset > p.manualLogOffset {
+			p.manualLogOffset = newOffset
+			p.manualLogPartial = ""
+		}
+	}
+	p.mu.Unlock()
+}
+
+// NoteManualCompact records a user-initiated /compact so proactiveCompactor
+// neither hijacks its checkpoint nor duplicates /compact right afterward.
+func (p *proactiveCompactor) NoteManualCompact(convID string, at time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.injectingCompact {
+		p.mu.Unlock()
+		return
+	}
+	p.mu.Unlock()
+
+	if at.IsZero() {
+		at = p.nowUTC()
+	}
+	baseline := 0
+	if p.checkpoints != nil && strings.TrimSpace(convID) != "" {
+		if cps, err := p.checkpoints(convID); err == nil {
+			baseline = len(cps)
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.injectingCompact {
+		return
+	}
+	p.manualCompactInFlight = true
+	p.manualCompactStartedAt = at
+	p.lastManualCompactAt = at
+	p.manualCompactBaseline = baseline
+	p.manualCompactConvID = convID
+}
+
+func (p *proactiveCompactor) observeManualCompact(sess *monitorSession) {
+	if p == nil || sess == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.injectingCompact {
+		p.mu.Unlock()
+		return
+	}
+	lastInputSeen := p.lastInputCompactAt
+	p.mu.Unlock()
+
+	detected := false
+	if sess.bridge != nil && sess.bridge.input != nil {
+		if ts := sess.bridge.input.lastManualCompactAt(); ts > lastInputSeen {
+			p.mu.Lock()
+			if ts > p.lastInputCompactAt {
+				p.lastInputCompactAt = ts
+				detected = true
+			}
+			p.mu.Unlock()
+		}
+	}
+	if strings.TrimSpace(sess.logPath) != "" {
+		p.mu.Lock()
+		if p.manualLogPath != sess.logPath {
+			p.manualLogPath = sess.logPath
+			p.manualLogOffset = 0
+			p.manualLogPartial = ""
+		}
+		off := p.manualLogOffset
+		partial := p.manualLogPartial
+		p.mu.Unlock()
+
+		chunk, nextOff := readLogChunkFrom(sess.logPath, off, 512*1024)
+		if nextOff < off {
+			off = nextOff
+			partial = ""
+		}
+		if len(chunk) > 0 {
+			text := partial + string(chunk)
+			lines := strings.Split(text, "\n")
+			if chunk[len(chunk)-1] != '\n' {
+				partial = lines[len(lines)-1]
+				lines = lines[:len(lines)-1]
+			} else {
+				partial = ""
+			}
+			for _, line := range lines {
+				if cmd, ok := extractHandleUserInputText(line); ok && isCompactSlashCommand(cmd) {
+					detected = true
+				}
+			}
+			p.mu.Lock()
+			if p.manualLogPath == sess.logPath && nextOff >= p.manualLogOffset {
+				p.manualLogOffset = nextOff
+				p.manualLogPartial = partial
+			}
+			p.mu.Unlock()
+		}
+	}
+	if detected {
+		convID := ""
+		if p.convID != nil {
+			convID = p.convID(sess)
+		}
+		p.NoteManualCompact(convID, p.nowUTC())
+	}
+}
+
+func (p *proactiveCompactor) isManualCompactBlocking(convID string, now time.Time) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	inFlight := p.manualCompactInFlight
+	startedAt := p.manualCompactStartedAt
+	lastAt := p.lastManualCompactAt
+	baseline := p.manualCompactBaseline
+	trackedConv := firstString(convID, p.manualCompactConvID)
+	deadline := p.checkpointDeadline
+	p.mu.Unlock()
+
+	if deadline <= 0 {
+		deadline = proactiveCompactCheckpointDeadline
+	}
+	if inFlight {
+		done := false
+		if now.Sub(startedAt) >= deadline {
+			done = true
+		} else if p.checkpoints != nil && trackedConv != "" {
+			if cps, err := p.checkpoints(trackedConv); err == nil {
+				if _, ok := newCheckpointSince(cps, baseline, startedAt); ok {
+					done = true
+				}
+			}
+		}
+		if !done {
+			return true
+		}
+		p.mu.Lock()
+		p.manualCompactInFlight = false
+		p.lastManualCompactAt = now
+		lastAt = now
+		p.mu.Unlock()
+	}
+	if !lastAt.IsZero() && now.Sub(lastAt) < p.manualCompactCooldownDuration() {
+		return true
+	}
+	return false
+}
+
+func (p *proactiveCompactor) wasAttempted(email string) bool {
+	return p.wasAttemptedFor(email, p.currentAttemptIdx())
+}
+
+func (p *proactiveCompactor) wasAttemptedFor(email string, attemptIdx int) bool {
+	email = normalizeEmail(email)
+	if email == "" {
+		return false
+	}
+	key := compactAttemptKey(email, attemptIdx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.attempted[key] || p.attempted[email]
 }
 
 func (p *proactiveCompactor) markAttempted(email string) {
+	p.markAttemptedFor(email, p.currentAttemptIdx())
+}
+
+func (p *proactiveCompactor) markAttemptedFor(email string, attemptIdx int) {
+	email = normalizeEmail(email)
+	if email == "" {
+		return
+	}
+	now := p.nowUTC()
+	key := compactAttemptKey(email, attemptIdx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.attempted == nil {
 		p.attempted = map[string]bool{}
 	}
-	p.attempted[email] = true
+	if p.lastAttemptAt == nil {
+		p.lastAttemptAt = map[string]time.Time{}
+	}
+	if p.turnsSinceAttempt == nil {
+		p.turnsSinceAttempt = map[string]int{}
+	}
+	p.attempted[key] = true
+	p.lastAttemptAt[email] = now
+	p.turnsSinceAttempt[email] = 0
+	delete(p.verifyBackoff, email)
 }
 
-func (p *proactiveCompactor) recordPreemption(email string) {
+func (p *proactiveCompactor) recordPreemptionFor(email string, attemptIdx int) {
+	email = normalizeEmail(email)
+	if email == "" {
+		return
+	}
+	now := p.nowUTC()
+	key := compactAttemptKey(email, attemptIdx)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.preemptions == nil {
 		p.preemptions = map[string]int{}
 	}
-	p.preemptions[email]++
+	p.preemptions[key]++
 	limit := p.maxPreemptions
 	if limit <= 0 {
 		limit = defaultProactiveMaxPreemptions
 	}
-	if p.preemptions[email] > limit {
+	if p.preemptions[key] > limit {
 		if p.attempted == nil {
 			p.attempted = map[string]bool{}
 		}
-		p.attempted[email] = true
+		if p.lastAttemptAt == nil {
+			p.lastAttemptAt = map[string]time.Time{}
+		}
+		if p.turnsSinceAttempt == nil {
+			p.turnsSinceAttempt = map[string]int{}
+		}
+		p.attempted[key] = true
+		p.lastAttemptAt[email] = now
+		p.turnsSinceAttempt[email] = 0
 	}
 }
 

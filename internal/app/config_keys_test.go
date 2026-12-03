@@ -55,14 +55,18 @@ func TestSetConfigValueKeepsEveryKey(t *testing.T) {
 		{"auto_swap.min_dwell_seconds", "300", func(s AppSettings) any { return s.AutoSwap.MinDwellSeconds }, 300, "299", "value must be between 300 and 86400"},
 		{"auto_swap.max_swaps_per_hour", "4", func(s AppSettings) any { return s.AutoSwap.MaxSwapsPerHour }, 4, "5", "value must be between 1 and 4"},
 		{"auto_swap.max_swaps_per_day", "12", func(s AppSettings) any { return s.AutoSwap.MaxSwapsPerDay }, 12, "13", "value must be between 1 and 12"},
-		{"auto_swap.pace_jitter_min_ms", "0", func(s AppSettings) any { return s.AutoSwap.PaceJitterMinMs }, 0, "30001", "value must be between 0 and 30000"},
-		{"auto_swap.pace_jitter_max_ms", "60000", func(s AppSettings) any { return s.AutoSwap.PaceJitterMaxMs }, 60000, "60001", "value must be between 0 and 60000"},
+		{"auto_swap.pace_jitter_min_ms", "3000", func(s AppSettings) any { return s.AutoSwap.PaceJitterMinMs }, 3000, "2999", "value must be between 3000 and 30000"},
+		{"auto_swap.pace_jitter_max_ms", "60000", func(s AppSettings) any { return s.AutoSwap.PaceJitterMaxMs }, 60000, "60001", "value must be between 3000 and 60000"},
 		{"auto_swap.prefer_paid_tiers", "false", func(s AppSettings) any { return s.AutoSwap.PreferPaidTiers }, false, "x", "value must be true or false"},
 		{"auto_swap.exclude_free_tier", "true", func(s AppSettings) any { return s.AutoSwap.ExcludeFreeTier }, true, "x", "value must be true or false"},
 		{"auto_swap.handoff_max_bytes", "4096", func(s AppSettings) any { return s.AutoSwap.HandoffMaxBytes }, 4096, "4095", "value must be between 4096 and 65536"},
 		{"auto_swap.max_wait_seconds", "28800", func(s AppSettings) any { return s.AutoSwap.MaxWaitSeconds }, 28800, "28801", "value must be between 300 and 28800"},
 		{"auto_swap.model_policy", "same-model-only", func(s AppSettings) any { return s.AutoSwap.ModelPolicy }, "same-model-only", "x", "auto_swap.model_policy must be ask, same-model-only, or allow-fallback"},
 		{"auto_swap.model_prompt_timeout_seconds", "120", func(s AppSettings) any { return s.AutoSwap.ModelPromptTimeoutSeconds }, 120, "9", "value must be between 10 and 600"},
+		{"auto_swap.boot_gate_enabled", "false", func(s AppSettings) any { return s.AutoSwap.BootGateEnabledOrDefault() }, false, "x", "value must be true or false"},
+		{"auto_swap.boot_gate_min_gap_ms", "0", func(s AppSettings) any { return s.AutoSwap.BootGateMinGapMs }, 0, "15001", "value must be between 0 and 15000"},
+		{"auto_swap.boot_gate_hold_cap_ms", "12000", func(s AppSettings) any { return s.AutoSwap.BootGateHoldCapMs }, 12000, "1999", "value must be between 2000 and 30000"},
+		{"auto_swap.swarm_drain_deadline_seconds", "180", func(s AppSettings) any { return s.AutoSwap.SwarmDrainDeadlineSeconds }, 180, "14", "value must be between 15 and 600"},
 	}
 	if len(configSetters) != len(cases) {
 		t.Fatalf("configSetters has %d keys, test covers %d", len(configSetters), len(cases))

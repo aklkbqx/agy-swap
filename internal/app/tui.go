@@ -708,6 +708,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				activity.markRead(value.now)
 				a.renderTUI(state, outFile)
 				armFrame()
+				if !refreshCoord.busy() && !switching && !a.demo && a.quota != nil {
+					if due := state.passiveLimitRefreshEmails(value.now, tried, a.quota.BackoffUntil, tuiPassiveLimitRefreshGap); len(due) > 0 {
+						for _, email := range due {
+							tried[email] = value.now
+						}
+						startRefreshFor(due, false, true, false)
+					}
+				}
 				continue
 			}
 			if refreshCoord.busy() || switching || a.demo || a.quota == nil || !value.busy {

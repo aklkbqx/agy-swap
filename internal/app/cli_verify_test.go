@@ -77,6 +77,9 @@ func TestVerifyChecksAnAccountWithoutARecord(t *testing.T) {
 	if code := f.run("", "verify", "ok@example.invalid"); code != 0 || !strings.Contains(f.out.String(), "no verification needed") {
 		t.Fatalf("code=%d out=%s err=%s", code, f.out, f.errOut)
 	}
+	if !StatFingerprint(f.a.paths.PoolWakePath()).Exists {
+		t.Fatal("expected verify success to emit .pool-wake stamp")
+	}
 	g := newCLIFixture(t, "v@example.invalid")
 	g.withCloud(t, true)
 	var opened string

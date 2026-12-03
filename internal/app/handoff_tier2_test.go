@@ -258,8 +258,8 @@ func TestHandoffTier2CheckpointResetSecondSeedAndNoCrossRepoLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resSeed2.StepCount != 0 || resSeed2.ActiveStepCount != 0 || resSeed2.ActiveWork {
-		t.Fatalf("second seedCheckpoint leaked stale steps/active state: steps=%d active=%d activeWork=%v", resSeed2.StepCount, resSeed2.ActiveStepCount, resSeed2.ActiveWork)
+	if resSeed2.StepCount != 0 || resSeed2.ActiveStepCount != 0 || !resSeed2.ActiveWork {
+		t.Fatalf("second seedCheckpoint unexpected state: steps=%d active=%d activeWork=%v (want 0, 0, true under v3.0 post-compact non-stall)", resSeed2.StepCount, resSeed2.ActiveStepCount, resSeed2.ActiveWork)
 	}
 	if !strings.Contains(resSeed2.Markdown, "Fresh CP2 work") {
 		t.Fatalf("missing second seedCheckpoint content:\n%s", resSeed2.Markdown)

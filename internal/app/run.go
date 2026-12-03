@@ -33,11 +33,19 @@ var (
 		}
 	}
 
-	autoSwapPollInterval = 100 * time.Millisecond
-	autoSwapSettleDelay  = 100 * time.Millisecond
-	autoSwapFlushGrace   = 350 * time.Millisecond
-	autoSwapDrainHardCap = 2 * time.Second
+	autoSwapPollInterval      = 100 * time.Millisecond
+	autoSwapSettleDelay       = 100 * time.Millisecond
+	autoSwapFlushGrace        = 350 * time.Millisecond
+	autoSwapDrainHardCap      = 2 * time.Second
+	autoSwapSwarmDrainHardCap = 5 * time.Second
 )
+
+func effectiveAutoSwapDrainHardCap(hasSwarm bool) time.Duration {
+	if hasSwarm && autoSwapSwarmDrainHardCap > autoSwapDrainHardCap {
+		return autoSwapSwarmDrainHardCap
+	}
+	return autoSwapDrainHardCap
+}
 
 type runChildOutcome struct {
 	Trigger              string        // string(Class); "" when the child exited on its own
@@ -55,6 +63,8 @@ type runChildOutcome struct {
 	FatalLine            string        // raw fatal halt line (TOS_VIOLATION / VALIDATION_REQUIRED)
 	FatalPersisted       bool          // true once circuit_open or verify_required was persisted
 	FirstTurnCompleted   bool          // true once a resumed child completed a turn cleanly
+	CompletedTurns       int           // number of clean completed turns observed on this attempt
+	ObservedUserInputs   []string      // real HandleUserInput user texts captured during this attempt
 	ResumeFallback       bool          // true when post-resume fatal error triggered 1-shot clean fallback
 	ResumeFallbackReason string        // human-readable reason for 1-shot clean fallback
 	WaitErr              error
@@ -120,8 +130,11 @@ func (a *Application) prepareRunAccount(ctx context.Context, target string, sett
 	return nil
 }
 
+const liveAttemptLogPruneAge = 10 * time.Minute
+
 // pruneOldCLISwapLogs removes stale dead-process cli-swap-*.log files older
-// than maxAge or exceeding keep, never touching logs owned by live PIDs.
+// than maxAge or exceeding keep, and prunes older attempts (>10m) for live
+// supervisor PIDs while always retaining the latest 2 attempts per live PID.
 func pruneOldCLISwapLogs(logDir string, keep int, maxAge time.Duration) {
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
@@ -132,7 +145,13 @@ func pruneOldCLISwapLogs(logDir string, keep int, maxAge time.Duration) {
 		path    string
 		modTime time.Time
 	}
+	type liveAttemptLog struct {
+		path    string
+		attempt int
+		modTime time.Time
+	}
 	var dead []deadLog
+	liveByPID := make(map[int][]liveAttemptLog)
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -141,27 +160,111 @@ func pruneOldCLISwapLogs(logDir string, keep int, maxAge time.Duration) {
 		if !strings.HasPrefix(name, "cli-swap-") || !strings.HasSuffix(name, ".log") {
 			continue
 		}
-		if m := cliSwapLogAttemptRE.FindStringSubmatch(name); len(m) == 3 {
-			if pid, convErr := strconv.Atoi(m[1]); convErr == nil && pid > 0 && isProcessAlive(pid) {
-				continue
-			}
-		}
 		info, infoErr := entry.Info()
 		if infoErr != nil {
 			continue
 		}
 		fullPath := filepath.Join(logDir, name)
+		if m := cliSwapLogAttemptRE.FindStringSubmatch(name); len(m) == 3 {
+			pid, err1 := strconv.Atoi(m[1])
+			attempt, err2 := strconv.Atoi(m[2])
+			if err1 == nil && err2 == nil && pid > 0 && isProcessAlive(pid) {
+				liveByPID[pid] = append(liveByPID[pid], liveAttemptLog{
+					path:    fullPath,
+					attempt: attempt,
+					modTime: info.ModTime(),
+				})
+				continue
+			}
+		}
 		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
 			_ = os.Remove(fullPath)
 			continue
 		}
 		dead = append(dead, deadLog{path: fullPath, modTime: info.ModTime()})
 	}
+	for _, logs := range liveByPID {
+		if len(logs) <= 2 {
+			continue
+		}
+		sort.Slice(logs, func(i, j int) bool {
+			if logs[i].attempt != logs[j].attempt {
+				return logs[i].attempt > logs[j].attempt
+			}
+			return logs[i].modTime.After(logs[j].modTime)
+		})
+		for _, old := range logs[2:] {
+			if now.Sub(old.modTime) > liveAttemptLogPruneAge {
+				_ = os.Remove(old.path)
+			}
+		}
+	}
 	if keep >= 0 && len(dead) > keep {
 		sort.Slice(dead, func(i, j int) bool { return dead[i].modTime.After(dead[j].modTime) })
 		for _, old := range dead[keep:] {
 			_ = os.Remove(old.path)
 		}
+	}
+}
+
+// pruneSupervisorAttemptLogs retains only the latest keep attempt logs owned by
+// supPID in logDir (never removing keepPath if non-empty).
+func pruneSupervisorAttemptLogs(logDir string, supPID, keep int, keepPath string) {
+	if strings.TrimSpace(logDir) == "" || supPID <= 0 || keep <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(logDir)
+	if err != nil {
+		return
+	}
+	type attemptLog struct {
+		path    string
+		attempt int
+		modTime time.Time
+	}
+	var owned []attemptLog
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		m := cliSwapLogAttemptRE.FindStringSubmatch(name)
+		if len(m) != 3 {
+			continue
+		}
+		pid, err1 := strconv.Atoi(m[1])
+		attempt, err2 := strconv.Atoi(m[2])
+		if err1 != nil || err2 != nil || pid != supPID {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		owned = append(owned, attemptLog{
+			path:    filepath.Join(logDir, name),
+			attempt: attempt,
+			modTime: info.ModTime(),
+		})
+	}
+	if len(owned) <= keep {
+		return
+	}
+	sort.Slice(owned, func(i, j int) bool {
+		if owned[i].attempt != owned[j].attempt {
+			return owned[i].attempt > owned[j].attempt
+		}
+		return owned[i].modTime.After(owned[j].modTime)
+	})
+	cleanKeep := ""
+	if keepPath != "" {
+		cleanKeep = filepath.Clean(keepPath)
+	}
+	for _, old := range owned[keep:] {
+		if cleanKeep != "" && filepath.Clean(old.path) == cleanKeep {
+			continue
+		}
+		_ = os.Remove(old.path)
 	}
 }
 
@@ -303,6 +406,7 @@ func (a *Application) attachChildPipeDrainHooks(
 	cmd *exec.Cmd,
 	handle *managedChildHandle,
 	trig *childTrigger,
+	hasSwarm bool,
 ) func() {
 	var drainWg sync.WaitGroup
 	var drainOnce sync.Once
@@ -313,7 +417,7 @@ func (a *Application) attachChildPipeDrainHooks(
 			drainWg.Add(1)
 			go func() {
 				defer drainWg.Done()
-				a.escalateChildDrain(ctx, drainStop, cmd, handle, l.SessionLogPath, logFileSize(l.SessionLogPath))
+				a.escalateChildDrainWithCap(ctx, drainStop, cmd, handle, l.SessionLogPath, logFileSize(l.SessionLogPath), effectiveAutoSwapDrainHardCap(hasSwarm))
 			}()
 		})
 	}
@@ -325,10 +429,31 @@ func (a *Application) attachChildPipeDrainHooks(
 	trig.onResumeFallback = func(string) {
 		triggerDrain()
 	}
+	trig.onTrigger = func() {
+		triggerDrain()
+	}
 	return func() {
 		close(drainStop)
 		drainWg.Wait()
 	}
+}
+
+// lockedWriter serializes concurrent Write calls to an underlying io.Writer and
+// intentionally omits io.ReaderFrom so os/exec uses serialized Write calls
+// instead of unsynchronized bytes.(*Buffer).ReadFrom when cmd.Stderr shares a
+// non-file writer with background watchers.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	if l == nil || l.w == nil {
+		return len(p), nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunch, opts managedRunOpts) runChildOutcome {
@@ -341,6 +466,12 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 		return cmd
 	}
 	interactiveTTY := a.stdinTTY && a.stdoutTTY
+	errOut := a.Err
+	if errOut != nil {
+		if _, isFile := errOut.(*os.File); !isFile {
+			errOut = &lockedWriter{w: errOut}
+		}
+	}
 	cmd, bridge, handle, onPTY := a.startManagedPTY(l, build)
 	if !onPTY {
 		cmd = build()
@@ -356,21 +487,24 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	var outPipe, errPipe io.ReadCloser
 	if !onPTY {
 		outPipe, errPipe = a.wireChildStdio(cmd, watchQuota, interactiveTTY)
+		if errPipe == nil {
+			cmd.Stderr = errOut
+		}
 		if err := cmd.Start(); err != nil {
 			return runChildOutcome{WaitErr: err}
 		}
 		handle.attachStarted(cmd)
 	}
-	stopPipeDrain := a.attachChildPipeDrainHooks(ctx, l, cmd, handle, trig)
+	stopPipeDrain := a.attachChildPipeDrainHooks(ctx, l, cmd, handle, trig, opts.HasSwarm)
 
 	retried := newRetriedErrorGate()
 	if outPipe != nil {
 		wg.Add(1)
-		go teeScanChild(&wg, outPipe, a.Out, retried, trig)
+		go teeScanChildStream(&wg, outPipe, a.Out, retried, trig, false)
 	}
 	if errPipe != nil {
 		wg.Add(1)
-		go teeScanChild(&wg, errPipe, a.Err, retried, trig)
+		go teeScanChildStream(&wg, errPipe, errOut, retried, trig, true)
 	}
 
 	waitCh := make(chan error, 1)
@@ -385,13 +519,13 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	monitorCtx, cancelMonitor := context.WithCancel(ctx)
 	defer cancelMonitor()
 	watchLog := interactiveTTY || strings.TrimSpace(l.SessionLogPath) != ""
-	logStop, logDone, monitorDone := a.startManagedWatchers(ctx, monitorCtx, l, cmd, handle, bridge, model, trig, watchQuota, watchLog, onPTY)
+	logStop, logDone, monitorDone := a.startManagedWatchersWithOpts(ctx, monitorCtx, l, opts, cmd, handle, bridge, model, trig, errOut, watchQuota, watchLog, onPTY)
 
 	var waitErr error
 	select {
 	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		waitErr = drainManagedChild(cmd, handle, waitCh, autoSwapDrainHardCap)
+		waitErr = drainManagedChild(cmd, handle, waitCh, effectiveAutoSwapDrainHardCap(opts.HasSwarm))
 	}
 	if logStop != nil {
 		close(logStop)
@@ -421,7 +555,13 @@ func readLogChunkFrom(logPath string, offset int64, maxBytes int64) ([]byte, int
 	}
 	defer func() { _ = f.Close() }()
 	info, statErr := f.Stat()
-	if statErr != nil || info.Size() <= offset {
+	if statErr != nil {
+		return nil, offset
+	}
+	if info.Size() < offset {
+		offset = 0
+	}
+	if info.Size() <= offset {
 		return nil, offset
 	}
 	if _, seekErr := f.Seek(offset, io.SeekStart); seekErr != nil {
@@ -432,6 +572,36 @@ func readLogChunkFrom(logPath string, offset int64, maxBytes int64) ([]byte, int
 		return nil, offset
 	}
 	return chunk, offset + int64(len(chunk))
+}
+
+func (a *Application) newReactiveStateWatch() *MultiFileWatch {
+	if a == nil {
+		return nil
+	}
+	paths := make([]string, 0, 5)
+	if p := strings.TrimSpace(a.paths.Accounts); p != "" {
+		paths = append(paths, p)
+	}
+	if a.store != nil {
+		if p := strings.TrimSpace(a.store.QuotaCachePath()); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	if p := strings.TrimSpace(a.paths.RuntimeState); p != "" {
+		paths = append(paths, p)
+	}
+	if p := strings.TrimSpace(a.paths.Settings); p != "" {
+		paths = append(paths, p)
+	}
+	if p := a.paths.PoolWakePath(); p != "" {
+		paths = append(paths, p)
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	w := NewMultiFileWatch(paths...)
+	w.Changed() // prime baseline fingerprints
+	return w
 }
 
 func hasChildFlushMarker(text string) bool {
@@ -446,7 +616,22 @@ func (a *Application) escalateChildDrain(
 	logPath string,
 	offset int64,
 ) {
-	hardTimer := time.NewTimer(autoSwapDrainHardCap)
+	a.escalateChildDrainWithCap(ctx, stopCh, cmd, handle, logPath, offset, autoSwapDrainHardCap)
+}
+
+func (a *Application) escalateChildDrainWithCap(
+	ctx context.Context,
+	stopCh <-chan struct{},
+	cmd *exec.Cmd,
+	handle *managedChildHandle,
+	logPath string,
+	offset int64,
+	hardCap time.Duration,
+) {
+	if hardCap <= 0 {
+		hardCap = autoSwapDrainHardCap
+	}
+	hardTimer := time.NewTimer(hardCap)
 	defer hardTimer.Stop()
 	pollTicker := time.NewTicker(50 * time.Millisecond)
 	defer pollTicker.Stop()
@@ -495,7 +680,7 @@ func (a *Application) escalateChildDrain(
 	}
 }
 
-func (a *Application) watchChildLogFile(
+func (a *Application) watchChildLogFileWithOpts(
 	ctx context.Context,
 	stopCh <-chan struct{},
 	cmd *exec.Cmd,
@@ -506,7 +691,9 @@ func (a *Application) watchChildLogFile(
 	expectedEmail string,
 	model *sessionModel,
 	trig *childTrigger,
+	errOut io.Writer,
 	assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision,
+	opts managedRunOpts,
 ) {
 	ticker := time.NewTicker(autoSwapPollInterval)
 	defer ticker.Stop()
@@ -523,10 +710,34 @@ func (a *Application) watchChildLogFile(
 
 	offset := initialOffset
 	var partial string
-	var st childLogWatchState
+	st := childLogWatchState{
+		onAuthReady:     opts.OnAuthReady,
+		onCompletedTurn: opts.OnCompletedTurn,
+	}
 	retried := newRetriedErrorGate()
-	swarmPaused := newSwarmWorkerQuotaTracker()
+	swarmPaused := opts.SwarmTracker
+	if swarmPaused == nil {
+		swarmPaused = newSwarmWorkerQuotaTracker()
+	}
 	guardCache := newReactiveGuardCache()
+	if errOut == nil {
+		errOut = a.Err
+	}
+	notifier := newReactiveBlockedNotifier(errOut, a.color, opts.RawTTY)
+	stateWatch := a.newReactiveStateWatch()
+
+	drainChild := func() {
+		timer := time.NewTimer(autoSwapSettleDelay)
+		select {
+		case <-stopCh:
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+		hasSwarm := opts.HasSwarm || swarmPaused.PausedWorkers() > 0 || (st.observedConvID != "" && hasSwarmOrSubagents(a.paths.Home, st.observedConvID))
+		handle.signalGraceful(cmd)
+		a.escalateChildDrainWithCap(ctx, stopCh, cmd, handle, logPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
+	}
 
 	for {
 		select {
@@ -536,32 +747,57 @@ func (a *Application) watchChildLogFile(
 			return
 		case <-ticker.C:
 			chunk, nextOffset := readLogChunkFrom(logPath, offset, 2*1024*1024)
-			if len(chunk) == 0 {
-				continue
-			}
-			offset = nextOffset
-			text := partial + string(chunk)
-			lines := strings.Split(text, "\n")
-			if !bytes.HasSuffix(chunk, []byte("\n")) {
-				partial = lines[len(lines)-1]
-				lines = lines[:len(lines)-1]
-			} else {
+			if nextOffset < offset {
+				offset = nextOffset
 				partial = ""
 			}
-			for _, line := range lines {
-				if !a.handleChildLogLine(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, assessRecover) {
-					continue
+			if len(chunk) > 0 {
+				offset = nextOffset
+				text := partial + string(chunk)
+				lines := strings.Split(text, "\n")
+				if !bytes.HasSuffix(chunk, []byte("\n")) {
+					partial = lines[len(lines)-1]
+					lines = lines[:len(lines)-1]
+				} else {
+					partial = ""
 				}
-				timer := time.NewTimer(autoSwapSettleDelay)
-				select {
-				case <-stopCh:
-				case <-ctx.Done():
-				case <-timer.C:
+				for _, line := range lines {
+					if !a.handleChildLogLineWithNotifier(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, notifier, assessRecover) {
+						continue
+					}
+					drainChild()
+					return
 				}
-				timer.Stop()
-				handle.signalGraceful(cmd)
-				a.escalateChildDrain(ctx, stopCh, cmd, handle, logPath, offset)
-				return
+			}
+			// Re-evaluate a previously blocked reactive trigger periodically
+			// (every reactiveGuardReevalInterval) or immediately when disk
+			// state (accounts, quota cache, or runtime state) changes.
+			if assessRecover != nil && trig.isBlocked() {
+				if blocked, ok := trig.blockedSnapshot(); ok {
+					now := time.Now()
+					filesChanged := stateWatch != nil && stateWatch.Changed()
+					interval := reactiveGuardReevalInterval
+					if interval <= 0 {
+						interval = reactiveGuardNegativeCooldown
+					}
+					if filesChanged || now.Sub(blocked.at) >= interval {
+						key := reactiveGuardKey{
+							class:  blocked.info.Class,
+							family: blocked.family,
+							model:  firstString(blocked.label, blocked.info.Model),
+						}
+						guardCache.clear(key)
+						if admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, blocked.info, blocked.label, blocked.family, now) {
+							trig.set(blocked.info, blocked.label, blocked.family)
+							drainChild()
+							return
+						}
+					}
+				}
+			} else if stateWatch != nil {
+				// Keep baseline fingerprints fresh while unblocked so an
+				// unrelated older write does not look like a post-block change.
+				stateWatch.Changed()
 			}
 		}
 	}

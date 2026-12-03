@@ -735,3 +735,50 @@ func TestHorizonV7ShortDesktop80x24ShowsBothWeeklyAnd5h(t *testing.T) {
 	}
 	assertNoBoldBoxDrawingGlyphs(t, "short desktop 80x24", lines)
 }
+
+func TestHorizonV7SinglePoolGeminiOnlyAndDisabledCatalogHint(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("COLORTERM", "truecolor")
+
+	accounts := NewAccounts()
+	acc := namedPoolAccount("Tase 05",
+		poolGroup("gemini", "Gemini models",
+			poolBucket("weekly", 0.73, (6*24+3)*time.Hour)))
+	acc["email"] = "tase05@studio.dev"
+	acc["plan"] = "Pro"
+	seedModelCatalog(acc,
+		[]string{"gemini-3-flash"},
+		[]string{"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-carbon", "gemini-4-neon"},
+		poolNow)
+	accounts.Set("tase05@studio.dev", acc)
+
+	a := &Application{
+		Version:     "3.0.0",
+		p:           makePalette(true),
+		color:       true,
+		renderClock: func() time.Time { return poolNow },
+	}
+	state := newTUIState(accounts, "")
+	state.selectedEmail = "tase05@studio.dev"
+
+	for _, sz := range [][2]int{{110, 34}, {80, 24}} {
+		lines := a.tuiLines(state, sz[0]-2, sz[1])
+		for i, row := range lines {
+			if got := visibleWidth(row); got != sz[0] {
+				t.Fatalf("%dx%d row %d width = %d, want %d (%q)", sz[0], sz[1], i, got, sz[0], row)
+			}
+		}
+		plain := stripEscapes(strings.Join(lines, "\n"))
+		if !strings.Contains(plain, "gem only") {
+			t.Fatalf("%dx%d ledger must label single-pool Gemini account as 'gem only':\n%s", sz[0], sz[1], plain)
+		}
+		if !strings.Contains(plain, "no opus-5-5") {
+			t.Fatalf("%dx%d telemetry bay missing disabled-model catalog hint:\n%s", sz[0], sz[1], plain)
+		}
+	}
+
+	cli := accountStatus(acc, palette{}, poolNow)
+	if !strings.Contains(cli, "no opus-5-5, sonnet-5-5, carbon, neon") {
+		t.Fatalf("CLI accountStatus missing disabled-model hint: %q", cli)
+	}
+}

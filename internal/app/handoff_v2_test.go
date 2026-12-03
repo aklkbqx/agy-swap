@@ -190,17 +190,64 @@ func TestHandoffV2PrefersFullTranscriptAndPreservesAllCriticalSections(t *testin
 
 func TestHandoffV2ExtractConversationIDFromProcessLog(t *testing.T) {
 	dir := t.TempDir()
+
+	// Coordinator user-message dispatch must take strict priority over later
+	// subagent / swarm-worker stream exit lines in the same process log.
 	logPath := filepath.Join(dir, "cli-swap-123-0-1.log")
 	content := strings.Join([]string{
-		"I1128 19:50:00.000000 1 server.go:1901] Sending user message to conversation 11111111-1111-1111-1111-111111111111 (items=1)",
-		"I1128 19:57:05.000000 1 server.go:1351] Stream goroutine exited for 22222222-2222-2222-2222-222222222222, sending completion signal",
+		"I1128 19:50:00.000000 1 conversation_manager.go:1081] Forwarding user message to conversation 11111111-1111-1111-1111-111111111111 (items=1, media=0)",
+		"I1128 19:50:00.000010 1 server.go:1887] Sending user message to conversation 11111111-1111-1111-1111-111111111111 (items=1, media=0)",
+		"I1128 19:55:01.000000 6178 server.go:1337] Stream goroutine exited for 22222222-2222-2222-2222-222222222222, sending completion signal",
+		"I1128 19:56:02.000000 7062 server.go:1337] Stream completed for 33333333-3333-3333-3333-333333333333",
+		"I1128 19:57:05.000000 8410 server.go:1337] Stream goroutine exited for 44444444-4444-4444-4444-444444444444, sending completion signal",
 	}, "\n") + "\n"
 	if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := extractConversationIDFromLog(logPath); got != "22222222-2222-2222-2222-222222222222" {
-		t.Fatalf("extractConversationIDFromLog = %q, want 22222222-2222-2222-2222-222222222222", got)
+	if got := extractConversationIDFromLog(logPath); got != "11111111-1111-1111-1111-111111111111" {
+		t.Fatalf("extractConversationIDFromLog = %q, want coordinator 11111111-1111-1111-1111-111111111111", got)
 	}
+
+	// A newer coordinator user-message dispatch (e.g. /new) updates the result
+	// while still ignoring trailing subagent stream exits.
+	multiUserLog := filepath.Join(dir, "cli-swap-123-0-2.log")
+	multiContent := strings.Join([]string{
+		"I1128 19:50:00.000000 1 server.go:1887] Sending user message to conversation 11111111-1111-1111-1111-111111111111 (items=1)",
+		"I1128 19:52:00.000000 1 conversation_manager.go:1081] Forwarding user message to conversation 55555555-5555-5555-5555-555555555555 (items=1)",
+		"I1128 19:57:05.000000 9 server.go:1337] Stream goroutine exited for 66666666-6666-6666-6666-666666666666, sending completion signal",
+	}, "\n") + "\n"
+	if err := os.WriteFile(multiUserLog, []byte(multiContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractConversationIDFromLog(multiUserLog); got != "55555555-5555-5555-5555-555555555555" {
+		t.Fatalf("extractConversationIDFromLog(multi-user) = %q, want 55555555-5555-5555-5555-555555555555", got)
+	}
+
+	// Stream-only logs (no user-message lines) still fall back to stream-exit IDs.
+	streamOnlyLog := filepath.Join(dir, "cli-swap-123-0-3.log")
+	if err := os.WriteFile(streamOnlyLog, []byte("I1128 19:57:05.000000 1 server.go:1351] Stream goroutine exited for 22222222-2222-2222-2222-222222222222, sending completion signal\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractConversationIDFromLog(streamOnlyLog); got != "22222222-2222-2222-2222-222222222222" {
+		t.Fatalf("extractConversationIDFromLog(stream-only) = %q, want 22222222-2222-2222-2222-222222222222", got)
+	}
+
+	// When a stream-only log tail only contains a known subagent/worker ID,
+	// sessionConversationID resolves back to the coordinator ID.
+	home := t.TempDir()
+	coordID := "aaaaaaaa-1111-2222-3333-444444444444"
+	childID := "22222222-2222-2222-2222-222222222222"
+	subDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", coordID, ".system_generated", "subagents")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, childID+".json"), []byte(`{"conversationId":"`+childID+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionConversationID(streamOnlyLog, []string{"--resume", coordID}, home, dir); got != coordID {
+		t.Fatalf("sessionConversationID(stream-only child) = %q, want coordinator %q", got, coordID)
+	}
+
 	if got := extractConversationIDFromLog(filepath.Join(dir, "missing.log")); got != "" {
 		t.Fatalf("missing log should return empty convID, got %q", got)
 	}

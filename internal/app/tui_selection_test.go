@@ -10,8 +10,12 @@ import (
 func selectionState() (*Application, *tuiState) {
 	a := rowsApp()
 	state := rowsState(map[string]Account{
-		"alpha@example.invalid": namedPoolAccount("Alpha User", poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.9, 100*time.Hour))),
-		"beta@example.invalid":  namedPoolAccount("Beta User", poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.5, 100*time.Hour))),
+		"alpha@example.invalid": namedPoolAccount("Alpha User",
+			poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.9, 100*time.Hour)),
+			poolGroup("third_party", "Claude and GPT models", poolBucket("weekly", 1.0, 100*time.Hour))),
+		"beta@example.invalid": namedPoolAccount("Beta User",
+			poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.5, 100*time.Hour)),
+			poolGroup("third_party", "Claude and GPT models", poolBucket("weekly", 1.0, 100*time.Hour))),
 	}, "alpha@example.invalid", "beta@example.invalid")
 	state.selectedEmail = "beta@example.invalid"
 	return a, state

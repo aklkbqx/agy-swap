@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -485,5 +487,271 @@ func TestModelMismatchPromptWaitAndRefreshFlows(t *testing.T) {
 	}
 	if ch, ok := parseModelMismatchInput("r", sum, false); !ok || ch.Action != "refresh" {
 		t.Fatalf("parse 'r' = (%+v, %v)", ch, ok)
+	}
+}
+
+func TestTryRestoreLastSwapRespectsManualSwitchAndPersistsUnsavedRestore(t *testing.T) {
+	t.Setenv("AGY_SWAP_SESSION_STORE", "file")
+	origSleep := autoSwapPaceSleep
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	defer func() { autoSwapPaceSleep = origSleep }()
+
+	ctx := context.Background()
+
+	t.Run("does not yank manual switch back to older LastSwapEmail", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		accs := NewAccounts()
+
+		tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 0, now)
+		seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tase10@example.invalid", tase10)
+
+		older := seedFamilyQuotaAccount("older@example.invalid", "g1-ultra-tier", "Google AI Ultra", 60, 60, now)
+		seedModelCatalog(older, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("older@example.invalid", older)
+
+		better := seedFamilyQuotaAccount("better@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now)
+		seedModelCatalog(better, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("better@example.invalid", better)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.MinDwellSeconds = 60
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		// User manually switched to tase10 after an older auto-swap to older@.
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-20 * time.Minute)),
+			LastSwapEmail: "older@example.invalid",
+		})
+		_ = a.credentials.ApplyWithoutReload(ctx, getString(tase10, "token_data"), "tase10@example.invalid")
+
+		out := a.resolveOrAttemptAutoSwapFor(ctx, "tase10@example.invalid", "", autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}, now)
+		if !out.Swapped || out.Adopted || out.TargetEmail != "better@example.invalid" {
+			t.Fatalf("expected normal ranked swap to better@ (not restore to older@), got %+v", out)
+		}
+		if st := a.loadAutoSwapState(); st.LastSwapEmail != "better@example.invalid" {
+			t.Fatalf("runtime-state LastSwapEmail = %q, want better@example.invalid", st.LastSwapEmail)
+		}
+	})
+
+	t.Run("unsaved-disk restore preserves LastSwapAt without burning SwapTimestamps", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		accs := NewAccounts()
+
+		tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 0, now)
+		seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tase10@example.invalid", tase10)
+
+		restored := seedFamilyQuotaAccount("restored@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+		seedModelCatalog(restored, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("restored@example.invalid", restored)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		oldStamp := isoTime(now.Add(-30 * time.Minute))
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:     oldStamp,
+			LastSwapEmail:  "restored@example.invalid",
+			SwapTimestamps: []string{oldStamp},
+		})
+		unsavedRaw := sampleRawDiskTokenWithRefresh("at-unsaved", "rt-unsaved", now.Add(time.Hour))
+		if err := os.MkdirAll(filepath.Dir(a.paths.OAuthToken), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.paths.OAuthToken, unsavedRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = atomicWriteJSON(a.paths.GoogleAccounts, map[string]any{"active": "unsaved@example.invalid", "old": []any{}})
+
+		out := a.resolveOrAttemptAutoSwapFor(ctx, "tase10@example.invalid", "", autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}, now)
+		if !out.Swapped || !out.Adopted || out.TargetEmail != "restored@example.invalid" {
+			t.Fatalf("expected restore to restored@, got %+v", out)
+		}
+		st := a.loadAutoSwapState()
+		if st.LastSwapAt != oldStamp || st.LastSwapEmail != "restored@example.invalid" || st.LastSwapFamily != "gemini" {
+			t.Fatalf("restore must preserve existing LastSwapAt (%s) while updating email/family, got %+v", oldStamp, st)
+		}
+		if len(st.SwapTimestamps) != 1 {
+			t.Fatalf("restore must not append SwapTimestamps: %+v", st.SwapTimestamps)
+		}
+	})
+}
+
+func TestResolveAutoSwapPreservesUnadoptedDiskFallback(t *testing.T) {
+	t.Setenv("AGY_SWAP_SESSION_STORE", "file")
+	origSleep := autoSwapPaceSleep
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	defer func() { autoSwapPaceSleep = origSleep }()
+
+	ctx := context.Background()
+	setup := func(t *testing.T, policy string, lastSwapAge time.Duration) (*Application, time.Time) {
+		t.Helper()
+		a, _, _ := newPhaseTestApp(t)
+		now := time.Now().UTC().Truncate(time.Second)
+		accs := NewAccounts()
+
+		tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 0, now)
+		seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tase10@example.invalid", tase10)
+
+		tase05 := seedFamilyQuotaAccount("tase05@example.invalid", "g1-pro-tier", "Google AI Pro", 73, 0, now)
+		seedModelCatalog(tase05, []string{"gemini-4-hydrogen-high"}, []string{"gemini-4-neon"}, now)
+		accs.Set("tase05@example.invalid", tase05)
+
+		prod := seedFamilyQuotaAccount("prod@example.invalid", "g1-pro-tier", "Google AI Pro", 41, 0, now)
+		seedModelCatalog(prod, []string{"gemini-4-hydrogen-high"}, []string{"gemini-4-neon"}, now)
+		accs.Set("prod@example.invalid", prod)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.ModelPolicy = policy
+		settings.AutoSwap.MinDwellSeconds = 120
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		// Peer already switched disk to Pro fallback tase05@.
+		_ = a.credentials.ApplyWithoutReload(ctx, getString(tase05, "token_data"), "tase05@example.invalid")
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:     isoTime(now.Add(-lastSwapAge)),
+			LastSwapEmail:  "tase05@example.invalid",
+			SwapTimestamps: []string{isoTime(now.Add(-lastSwapAge))},
+		})
+		return a, now
+	}
+
+	need := autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}
+
+	t.Run("ask policy keeps unadopted diskActive in Mismatch.Fallbacks", func(t *testing.T) {
+		a, now := setup(t, "ask", 10*time.Minute)
+		out := a.resolveOrAttemptAutoSwapFor(ctx, "tase10@example.invalid", "", need, now)
+		if out.Swapped || out.Status != "model_mismatch" || out.Mismatch == nil {
+			t.Fatalf("expected model_mismatch with fallback list, got %+v", out)
+		}
+		if len(out.Mismatch.Fallbacks) != 2 || out.Mismatch.Fallbacks[0].Email != "tase05@example.invalid" || out.Mismatch.Fallbacks[1].Email != "prod@example.invalid" {
+			t.Fatalf("fallbacks = %+v, want [tase05@ (73%%), prod@ (41%%)]", out.Mismatch.Fallbacks)
+		}
+	})
+
+	t.Run("allow-fallback adopts unadopted diskActive without burning budget", func(t *testing.T) {
+		a, now := setup(t, "allow-fallback", 10*time.Minute)
+		out := a.resolveOrAttemptAutoSwapFor(ctx, "tase10@example.invalid", "", need, now)
+		if !out.Swapped || !out.Adopted || !out.Fallback || out.TargetEmail != "tase05@example.invalid" {
+			t.Fatalf("expected fallback adoption of tase05@, got %+v", out)
+		}
+		if st := a.loadAutoSwapState(); len(st.SwapTimestamps) != 1 {
+			t.Fatalf("adopting already-active disk fallback must not burn swap budget: %+v", st.SwapTimestamps)
+		}
+	})
+
+	t.Run("allow-fallback adopts unadopted diskActive even during min_dwell", func(t *testing.T) {
+		a, now := setup(t, "allow-fallback", 10*time.Second)
+		out := a.resolveOrAttemptAutoSwapFor(ctx, "tase10@example.invalid", "", need, now)
+		if !out.Swapped || !out.Adopted || !out.Fallback || out.TargetEmail != "tase05@example.invalid" {
+			t.Fatalf("expected fallback adoption during dwell, got %+v", out)
+		}
+	})
+}
+
+func TestAccountFamilyRemainingPctReboundsExpiredFiveHourOnFreshSnapshot(t *testing.T) {
+	origSleep, origNow := autoSwapPaceSleep, autoSwapNow
+	defer func() {
+		autoSwapPaceSleep, autoSwapNow = origSleep, origNow
+	}()
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+
+	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	autoSwapNow = func() time.Time { return now }
+
+	acc := Account{
+		"email":      "rebound@example.invalid",
+		"token_data": tokenBlob(t, "rebound@example.invalid", true, "r-tok", now.Add(time.Hour)),
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(now.Add(-3 * time.Minute)), // fresh (< 10m stale window)
+			"tier":        map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra", "paid": true, "source": "paid"},
+			"groups": []any{
+				map[string]any{
+					"id":   "gemini",
+					"name": "Gemini models",
+					"buckets": []any{
+						map[string]any{"id": "gemini-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 0.60, "reset_at": isoTime(now.Add(100 * time.Hour))},
+						map[string]any{"id": "gemini-5h", "name": "5-Hour", "window": "5h", "remaining_fraction": 0.0, "reset_at": isoTime(now.Add(-2 * time.Minute))},
+					},
+				},
+			},
+		},
+	}
+
+	if pct, ok := accountFamilyRemainingPctAt(acc, "gemini", now); !ok || pct != 60 {
+		t.Fatalf("accountFamilyRemainingPctAt = (%v, %v), want (60, true) after expired 5h rebound", pct, ok)
+	}
+	if pct, ok := accountFamilyRemainingPct(acc, "gemini"); !ok || pct != 60 {
+		t.Fatalf("accountFamilyRemainingPct = (%v, %v), want (60, true)", pct, ok)
+	}
+	if rawPct, ok := rawAccountFamilyRemainingPct(acc, "gemini"); !ok || rawPct != 0 {
+		t.Fatalf("rawAccountFamilyRemainingPct = (%v, %v), want (0, true)", rawPct, ok)
+	}
+
+	// End-to-end auto-swap picks the rebounded candidate without requiring an upstream refresh.
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	accs := NewAccounts()
+	active := seedFamilyQuotaAccount("active@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 0, now)
+	accs.Set("active@example.invalid", active)
+	accs.Set("rebound@example.invalid", acc)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.Quota.CandidateStaleSeconds = 600
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	out := a.attemptGuardrailedAutoSwapFor(context.Background(), "active@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
+	if !out.Swapped || out.TargetEmail != "rebound@example.invalid" {
+		t.Fatalf("expected auto-swap to pick rebounded candidate on fresh snapshot, got %+v", out)
+	}
+}
+
+func TestCollectAutoSwapCandidatesProfileScopeFailClosed(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	accs := NewAccounts()
+
+	scoped := seedFamilyQuotaAccount("scoped@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+	scoped["eligibility"] = (&eligibilityError{Reason: "VALIDATION_REQUIRED", Message: "Verify"}).record(now)
+	accs.Set("scoped@example.invalid", scoped)
+
+	outsider := seedFamilyQuotaAccount("outsider@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now)
+	accs.Set("outsider@example.invalid", outsider)
+
+	settings := defaultSettings()
+	settings.Profiles = map[string]Profile{
+		"work": {Account: "scoped@example.invalid"},
+	}
+
+	pool := a.collectAutoSwapCandidates(settings.AutoSwap, accs, settings, "", "", "work", autoSwapNeed{Family: "gemini"}, now)
+	if len(pool.candidates) != 0 || len(pool.fallbacks) != 0 {
+		t.Fatalf("empty eligible profile must fail closed without leaking outsider accounts: %+v", pool)
+	}
+
+	unscoped := a.collectAutoSwapCandidates(settings.AutoSwap, accs, settings, "", "", "", autoSwapNeed{Family: "gemini"}, now)
+	if len(unscoped.candidates) != 1 || unscoped.candidates[0].email != "outsider@example.invalid" {
+		t.Fatalf("unscoped control = %+v, want [outsider@example.invalid]", unscoped.candidates)
 	}
 }

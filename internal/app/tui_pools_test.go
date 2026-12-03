@@ -1,6 +1,7 @@
 package app
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,7 +56,8 @@ func TestPoolStateUsesTheSameThresholdsAsTheQuotaBars(t *testing.T) {
 		want     poolState
 	}{
 		{1, poolPlenty}, {0.31, poolPlenty}, {0.30, poolLow}, {0.11, poolLow},
-		{0.10, poolNearlyOut}, {0.01, poolNearlyOut}, {0, poolUsedUp},
+		{0.10, poolNearlyOut}, {0.01, poolNearlyOut}, {0.005, poolNearlyOut},
+		{0.0049, poolUsedUp}, {0.0007, poolUsedUp}, {0, poolUsedUp},
 	}
 	for _, tc := range cases {
 		if got := poolStateFor(tc.fraction); got != tc.want {
@@ -142,7 +144,10 @@ func TestAccountStatusWords(t *testing.T) {
 		{"claude used up", []poolView{gem(0.36), cg(0)}, false, statusGeminiOnly, "GEMINI ONLY"},
 		{"gemini used up", []poolView{gem(0), cg(0.64)}, false, statusClaudeGPTOnly, "CLAUDE/GPT ONLY"},
 		{"both used up", []poolView{gem(0), cg(0)}, false, statusLimited, "LIMITED"},
-		{"a single plenty pool", []poolView{cg(1)}, false, statusReady, "READY"},
+		{"near-zero 0.07% gemini and empty c/g is limited", []poolView{gem(0.0007), cg(0)}, false, statusLimited, "LIMITED"},
+		{"a single claude/gpt pool", []poolView{cg(1)}, false, statusClaudeGPTOnly, "CLAUDE/GPT ONLY"},
+		{"a single gemini pool", []poolView{gem(0.73)}, false, statusGeminiOnly, "GEMINI ONLY"},
+		{"a single custom non-shared pool", []poolView{{id: "argon", label: "Argon", limiting: poolLimit{present: true, fraction: 1}, state: poolPlenty}}, false, statusReady, "READY"},
 		{"a single empty pool", []poolView{cg(0)}, false, statusLimited, "LIMITED"},
 		{"no token wins", []poolView{gem(1), cg(1)}, true, statusNoToken, "NO TOKEN"},
 		{"no snapshot yet", nil, false, statusPending, "…"},
@@ -168,5 +173,86 @@ func TestAccountBackInIsTheSoonestUsedUpPool(t *testing.T) {
 	}
 	if got := accountBackIn([]poolView{{state: poolPlenty}}); got != 0 {
 		t.Fatalf("backIn = %v, want 0", got)
+	}
+}
+
+func TestNearZeroFractionTreatedAsUsedUpAcrossTUIAndCLI(t *testing.T) {
+	acc := poolAccount(
+		poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.0007, 48*time.Hour)),
+		poolGroup("third_party", "Claude and GPT models", poolBucket("weekly", 0.0, 24*time.Hour)),
+	)
+	pools := poolViews(acc, poolNow)
+	if status := accountStatusFor(pools, false); status != statusLimited {
+		t.Fatalf("accountStatusFor = %v, want statusLimited for 0.07%% Gemini + 0%% C/G", status)
+	}
+	if rank := accountReadinessRank(acc, pools); rank != 1 {
+		t.Fatalf("accountReadinessRank = %d, want 1 (statusLimited)", rank)
+	}
+	if wait, matched := quotaWait(acc, poolNow, "gemini"); !matched || wait != 48*time.Hour {
+		t.Fatalf("quotaWait(gemini) = (%v, %v), want (48h, true)", wait, matched)
+	}
+	cli := accountStatus(acc, palette{}, poolNow)
+	if !strings.Contains(cli, "Limited") || strings.Contains(cli, "Ready") {
+		t.Fatalf("accountStatus = %q, want Limited (not Ready)", cli)
+	}
+}
+
+func TestEffectivePoolResetStatesPicksTightestBucketAndLiveCooldownZeroesStaleSnapshot(t *testing.T) {
+	// 1. Multiple 5h buckets: minimum fraction wins regardless of bucket order.
+	for _, order := range []string{"zero-first", "zero-last"} {
+		bZero := poolBucket("5h", 0.0, 4*time.Hour+44*time.Minute)
+		bHigh := poolBucket("5h", 0.99, 4*time.Hour+43*time.Minute)
+		buckets := []map[string]any{poolBucket("weekly", 0.12, 120*time.Hour), bZero, bHigh}
+		if order == "zero-last" {
+			buckets = []map[string]any{poolBucket("weekly", 0.12, 120*time.Hour), bHigh, bZero}
+		}
+		acc := poolAccount(poolGroup("gemini", "Gemini models", buckets...))
+		pools := poolViews(acc, poolNow)
+		if len(pools) != 1 {
+			t.Fatalf("%s: pools = %#v", order, pools)
+		}
+		if pools[0].fiveHour.fraction != 0 || pools[0].limiting.fraction != 0 || pools[0].state != poolUsedUp {
+			t.Fatalf("%s: got fiveHour=%v limiting=%v state=%v, want 0/0/poolUsedUp", order, pools[0].fiveHour.fraction, pools[0].limiting.fraction, pools[0].state)
+		}
+	}
+
+	// 2. Live 429/log cooldown newer than a stale 5h=99% snapshot zeroes effective 5h/limiting
+	//    without recursing on isLogLimitSupersededByRawSnapshot.
+	staleObs := poolNow.Add(-7 * time.Minute)
+	resetAt := poolNow.Add(4*time.Hour + 44*time.Minute)
+	acc := Account{
+		"email": "tase10@example.invalid",
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(staleObs),
+			"tier":        map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			"groups": []any{
+				poolGroup("gemini", "Gemini models",
+					poolBucket("weekly", 0.12, 120*time.Hour),
+					poolBucket("5h", 0.99, 4*time.Hour+43*time.Minute)),
+			},
+		},
+		"quota_limits": map[string]any{
+			"log:gemini": map[string]any{
+				"model":       "Gemini 4 Neon",
+				"family":      "gemini",
+				"source":      "log",
+				"observed_at": isoTime(poolNow.Add(-1 * time.Minute)),
+				"reset_at":    isoTime(resetAt),
+			},
+		},
+	}
+	pools := poolViews(acc, poolNow)
+	if len(pools) != 1 || pools[0].state != poolUsedUp || pools[0].limiting.fraction != 0 || pools[0].fiveHour.fraction != 0 {
+		t.Fatalf("stale 99%% with fresher log cooldown: got %+v, want 0%%/poolUsedUp", pools)
+	}
+	if pools[0].limitingWindow != "5h" || !pools[0].cooldownActive || pools[0].backIn != 4*time.Hour+44*time.Minute {
+		t.Fatalf("unexpected cooldown overlay fields: %+v", pools[0])
+	}
+
+	// 3. A newer API snapshot (observed_at AFTER log limit) supersedes the stale log limit cleanly.
+	getMap(acc["quota_snapshot"])["observed_at"] = isoTime(poolNow)
+	poolsFresh := poolViews(acc, poolNow)
+	if len(poolsFresh) != 1 || poolsFresh[0].state == poolUsedUp || poolsFresh[0].fiveHour.fraction != 0.99 {
+		t.Fatalf("newer snapshot must supersede older log limit: got %+v", poolsFresh)
 	}
 }

@@ -1,0 +1,629 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aklkbqx/agy-swap/v2/internal/store"
+)
+
+const (
+	defaultBootGateSameMinGapMs   = 1500
+	defaultBootGateSameMaxGapMs   = 3000
+	defaultBootGatePeerMinGapMs   = 4000
+	defaultBootGatePeerMaxGapMs   = 9000
+	defaultBootGateWarnMinDwellMs = 5000
+	defaultBootGateWarnMaxDwellMs = 10000
+
+	defaultBootGateCriticalTick   = 10 * time.Second
+	defaultBootGateCriticalCap    = 5 * time.Minute
+	defaultBootGateLeaderSettle   = 2000 * time.Millisecond
+	defaultBootGateFollowerSettle = 1200 * time.Millisecond
+	defaultBootGateQuiesceWindow  = 600 * time.Millisecond
+	defaultBootGatePollMin        = 75 * time.Millisecond
+	defaultBootGatePollMax        = 150 * time.Millisecond
+	defaultBootGateQuiescePoll    = 100 * time.Millisecond
+	bootGateBurstWindow           = 30 * time.Second
+	maxBootGateStateBytes         = 16 * 1024
+)
+
+// BootGateOptions configures adaptive cross-terminal launch pacing and
+// readiness-driven lease hold behind ~/.gemini/agy-swap/.boot-gate.lock.
+type BootGateOptions struct {
+	Enabled                bool
+	MinGapMs               int
+	HoldCapMs              int
+	CrossAccountPeer       bool
+	SwapEpoch              int64
+	AllowMissingMCPRestore bool
+	OnWait                 func(elapsed time.Duration)
+}
+
+// BootGateState is the non-secret lease ledger persisted at paths.BootGateState.
+type BootGateState struct {
+	LastLaunchAt  string `json:"last_launch_at,omitempty"`
+	LastReadyAt   string `json:"last_ready_at,omitempty"`
+	LastPID       int    `json:"last_pid,omitempty"`
+	LastSwapEpoch int64  `json:"last_swap_epoch,omitempty"`
+	BootSeq       int    `json:"boot_seq,omitempty"`
+}
+
+// BootGateLease owns the active kernel advisory lock on .boot-gate.lock until
+// auth readiness + MCP mtime quiescence completes, HoldCapMs expires, ctx is
+// cancelled, or Release is called on early child exit.
+type BootGateLease struct {
+	noop    bool
+	paths   Paths
+	lock    *fileLock
+	state   BootGateState
+	bootSeq int
+	waited  time.Duration
+
+	authReadyOnce sync.Once
+	authReadyCh   chan struct{}
+	releaseOnce   sync.Once
+	releaseCh     chan struct{}
+	doneCh        chan struct{}
+}
+
+var (
+	acquireBootGateFunc = AcquireBootGate
+
+	bootGateNowFunc             = time.Now
+	bootGateRandInt63nFunc      = bootGateCryptoRandInt63n
+	bootGatePeerMinGapMs        = defaultBootGatePeerMinGapMs
+	bootGatePeerMaxGapMs        = defaultBootGatePeerMaxGapMs
+	bootGateWarnMinDwellMs      = defaultBootGateWarnMinDwellMs
+	bootGateWarnMaxDwellMs      = defaultBootGateWarnMaxDwellMs
+	bootGatePollMin             = defaultBootGatePollMin
+	bootGatePollMax             = defaultBootGatePollMax
+	bootGateQuiescePollInterval = defaultBootGateQuiescePoll
+	bootGateQuiesceWindow       = defaultBootGateQuiesceWindow
+	bootGateLeaderSettleFloor   = defaultBootGateLeaderSettle
+	bootGateFollowerSettleFloor = defaultBootGateFollowerSettle
+	bootGateCriticalTick        = defaultBootGateCriticalTick
+	bootGateCriticalCap         = defaultBootGateCriticalCap
+)
+
+func noopBootGateLease() *BootGateLease {
+	done := make(chan struct{})
+	close(done)
+	return &BootGateLease{
+		noop:   true,
+		doneCh: done,
+	}
+}
+
+// AcquireBootGate acquires the adaptive cross-terminal boot gate for this Application.
+func (a *Application) AcquireBootGate(ctx context.Context, opts BootGateOptions) (*BootGateLease, error) {
+	if a == nil {
+		return noopBootGateLease(), nil
+	}
+	return acquireBootGateFunc(ctx, a.paths, opts)
+}
+
+func bootGateDisabledByEnv() bool {
+	return strings.TrimSpace(os.Getenv("AGY_SWAP_DISABLE_BOOT_GATE")) == "1"
+}
+
+func bootGateCryptoRandInt63n(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	v, err := rand.Int(rand.Reader, big.NewInt(n))
+	if err != nil {
+		return n / 2
+	}
+	return v.Int64()
+}
+
+func jitterDurationMs(minMs, maxMs int) time.Duration {
+	if minMs < 0 {
+		minMs = 0
+	}
+	if maxMs <= minMs {
+		return time.Duration(minMs) * time.Millisecond
+	}
+	span := int64(maxMs - minMs + 1)
+	return time.Duration(int64(minMs)+bootGateRandInt63nFunc(span)) * time.Millisecond
+}
+
+func jitterDuration(minD, maxD time.Duration) time.Duration {
+	if minD < 0 {
+		minD = 0
+	}
+	if maxD <= minD {
+		return minD
+	}
+	span := int64(maxD - minD + 1)
+	return minD + time.Duration(bootGateRandInt63nFunc(span))
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func hostMemoryPressureTier(mem HostMemorySnapshot) int {
+	if !mem.Supported {
+		return 0
+	}
+	if mem.VMPressureLevel >= vmPressureCritical || (mem.TotalMemMB > 0 && mem.TotalMemMB <= 16384 && mem.SwapUsedMB > 6144) {
+		return vmPressureCritical
+	}
+	if mem.VMPressureLevel >= vmPressureWarn {
+		return vmPressureWarn
+	}
+	return vmPressureNormal
+}
+
+func computeEffectiveBootGap(opts BootGateOptions, mem HostMemorySnapshot) time.Duration {
+	var baseGap time.Duration
+	if opts.CrossAccountPeer {
+		minMs := bootGatePeerMinGapMs
+		if opts.MinGapMs > minMs {
+			minMs = opts.MinGapMs
+		}
+		maxMs := bootGatePeerMaxGapMs
+		if maxMs < minMs {
+			maxMs = minMs
+		}
+		baseGap = jitterDurationMs(minMs, maxMs)
+	} else {
+		minMs := opts.MinGapMs
+		maxMs := defaultBootGateSameMaxGapMs
+		switch {
+		case minMs <= 0:
+			minMs = defaultBootGateSameMinGapMs
+			maxMs = defaultBootGateSameMaxGapMs
+		case minMs < defaultBootGateSameMinGapMs:
+			maxMs = minMs * 2
+		case minMs > defaultBootGateSameMaxGapMs:
+			maxMs = minMs + minMs/2
+		}
+		baseGap = jitterDurationMs(minMs, maxMs)
+	}
+
+	var pressureDwell time.Duration
+	if hostMemoryPressureTier(mem) >= vmPressureWarn {
+		pressureDwell = jitterDurationMs(bootGateWarnMinDwellMs, bootGateWarnMaxDwellMs)
+	}
+	if pressureDwell > baseGap {
+		return pressureDwell
+	}
+	return baseGap
+}
+
+func bootGateSettleFloor(bootSeq int) time.Duration {
+	if bootSeq <= 1 {
+		return bootGateLeaderSettleFloor
+	}
+	return bootGateFollowerSettleFloor
+}
+
+func readBootGateState(paths Paths) BootGateState {
+	statePath := paths.BootGateStatePath()
+	if statePath == "" {
+		return BootGateState{}
+	}
+	raw, err := readLimited(statePath, maxBootGateStateBytes)
+	if err != nil || len(raw) == 0 {
+		return BootGateState{}
+	}
+	var st BootGateState
+	if unmarshalErr := json.Unmarshal(raw, &st); unmarshalErr != nil {
+		return BootGateState{}
+	}
+	return st
+}
+
+func writeBootGateState(paths Paths, st BootGateState) {
+	statePath := paths.BootGateStatePath()
+	if statePath == "" {
+		return
+	}
+	_ = atomicWriteFileSyncOnly(statePath, mustMarshalBootGateState(st), 0o600)
+}
+
+func mustMarshalBootGateState(st BootGateState) []byte {
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return []byte("{}\n")
+	}
+	return append(data, '\n')
+}
+
+func parseBootGateTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return ts
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		return ts
+	}
+	return time.Time{}
+}
+
+type mcpStatFingerprint struct {
+	maxMtimeNano int64
+	totalSize    int64
+	entryCount   int
+}
+
+// statMCPActivityFingerprint performs a strictly stat-only walk across
+// MCPOAuthTokens and ~/.gemini/antigravity-cli/mcp/* (zero file reads).
+func statMCPActivityFingerprint(paths Paths) mcpStatFingerprint {
+	var fp mcpStatFingerprint
+	record := func(info os.FileInfo) {
+		if info == nil {
+			return
+		}
+		fp.entryCount++
+		fp.totalSize += info.Size()
+		if mt := info.ModTime().UnixNano(); mt > fp.maxMtimeNano {
+			fp.maxMtimeNano = mt
+		}
+	}
+
+	tokensPath := paths.MCPOAuthTokensPath()
+	if tokensPath != "" {
+		if info, err := os.Lstat(tokensPath); err == nil {
+			record(info)
+		}
+	}
+
+	mcpDir := ""
+	if tokensPath != "" {
+		mcpDir = filepath.Join(filepath.Dir(tokensPath), "mcp")
+	} else if home := strings.TrimSpace(paths.Home); home != "" {
+		mcpDir = filepath.Join(home, ".gemini", "antigravity-cli", "mcp")
+	}
+	if mcpDir == "" {
+		return fp
+	}
+	dirInfo, dirErr := os.Lstat(mcpDir)
+	if dirErr != nil || !dirInfo.IsDir() {
+		return fp
+	}
+	record(dirInfo)
+	entries, err := os.ReadDir(mcpDir)
+	if err != nil {
+		return fp
+	}
+	for _, entry := range entries {
+		if info, infoErr := entry.Info(); infoErr == nil {
+			record(info)
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		subEntries, subErr := os.ReadDir(filepath.Join(mcpDir, entry.Name()))
+		if subErr != nil {
+			continue
+		}
+		for _, sub := range subEntries {
+			if subInfo, infoErr := sub.Info(); infoErr == nil {
+				record(subInfo)
+			}
+		}
+	}
+	return fp
+}
+
+// AcquireBootGate serializes cold-boot launches behind paths.BootGateLock with
+// adaptive pacing, Darwin VM pressure backoff, pre/post-boot blind MCP token
+// guarding, and a readiness-driven hold lease.
+func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*BootGateLease, error) {
+	if !opts.Enabled || bootGateDisabledByEnv() {
+		return noopBootGateLease(), nil
+	}
+	lockPath := paths.BootGateLockPath()
+	if lockPath == "" {
+		return noopBootGateLease(), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ensurePrivateDir(filepath.Dir(lockPath)); err != nil {
+		return nil, err
+	}
+
+	waitStart := bootGateNowFunc()
+	waitedAny := false
+
+	var lock *fileLock
+	for {
+		acquired, lockErr := tryAcquireFileLock(lockPath)
+		if lockErr == nil {
+			lock = acquired
+			break
+		}
+		if !errors.Is(lockErr, store.ErrLockBusy) {
+			return nil, lockErr
+		}
+		waitedAny = true
+		if opts.OnWait != nil {
+			opts.OnWait(bootGateNowFunc().Sub(waitStart))
+		}
+		if sleepErr := sleepWithContext(ctx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+
+	// Bounded critical Darwin VM pressure backoff (10s ticks up to 5m).
+	mem := probeHostMemoryFunc()
+	if hostMemoryPressureTier(mem) >= vmPressureCritical {
+		critStart := bootGateNowFunc()
+		for hostMemoryPressureTier(mem) >= vmPressureCritical {
+			elapsedCrit := bootGateNowFunc().Sub(critStart)
+			if elapsedCrit >= bootGateCriticalCap {
+				break
+			}
+			waitedAny = true
+			if opts.OnWait != nil {
+				opts.OnWait(bootGateNowFunc().Sub(waitStart))
+			}
+			tick := bootGateCriticalTick
+			if rem := bootGateCriticalCap - elapsedCrit; rem < tick {
+				tick = rem
+			}
+			if sleepErr := sleepWithContext(ctx, tick); sleepErr != nil {
+				_ = lock.Close()
+				return nil, sleepErr
+			}
+			mem = probeHostMemoryFunc()
+		}
+	}
+
+	prevState := readBootGateState(paths)
+	now := bootGateNowFunc().UTC()
+	lastLaunchAt := parseBootGateTime(prevState.LastLaunchAt)
+	effectiveGap := computeEffectiveBootGap(opts, mem)
+
+	if !lastLaunchAt.IsZero() {
+		sinceLast := now.Sub(lastLaunchAt)
+		if sinceLast < 0 {
+			sinceLast = 0
+		}
+		if sinceLast < effectiveGap {
+			waitedAny = true
+			if opts.OnWait != nil {
+				opts.OnWait(bootGateNowFunc().Sub(waitStart))
+			}
+			if sleepErr := sleepWithContext(ctx, effectiveGap-sinceLast); sleepErr != nil {
+				_ = lock.Close()
+				return nil, sleepErr
+			}
+			now = bootGateNowFunc().UTC()
+		}
+	}
+
+	bootSeq := 1
+	if !lastLaunchAt.IsZero() && now.Sub(lastLaunchAt) < bootGateBurstWindow && (opts.SwapEpoch == 0 || prevState.LastSwapEpoch == 0 || prevState.LastSwapEpoch == opts.SwapEpoch) {
+		if prevState.BootSeq >= 1 {
+			bootSeq = prevState.BootSeq + 1
+		} else {
+			bootSeq = 2
+		}
+	}
+
+	nextState := BootGateState{
+		LastLaunchAt:  isoTime(now),
+		LastReadyAt:   prevState.LastReadyAt,
+		LastPID:       os.Getpid(),
+		LastSwapEpoch: opts.SwapEpoch,
+		BootSeq:       bootSeq,
+	}
+	writeBootGateState(paths, nextState)
+
+	// Pre-boot blind MCP OAuth integrity guard under .boot-gate.lock.
+	_, _ = SnapshotOrRestoreMCPOAuthTokens(paths, opts.AllowMissingMCPRestore)
+
+	holdCapMs := opts.HoldCapMs
+	if holdCapMs <= 0 {
+		holdCapMs = defaultBootGateHoldCapMs
+	}
+	holdCap := time.Duration(holdCapMs) * time.Millisecond
+
+	var waited time.Duration
+	if waitedAny {
+		waited = bootGateNowFunc().Sub(waitStart)
+	}
+
+	lease := &BootGateLease{
+		paths:       paths,
+		lock:        lock,
+		state:       nextState,
+		bootSeq:     bootSeq,
+		waited:      waited,
+		authReadyCh: make(chan struct{}),
+		releaseCh:   make(chan struct{}),
+		doneCh:      make(chan struct{}),
+	}
+	go lease.watch(ctx, holdCap, bootGateSettleFloor(bootSeq))
+	return lease, nil
+}
+
+func (l *BootGateLease) watch(ctx context.Context, holdCap, settleFloor time.Duration) {
+	authSettled := false
+	defer func() {
+		l.finish(authSettled)
+	}()
+
+	capTimer := time.NewTimer(holdCap)
+	defer capTimer.Stop()
+
+	select {
+	case <-l.releaseCh:
+		return
+	case <-ctx.Done():
+		return
+	case <-capTimer.C:
+		return
+	case <-l.authReadyCh:
+	}
+
+	readyAt := bootGateNowFunc()
+	lastFP := statMCPActivityFingerprint(l.paths)
+	lastChangeAt := readyAt
+
+	pollInterval := bootGateQuiescePollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultBootGateQuiescePoll
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-l.releaseCh:
+			return
+		case <-ctx.Done():
+			return
+		case <-capTimer.C:
+			return
+		case <-ticker.C:
+			curFP := statMCPActivityFingerprint(l.paths)
+			now := bootGateNowFunc()
+			if curFP != lastFP {
+				lastFP = curFP
+				lastChangeAt = now
+				continue
+			}
+			if now.Sub(readyAt) >= settleFloor && now.Sub(lastChangeAt) >= bootGateQuiesceWindow {
+				authSettled = true
+				return
+			}
+		}
+	}
+}
+
+func (l *BootGateLease) finish(authSettled bool) {
+	if authSettled {
+		l.state.LastReadyAt = isoTime(bootGateNowFunc().UTC())
+		writeBootGateState(l.paths, l.state)
+	}
+	_, _ = SnapshotOrRestoreMCPOAuthTokens(l.paths, false)
+	if l.lock != nil {
+		_ = l.lock.Close()
+	}
+	close(l.doneCh)
+}
+
+// NotifyAuthReady signals that child auth initialization (applyAuthResult)
+// completed so the lease can finish after the settle floor and stat-only MCP
+// mtime quiescence. Safe to call multiple times or on a nil/no-op lease.
+func (l *BootGateLease) NotifyAuthReady() {
+	if l == nil || l.noop {
+		return
+	}
+	l.authReadyOnce.Do(func() {
+		close(l.authReadyCh)
+	})
+}
+
+// Release immediately releases the boot gate lock (e.g. on early child exit)
+// and waits for cleanup to complete. Safe to call multiple times or on nil.
+func (l *BootGateLease) Release() {
+	if l == nil || l.noop {
+		return
+	}
+	l.releaseOnce.Do(func() {
+		close(l.releaseCh)
+	})
+	<-l.doneCh
+}
+
+// Done returns a channel closed once the underlying boot gate lock is released.
+func (l *BootGateLease) Done() <-chan struct{} {
+	if l == nil {
+		ch := make(chan struct{})
+		close(ch)
+		return ch
+	}
+	return l.doneCh
+}
+
+// BootSeq returns the burst sequence number (1=Leader, >=2=Follower).
+func (l *BootGateLease) BootSeq() int {
+	if l == nil {
+		return 0
+	}
+	return l.bootSeq
+}
+
+// Waited returns how long AcquireBootGate waited before acquiring and pacing.
+func (l *BootGateLease) Waited() time.Duration {
+	if l == nil {
+		return 0
+	}
+	return l.waited
+}
+
+// WaitBootGateIdle waits up to capDuration for any active boot-gate holder to
+// release paths.BootGateLock so IDE hub reloads do not race cold-booting CLI
+// processes. Returns nil when idle, ctx.Err() on cancellation, or
+// context.DeadlineExceeded if the gate stayed busy past capDuration.
+func WaitBootGateIdle(ctx context.Context, paths Paths, capDuration time.Duration) error {
+	if bootGateDisabledByEnv() {
+		return nil
+	}
+	lockPath := paths.BootGateLockPath()
+	if lockPath == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if capDuration <= 0 {
+		capDuration = time.Duration(defaultBootGateHoldCapMs) * time.Millisecond
+	}
+	if err := ensurePrivateDir(filepath.Dir(lockPath)); err != nil {
+		return err
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, capDuration)
+	defer cancel()
+
+	for {
+		lock, err := tryAcquireFileLock(lockPath)
+		if err == nil {
+			_ = lock.Close()
+			return nil
+		}
+		if !errors.Is(err, store.ErrLockBusy) {
+			return err
+		}
+		if sleepErr := sleepWithContext(waitCtx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return sleepErr
+		}
+	}
+}

@@ -32,25 +32,97 @@ type effectivePoolState struct {
 	limitingName string
 }
 
-// poolCooldownRemaining returns the longest active quota_limits cooldown
-// (auto_429 or non-superseded log limit) overlapping poolID at now.
-func poolCooldownRemaining(account Account, poolID string, now time.Time) time.Duration {
-	if now.IsZero() {
-		return 0
+// isLogLimitSupersededByRawSnapshot mirrors isStaleLogLimitSupersededBySnapshot
+// using the raw (zero-time) snapshot so poolCooldownDetails never recurses back
+// into effectivePoolResetStates via accountFamilyRemainingPct.
+func isLogLimitSupersededByRawSnapshot(account Account, limit map[string]any) bool {
+	if account == nil || limit == nil || getString(limit, "source") != "log" {
+		return false
 	}
-	var maxWait time.Duration
+	snapshot := getMap(account["quota_snapshot"])
+	if snapshot == nil {
+		return false
+	}
+	snapObs, err1 := parseUTC(getString(snapshot, "observed_at"))
+	limitObs, err2 := parseUTC(getString(limit, "observed_at"))
+	if err1 != nil || err2 != nil || !snapObs.After(limitObs) {
+		return false
+	}
+	limitFamily := getString(limit, "family")
+	wait, matched := quotaWait(account, snapObs, limitFamily)
+	if !matched || wait > 0 {
+		return false
+	}
+	pct, known := rawAccountFamilyRemainingPct(account, limitFamily)
+	return known && pct >= 5.0
+}
+
+type poolCooldownInfo struct {
+	maxWait        time.Duration
+	fresherWait    time.Duration
+	fresherResetAt time.Time
+	hasFresher     bool
+}
+
+func poolCooldownDetails(account Account, poolID string, now time.Time) poolCooldownInfo {
+	if now.IsZero() {
+		return poolCooldownInfo{}
+	}
+	var snapObs time.Time
+	if snap := getMap(account["quota_snapshot"]); snap != nil {
+		snapObs, _ = parseUTC(getString(snap, "observed_at"))
+	}
+	var info poolCooldownInfo
 	for _, limit := range activeLimits(account, now) {
-		if isStaleLogLimitSupersededBySnapshot(account, limit.Limit) {
+		if isLogLimitSupersededByRawSnapshot(account, limit.Limit) {
 			continue
 		}
 		limitFamily := getString(limit.Limit, "family")
-		if limitFamily == "" || familiesOverlap(account, limitFamily, poolID) {
-			if limit.Remaining > maxWait {
-				maxWait = limit.Remaining
+		if limitFamily != "" && !familiesOverlap(account, limitFamily, poolID) {
+			continue
+		}
+		if limit.Remaining > info.maxWait {
+			info.maxWait = limit.Remaining
+		}
+		limitObs, obsErr := parseUTC(getString(limit.Limit, "observed_at"))
+		if obsErr == nil && (snapObs.IsZero() || !limitObs.Before(snapObs)) {
+			info.hasFresher = true
+			if limit.Remaining > info.fresherWait {
+				info.fresherWait = limit.Remaining
+				if resetAt, resetErr := parseUTC(getString(limit.Limit, "reset_at")); resetErr == nil {
+					info.fresherResetAt = resetAt
+				} else {
+					info.fresherResetAt = now.Add(limit.Remaining)
+				}
 			}
 		}
 	}
-	return maxWait
+	return info
+}
+
+// poolCooldownRemaining returns the longest active quota_limits cooldown
+// (auto_429 or non-superseded log limit) overlapping poolID at now.
+func poolCooldownRemaining(account Account, poolID string, now time.Time) time.Duration {
+	return poolCooldownDetails(account, poolID, now).maxWait
+}
+
+func tighterPoolLimit(cur, cand poolLimit) bool {
+	if !cur.present {
+		return true
+	}
+	if cand.fraction != cur.fraction {
+		return cand.fraction < cur.fraction
+	}
+	if cand.resetAt.IsZero() {
+		return false
+	}
+	if cur.resetAt.IsZero() {
+		return true
+	}
+	if isPoolFractionUsedUp(cand.fraction) {
+		return cand.resetAt.After(cur.resetAt)
+	}
+	return cand.resetAt.Before(cur.resetAt)
 }
 
 // effectivePoolResetStates computes time-aware reset state for every quota
@@ -77,13 +149,17 @@ func effectivePoolResetStates(account Account, now time.Time) []effectivePoolSta
 			bucketName := cleanText(getString(bucket, "name"))
 			switch getString(bucket, "window") {
 			case "weekly":
-				st.Weekly = limit
-				st.weeklyName = bucketName
+				if tighterPoolLimit(st.Weekly, limit) {
+					st.Weekly = limit
+					st.weeklyName = bucketName
+				}
 			case "5h":
-				st.FiveHour = limit
-				st.fiveHourName = bucketName
+				if tighterPoolLimit(st.FiveHour, limit) {
+					st.FiveHour = limit
+					st.fiveHourName = bucketName
+				}
 			default:
-				if !st.other.present || limit.fraction < st.other.fraction {
+				if tighterPoolLimit(st.other, limit) {
 					st.other = limit
 					st.otherName = bucketName
 				}
@@ -114,11 +190,12 @@ func resolveEffectivePoolState(account Account, st effectivePoolState, now time.
 		st.Limiting, st.limitingName = st.other, st.otherName
 	}
 	// Argon is weekly-only and has no 5-hour limit to pause.
-	st.Paused = st.Weekly.present && st.Weekly.fraction <= 0 && !st.FiveHour.present && st.ID != poolArgon
+	st.Paused = st.Weekly.present && isPoolFractionUsedUp(st.Weekly.fraction) && !st.FiveHour.present && st.ID != poolArgon
 	if now.IsZero() {
 		return st
 	}
-	cooldownWait := poolCooldownRemaining(account, st.ID, now)
+	cd := poolCooldownDetails(account, st.ID, now)
+	cooldownWait := cd.maxWait
 	st.CooldownActive = cooldownWait > 0
 	if st.FiveHour.present && !st.FiveHour.resetAt.IsZero() && !now.Before(st.FiveHour.resetAt.Add(quotaResetReboundSlack)) {
 		st.FiveHourResetPassed = true
@@ -130,14 +207,34 @@ func resolveEffectivePoolState(account Account, st effectivePoolState, now time.
 		!st.CooldownActive &&
 		!st.Paused &&
 		st.Weekly.present &&
-		st.Weekly.fraction > 0 &&
+		!isPoolFractionUsedUp(st.Weekly.fraction) &&
 		!st.WeeklyResetPassed
 	if st.ReboundedToWeekly {
 		st.Limiting = st.Weekly
 		st.LimitingWindow = "weekly"
 		st.limitingName = st.weeklyName
 	}
-	if st.Limiting.fraction <= 0 {
+	// If a live 429/log cooldown was observed at or after the cached quota
+	// snapshot, do not let a stale non-zero snapshot mask the active exhaustion.
+	if cd.hasFresher && cd.fresherWait > 0 && !isPoolFractionUsedUp(st.Limiting.fraction) {
+		st.Limiting = poolLimit{present: true, fraction: 0, resetAt: cd.fresherResetAt}
+		if cd.fresherWait <= 6*time.Hour {
+			st.LimitingWindow = "5h"
+			st.limitingName = firstString(st.fiveHourName, "5-Hour")
+			if st.FiveHour.present {
+				st.FiveHour.fraction = 0
+				st.FiveHour.resetAt = cd.fresherResetAt
+			}
+		} else {
+			st.LimitingWindow = "weekly"
+			st.limitingName = firstString(st.weeklyName, "Weekly")
+			if st.Weekly.present {
+				st.Weekly.fraction = 0
+				st.Weekly.resetAt = cd.fresherResetAt
+			}
+		}
+	}
+	if isPoolFractionUsedUp(st.Limiting.fraction) {
 		if !st.Limiting.resetAt.IsZero() {
 			if left := st.Limiting.resetAt.Sub(now); left > 0 {
 				st.BackIn = left

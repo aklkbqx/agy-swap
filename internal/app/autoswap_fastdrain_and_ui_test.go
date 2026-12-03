@@ -341,8 +341,8 @@ func TestSettingsAutoSwapV2Bounds(t *testing.T) {
 	if def.AutoSwap.HandoffMaxBytes != 49152 {
 		t.Fatalf("default HandoffMaxBytes = %d, want 49152", def.AutoSwap.HandoffMaxBytes)
 	}
-	if def.AutoSwap.MaxWaitSeconds != 7200 {
-		t.Fatalf("default MaxWaitSeconds = %d, want 7200", def.AutoSwap.MaxWaitSeconds)
+	if def.AutoSwap.MaxWaitSeconds != 21600 {
+		t.Fatalf("default MaxWaitSeconds = %d, want 21600", def.AutoSwap.MaxWaitSeconds)
 	}
 
 	s := def

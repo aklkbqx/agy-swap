@@ -43,8 +43,13 @@ func operatorRailGlyph(color bool) string {
 	return "|"
 }
 
+const proactiveLowQuotaTrigger = "proactive_low_quota"
+
 // autoSwapReasonLabel names the error class that stopped the session.
 func autoSwapReasonLabel(trigger string) string {
+	if trigger == proactiveLowQuotaTrigger {
+		return "Low quota"
+	}
 	switch agyErrorClass(trigger) {
 	case agyErrClassAuth:
 		return "Session expired"

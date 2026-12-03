@@ -312,8 +312,8 @@ type pendingRequest struct {
 
 var (
 	emailLogPattern      = regexp.MustCompile(`(?i)applyAuthResult:\s*email=([^\s,]+)`)
-	errorLogPattern      = regexp.MustCompile(`(?i)RESOURCE_EXHAUSTED.*?Resets\s+in\s+((?:\d+\s*[dhms]\s*)+)`)
-	resetsInPattern      = regexp.MustCompile(`(?i)Resets\s+in\s+((?:\d+\s*[dhms]\s*)+)`)
+	errorLogPattern      = regexp.MustCompile(`(?i)(?:RESOURCE_EXHAUSTED|ResourceExhausted|HTTP\s+429|code\s+429).*?(?:resets?\s+(?:in|after)|try\s+again\s+in|retry\s+after)\s+((?:\d+\s*[dhms]\s*)+)`)
+	resetsInPattern      = regexp.MustCompile(`(?i)(?:resets?\s+(?:in|after)|try\s+again\s+in|retry\s+after)\s+((?:\d+\s*[dhms]\s*)+)`)
 	sendLogPattern       = regexp.MustCompile(`(?i)Sending user message to conversation\s+([0-9a-f-]+)`)
 	completeLogPattern   = regexp.MustCompile(`(?i)Stream completed for\s+([0-9a-f-]+)`)
 	streamExitLogPattern = regexp.MustCompile(`(?i)Stream goroutine exited for\s+([0-9a-f-]+)`)
@@ -429,7 +429,7 @@ func inferExhaustedModelFromLine(line string, fallback modelContext) modelContex
 	if fallback.Family != "" {
 		return fallback
 	}
-	if containsASCIIFold(line, "individual quota") || containsASCIIFold(line, "resource_exhausted") {
+	if containsASCIIFold(line, "individual quota") || containsASCIIFold(line, "resource_exhausted") || containsASCIIFold(line, "resourceexhausted") || containsASCIIFold(line, "quota reached") || containsASCIIFold(line, "http 429") || containsASCIIFold(line, "code 429") {
 		label := fallback.Label
 		if strings.TrimSpace(label) == "" {
 			label = "Gemini"
@@ -615,7 +615,8 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 			hasLabel := bytes.IndexByte(rawLine, '=') >= 0 && bytesContainsASCIIFold(rawLine, "label")
 			hasSend := bytesContainsASCIIFold(rawLine, "sending user message to conversation")
 			hasResponse := bytes.Contains(rawLine, []byte("streamGenerateContent")) && bytes.Contains(rawLine, []byte("ResponseID:"))
-			hasError := bytesContainsASCIIFold(rawLine, "resets") && (bytesContainsASCIIFold(rawLine, "resource_exhausted") || bytesContainsASCIIFold(rawLine, "resourceexhausted"))
+			hasResetHint := bytesContainsASCIIFold(rawLine, "reset") || bytesContainsASCIIFold(rawLine, "retry after") || bytesContainsASCIIFold(rawLine, "try again in")
+			hasError := hasResetHint && (bytesContainsASCIIFold(rawLine, "resource_exhausted") || bytesContainsASCIIFold(rawLine, "resourceexhausted") || bytesContainsASCIIFold(rawLine, "http 429") || bytesContainsASCIIFold(rawLine, "code 429"))
 			hasComplete := bytesContainsASCIIFold(rawLine, "stream completed for")
 			hasExit := bytesContainsASCIIFold(rawLine, "stream goroutine exited for")
 			if hasEmail || hasResolved || hasLabel || hasSend || hasResponse || hasError || hasComplete || hasExit {

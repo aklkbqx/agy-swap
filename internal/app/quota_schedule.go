@@ -171,29 +171,44 @@ const (
 	tier2PreWarmFreshWindow        = 5 * time.Minute
 )
 
-// activeMinSharedPoolPct returns the minimum remaining percentage across shared
-// pools (excluding Argon) and the corresponding family name.
-func activeMinSharedPoolPct(account Account, now time.Time) (float64, string, bool) {
+// activePreWarmPoolPct picks the shared pool to pre-warm for. When one shared
+// pool is actively draining in (0%, 25%) while another is already 0% (dead/unused
+// family), prefer the actively draining pool so standby pre-warming targets the
+// family the user is actually consuming.
+func activePreWarmPoolPct(account Account, now time.Time) (float64, string, bool) {
 	groups := quotaGroupHealthsAt(account, now)
-	found := false
+	drainingFound := false
+	drainingPct := 100.0
+	drainingFamily := ""
+	minFound := false
 	minPct := 100.0
 	minFamily := ""
 	for _, g := range groups {
 		if g.id == poolArgon {
 			continue
 		}
+		fam := g.id
+		if g.id == poolThirdParty {
+			fam = "claude"
+		}
 		pct := g.fraction * 100
-		if !found || pct < minPct {
-			found = true
+		if !minFound || pct < minPct {
+			minFound = true
 			minPct = pct
-			if g.id == poolThirdParty {
-				minFamily = "claude"
-			} else {
-				minFamily = g.id
+			minFamily = fam
+		}
+		if pct > 0 && pct < tier2PreWarmActiveThresholdPct {
+			if !drainingFound || pct < drainingPct {
+				drainingFound = true
+				drainingPct = pct
+				drainingFamily = fam
 			}
 		}
 	}
-	return minPct, minFamily, found
+	if drainingFound {
+		return drainingPct, drainingFamily, true
+	}
+	return minPct, minFamily, minFound
 }
 
 type tier2PreWarmCand struct {
@@ -222,7 +237,7 @@ func tier2StandbyPreWarmEmails(accounts *Accounts, settings AppSettings, active 
 	if !ok || activeAcc == nil {
 		return nil
 	}
-	minPct, family, hasMin := activeMinSharedPoolPct(activeAcc, now)
+	minPct, family, hasMin := activePreWarmPoolPct(activeAcc, now)
 	if !hasMin || minPct >= tier2PreWarmActiveThresholdPct {
 		return nil
 	}
@@ -262,6 +277,7 @@ func tier2StandbyPreWarmEmails(accounts *Accounts, settings AppSettings, active 
 func collectTier2StandbyCandidates(accounts *Accounts, settings AppSettings, activeNorm string, activeAcc Account, family string, now time.Time) []tier2PreWarmCand {
 	cfg := settings.AutoSwap
 	activeRank := accountTierRank(activeAcc)
+	activeUnrestricted := !catalogLooksRestricted(activeAcc)
 	requireCatalog := cfg.ModelPolicy != "allow-fallback"
 	cands := make([]tier2PreWarmCand, 0, accounts.Len())
 	for idx, email := range accounts.Order {
@@ -269,7 +285,7 @@ func collectTier2StandbyCandidates(accounts *Accounts, settings AppSettings, act
 			continue
 		}
 		acc := accounts.ByEmail[email]
-		if acc == nil || accountIsProtected(acc) || accountIsSuspended(acc) {
+		if acc == nil || accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 			continue
 		}
 		if _, ineligible := accountEligibility(acc); ineligible {
@@ -285,9 +301,13 @@ func collectTier2StandbyCandidates(accounts *Accounts, settings AppSettings, act
 		if wait, hasWait := accountCooldown(acc, now, family); hasWait && wait > 0 {
 			continue
 		}
-		pct, known := accountFamilyRemainingPct(acc, family)
+		catalogFresh := modelCatalogFresh(acc, now)
+		if requireCatalog && activeUnrestricted && catalogFresh && catalogLooksRestricted(acc) {
+			continue
+		}
+		pct, known := accountFamilyRemainingPctAt(acc, family, now)
 		age, hasSnap := quotaAge(acc, now)
-		modelOK := !requireCatalog || modelCatalogFresh(acc, now)
+		modelOK := !requireCatalog || (catalogFresh && (!activeUnrestricted || !catalogLooksRestricted(acc)))
 		cands = append(cands, tier2PreWarmCand{
 			email:     email,
 			tierScore: tierPriorityScore(activeRank, rank, cfg.TierPolicy, cfg.PreferPaidTiers),

@@ -10,16 +10,24 @@ import (
 )
 
 // extractConversationIDFromLog reads up to the trailing 4 MiB of a per-process
-// agy log file and returns the most recent conversation UUID associated with
-// that specific process.
+// agy log file and returns the most recent coordinator conversation UUID
+// associated with that specific process. User-message dispatch lines
+// ("Forwarding/Sending user message to conversation") take strict priority over
+// stream-exit lines so subagent or swarm-worker stream completions never hijack
+// the coordinator's conversation ID.
 func extractConversationIDFromLog(logPath string) string {
+	id, _ := extractConversationIDFromLogWithSource(logPath)
+	return id
+}
+
+func extractConversationIDFromLogWithSource(logPath string) (convID string, fromUserMsg bool) {
 	logPath = strings.TrimSpace(logPath)
 	if logPath == "" {
-		return ""
+		return "", false
 	}
 	f, err := os.Open(logPath)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer func() { _ = f.Close() }()
 
@@ -29,13 +37,51 @@ func extractConversationIDFromLog(logPath string) string {
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, 4*1024*1024))
 	if err != nil || len(raw) == 0 {
-		return ""
+		return "", false
 	}
-	matches := handoffLogConvIDRE.FindAllStringSubmatch(string(raw), -1)
+	text := string(raw)
+	if userMatches := handoffLogUserMsgConvIDRE.FindAllStringSubmatch(text, -1); len(userMatches) > 0 {
+		return strings.TrimSpace(userMatches[len(userMatches)-1][1]), true
+	}
+	matches := handoffLogConvIDRE.FindAllStringSubmatch(text, -1)
 	if len(matches) == 0 {
-		return ""
+		return "", false
 	}
-	return strings.TrimSpace(matches[len(matches)-1][1])
+	return strings.TrimSpace(matches[len(matches)-1][1]), false
+}
+
+// isChildConversationOf reports whether childID is recorded as a subagent or
+// swarm worker under parentID's .system_generated metadata directory.
+func isChildConversationOf(home, parentID, childID string) bool {
+	home = strings.TrimSpace(home)
+	parentID = strings.TrimSpace(parentID)
+	childID = strings.TrimSpace(childID)
+	if home == "" || !isSafeConversationIDSegment(parentID) || !isSafeConversationIDSegment(childID) || strings.EqualFold(parentID, childID) {
+		return false
+	}
+	quotedChild := `"` + childID + `"`
+	for _, surface := range []string{"antigravity-cli", "antigravity"} {
+		sysDir := filepath.Join(home, ".gemini", surface, "brain", parentID, ".system_generated")
+		subDir := filepath.Join(sysDir, "subagents")
+		if _, err := os.Stat(filepath.Join(subDir, childID+".json")); err == nil {
+			return true
+		}
+		if entries, err := os.ReadDir(subDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(lowerASCII(entry.Name()), ".json") {
+					continue
+				}
+				if raw, readErr := readBoundedRegularFile(filepath.Join(subDir, entry.Name()), maxSubagentMetaFileBytes); readErr == nil && strings.Contains(string(raw), quotedChild) {
+					return true
+				}
+			}
+		}
+		membersPath := filepath.Join(sysDir, "swarm", "members.json")
+		if raw, readErr := readBoundedRegularFile(membersPath, maxSwarmMetaBytes); readErr == nil && strings.Contains(string(raw), quotedChild) {
+			return true
+		}
+	}
+	return false
 }
 
 // findLatestConversationID locates the latest Antigravity CLI conversation ID

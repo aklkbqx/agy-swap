@@ -172,6 +172,8 @@ Full security details, network endpoints, and vulnerability reporting live in [S
 - [Directory bindings and parallel CLI sessions](https://agy-swap.aklkbqx.com/guides/parallel-sessions/)
 - [Troubleshooting HTTP 429, Keychain, VERIFY, and corporate proxies](https://agy-swap.aklkbqx.com/guides/troubleshooting/)
 - [Shell prompt statusline for Starship, tmux, and zsh](https://agy-swap.aklkbqx.com/guides/statusline-automation/)
+- [Supervised auto-swap, turn-boundary pre-compact, and context handoffs](https://agy-swap.aklkbqx.com/guides/auto-swap-handoff/)
+- [Install and run agy-swap on Windows (PowerShell, DPAPI, and session detection)](https://agy-swap.aklkbqx.com/guides/windows-setup/)
 - [Compare agy-swap with manual login and alternatives](https://agy-swap.aklkbqx.com/compare/)
 - [Full CLI, TUI, and proxy reference](docs/reference.md)
 

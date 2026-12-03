@@ -27,16 +27,25 @@ type runNowSession struct {
 	// compactor runs the proactive pre-compact on PTY sessions; nil when the
 	// session runs on the shared terminal.
 	compactor           *proactiveCompactor
+	swarmTracker        *swarmWorkerQuotaTracker
+	modeState           handoffModeState
+	chain               *HandoffChain
+	sawHealthyMCPTokens bool
+	nextCrossAccount    bool
+	lastSwapEpoch       int64
 	waitStdinParked     func()
 	activeModelOverride string
+	sessionStateOwned   bool
+	sessionStartedAt    string
 }
 
 // runRecovery is what the next launch needs after a recovery.
 type runRecovery struct {
-	Args           []string
-	History        recoveryHistory
-	AuthMismatches int
-	ResumeFallback pendingResumeFallback
+	Args             []string
+	History          recoveryHistory
+	AuthMismatches   int
+	ResumeFallback   pendingResumeFallback
+	CrossAccountPeer bool
 }
 
 // resolveRunExecutable finds the command a run target names, falling back to
@@ -83,6 +92,22 @@ func (a *Application) repairRunSessionToken(ctx context.Context) {
 	if a == nil || a.credentials == nil || a.store == nil {
 		return
 	}
+	if hasLiveLoginInProgress(a.paths) {
+		return
+	}
+	if lockPath := strings.TrimSpace(a.paths.SessionLock); lockPath != "" {
+		if err := ensurePrivateDir(filepath.Dir(lockPath)); err != nil {
+			return
+		}
+		lock, err := acquireFileLock(lockPath)
+		if err != nil {
+			return
+		}
+		defer func() { _ = lock.Close() }()
+	}
+	if hasLiveLoginInProgress(a.paths) {
+		return
+	}
 	storedActive := a.credentials.StoredActiveEmail()
 	if storedActive == "" {
 		return
@@ -102,8 +127,8 @@ func (a *Application) repairRunSessionToken(ctx context.Context) {
 	if err != nil || strings.TrimSpace(tok) == "" {
 		return
 	}
-	a.syncAccountLocalIdentity(storedActive)
-	if a.credentials.ApplyWithoutReload(ctx, tok, storedActive) {
+	installID, installUUID := a.resolveAccountIdentity(storedActive)
+	if a.credentials.applyUnlockedWithIdentity(ctx, tok, storedActive, installID, installUUID, false) {
 		fmt.Fprintf(a.Err, "agy-swap: repaired active session token for %s\n", storedActive)
 	}
 }
@@ -159,11 +184,81 @@ func (a *Application) finishChildAttemptCleanup(sessionEmail, sessionLogPath str
 			a.recordConversationOwner(seenConvID, sessionEmail, launchTime)
 		}
 	}
-	if createdSessionLog {
+	if createdSessionLog && sessionLogPath != "" {
 		if info, statErr := os.Stat(sessionLogPath); statErr == nil && info.Size() == 0 {
 			_ = os.Remove(sessionLogPath) // best-effort cleanup of empty log file
 		}
+		pruneSupervisorAttemptLogs(filepath.Dir(sessionLogPath), os.Getpid(), 2, sessionLogPath)
 	}
+}
+
+func initSessionModeStateFromArgs(args []string) handoffModeState {
+	var st handoffModeState
+	if strings.EqualFold(extractModeFlagFromArgs(args), "plan") {
+		st.PlanModeActive = true
+	}
+	if initPrompt := extractInitialPromptFromArgs(args); initPrompt != "" {
+		updateModeStateFromText(&st, initPrompt)
+		if lang := detectUserLanguage([]handoffTurn{{role: "user", text: initPrompt}}); lang != "" {
+			st.UserLanguage = lang
+		}
+	}
+	return st
+}
+
+func (a *Application) acquireSessionBootGate(ctx context.Context, s *runNowSession, attempt int, sessionEmail string) (*BootGateLease, error) {
+	if s == nil || !s.isAgyTarget || !isRealAgyBinary(s.execPath) {
+		return nil, nil
+	}
+	if rep := CheckMCPOAuthTokensHealth(a.paths); rep.LiveState == string(mcpFileValid) {
+		s.sawHealthyMCPTokens = true
+	}
+	allowMissingMCP := attempt > 0 && s.sawHealthyMCPTokens
+	crossPeer := s.nextCrossAccount
+	s.nextCrossAccount = false
+	swapEpoch := s.lastSwapEpoch
+	if swapEpoch == 0 && crossPeer {
+		swapEpoch = a.resolveSharedSwapEpoch(autoSwapNow())
+	}
+
+	cfg := s.settings.AutoSwap
+	if !cfg.BootGateEnabledOrDefault() {
+		_, _ = SnapshotOrRestoreMCPOAuthTokens(a.paths, allowMissingMCP)
+		return nil, nil
+	}
+	lastReportedSec := -1
+	lease, err := a.AcquireBootGate(ctx, BootGateOptions{
+		Enabled:                true,
+		MinGapMs:               cfg.BootGateMinGapMs,
+		HoldCapMs:              cfg.BootGateHoldCapMs,
+		CrossAccountPeer:       crossPeer,
+		SwapEpoch:              swapEpoch,
+		AllowMissingMCPRestore: allowMissingMCP,
+		OnWait: func(elapsed time.Duration) {
+			sec := int(elapsed / time.Second)
+			if sec == lastReportedSec {
+				return
+			}
+			lastReportedSec = sec
+			s.ui.UpdateWait(elapsed, "boot_gate")
+		},
+	})
+	s.ui.ClearWait()
+	if err != nil {
+		return nil, err
+	}
+	if lease != nil && lease.Waited() > 0 {
+		mem := probeHostMemoryFunc()
+		if hostMemoryPressureTier(mem) >= vmPressureWarn {
+			_ = a.AppendEnduranceEvent(EnduranceEventMemPressurePace, sessionEmail, map[string]any{
+				"waited_ms":     lease.Waited().Milliseconds(),
+				"vm_pressure":   mem.VMPressureLevel,
+				"swap_used_mb":  mem.SwapUsedMB,
+				"cross_account": crossPeer,
+			})
+		}
+	}
+	return lease, nil
 }
 
 // superviseRunNow launches the target and, under auto-swap, recovers each time
@@ -171,6 +266,21 @@ func (a *Application) finishChildAttemptCleanup(sessionEmail, sessionLogPath str
 // recovery gives up.
 func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int {
 	currentArgs := append([]string(nil), s.opts.RunArgs...)
+	s.swarmTracker = newSwarmWorkerQuotaTracker()
+	s.modeState = initSessionModeStateFromArgs(s.opts.RunArgs)
+	if s.autoSwapActive && s.isAgyTarget && strings.TrimSpace(a.paths.ChainsDirPath()) != "" {
+		if chain, err := LoadOrCreateHandoffChain(a.paths, "", s.cwd, os.Getpid()); err == nil && chain != nil {
+			s.chain = chain
+			defer func() {
+				if s.chain != nil {
+					_ = UpdateHandoffChain(a.paths, s.chain, HandoffChainUpdate{
+						ModeState: &s.modeState,
+						Status:    "completed",
+					}, HandoffRedactionSet{})
+				}
+			}()
+		}
+	}
 	var relay *stdinRelay
 	if a.shouldEnableSessionPTY(ctx, s) {
 		if relay = newSessionStdinRelay(a.In); relay != nil {
@@ -179,21 +289,61 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			s.compactor = a.newProactiveCompactor(s)
 		}
 	}
+	if s.autoSwapActive {
+		s.sessionStateOwned = true
+		s.sessionStartedAt = isoTime(autoSwapNow())
+		defer func() {
+			_ = RemoveSessionStateFile(a.paths, os.Getpid())
+		}()
+	}
 	var history recoveryHistory
 	var pendingFallback pendingResumeFallback
 	authMismatches := 0
+	lastWasOneShotFallback := false
 	for attempt := 0; ; attempt++ {
+		if s.swarmTracker != nil {
+			s.swarmTracker.Clear()
+		}
+		if s.compactor != nil {
+			s.compactor.SetAttempt(attempt)
+		}
+		bootHintEmail := ""
+		if a.credentials != nil {
+			bootHintEmail = a.credentials.StoredActiveEmail()
+		}
+		bootLease, gateErr := a.acquireSessionBootGate(ctx, s, attempt, bootHintEmail)
+		if gateErr != nil {
+			a.reconcileActiveSession(context.Background())
+			return a.finishRunExit(ctx, s.command, s.opts, gateErr)
+		}
 		if attempt > 0 && s.isAgyTarget {
 			a.repairRunSessionToken(ctx)
 		}
 		launchTime := autoSwapNow()
 		sessionEmail := a.resolveLaunchSessionEmail(ctx, s, currentArgs, launchTime)
+		if s.sessionStateOwned {
+			chainID := ""
+			if s.chain != nil {
+				chainID = s.chain.ChainID
+			}
+			_ = WriteSessionStateFile(a.paths, SessionStateRecord{
+				PID:       os.Getpid(),
+				Account:   sessionEmail,
+				State:     "active",
+				CWD:       s.cwd,
+				ChainID:   chainID,
+				SwapCount: attempt,
+				StartedAt: s.sessionStartedAt,
+			})
+		}
 		childArgs, sessionLogPath, createdSessionLog := a.prepareSessionLog(s, currentArgs, attempt, launchTime)
 		var initialLogOffset int64
 		if !createdSessionLog && sessionLogPath != "" {
 			initialLogOffset = logFileSize(sessionLogPath)
 		}
 		fallbackArmed := pendingFallback.armedFor(sessionEmail)
+		launchConvID := extractConversationArg(currentArgs)
+		hasSwarm := s.modeState.hasSlashMode("/swarm") || (launchConvID != "" && hasSwarmOrSubagents(a.paths.Home, launchConvID))
 		child := a.runManagedChildSession(ctx, managedLaunch{
 			ExecPath: s.execPath, Args: childArgs, WatchQuota: s.autoSwapActive,
 			LaunchTime: launchTime, SessionEmail: sessionEmail, SessionLogPath: sessionLogPath,
@@ -201,8 +351,47 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			AssessRecover: func(checkCtx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
 				return a.assessDrainForRecovery(checkCtx, s, history, sessionEmail, info, label, family, autoSwapNow())
 			},
-		}, managedRunOpts{ResumeFallbackArmed: fallbackArmed})
+		}, managedRunOpts{
+			ResumeFallbackArmed: fallbackArmed,
+			HasSwarm:            hasSwarm,
+			SwarmTracker:        s.swarmTracker,
+			OnAuthReady: func() {
+				if bootLease != nil {
+					bootLease.NotifyAuthReady()
+				}
+			},
+			OnCompletedTurn: func() {
+				if s.compactor != nil {
+					s.compactor.RecordCompletedTurn(sessionEmail)
+				}
+			},
+		})
+		if bootLease != nil {
+			bootLease.Release()
+		}
+		if s.isAgyTarget && isRealAgyBinary(s.execPath) {
+			if rep := CheckMCPOAuthTokensHealth(a.paths); rep.LiveState == string(mcpFileValid) {
+				s.sawHealthyMCPTokens = true
+			}
+		}
 		a.finishChildAttemptCleanup(sessionEmail, sessionLogPath, createdSessionLog, launchTime)
+		if len(child.ObservedUserInputs) > 0 {
+			turns := make([]handoffTurn, 0, len(child.ObservedUserInputs))
+			for _, text := range child.ObservedUserInputs {
+				updateModeStateFromText(&s.modeState, text)
+				turns = append(turns, handoffTurn{role: "user", text: text})
+			}
+			if lang := detectUserLanguage(turns); lang != "" {
+				s.modeState.UserLanguage = lang
+			}
+		}
+		attemptLifetime := autoSwapNow().Sub(launchTime)
+		if child.CompletedTurns > 0 {
+			authMismatches = 0
+		}
+		if s.autoSwapActive && (child.CompletedTurns > 0 || attemptLifetime >= zeroProgressMinChildLifetime) {
+			_ = a.recordZeroProgressSwap(child.CompletedTurns, attemptLifetime, false)
+		}
 		if child.FirstTurnCompleted || child.Class == agyErrClassTOS || child.Class == agyErrClassVerify {
 			pendingFallback.clear()
 		} else if s.autoSwapActive && ctx.Err() == nil && fallbackArmed &&
@@ -210,6 +399,7 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			reason := firstString(child.ResumeFallbackReason, "resumed session exited early before first turn")
 			if next, ok := a.runOneShotResumeFallback(s, &pendingFallback, reason); ok {
 				currentArgs = next.Args
+				lastWasOneShotFallback = true
 				continue
 			}
 		}
@@ -221,11 +411,13 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			return a.finishRunExit(ctx, s.command, s.opts, child.WaitErr)
 		}
 		pendingFallback.clear()
-		next, code, relaunch := a.recoverRunNow(ctx, s, child, history, authMismatches, sessionEmail, sessionLogPath, currentArgs)
+		next, code, relaunch := a.recoverRunNowWithContext(ctx, s, child, history, authMismatches, sessionEmail, sessionLogPath, currentArgs, attempt, launchTime, lastWasOneShotFallback)
+		lastWasOneShotFallback = false
 		if !relaunch {
 			return code
 		}
 		currentArgs, history, authMismatches, pendingFallback = next.Args, next.History, next.AuthMismatches, next.ResumeFallback
+		s.nextCrossAccount = next.CrossAccountPeer
 	}
 }
 
@@ -279,7 +471,12 @@ func (a *Application) recoverAuthMismatch(ctx context.Context, s *runNowSession,
 		return stop()
 	}
 	if adopted, ok := a.tryAdoptAuthMismatchPeer(ctx, s, accounts, child, authMismatches, currentArgs, swapStart); ok {
+		adopted.AuthMismatches = authMismatches
 		return adopted, 0, true
+	}
+	if hasLiveLoginInProgress(a.paths) {
+		s.ui.Skipped("halted", fmt.Sprintf("session authenticated as %s while account login is in progress; skipping token overwrite", conflicting))
+		return stop()
 	}
 	acc, ok := accounts.Get(expected)
 	if !ok {
@@ -291,8 +488,8 @@ func (a *Application) recoverAuthMismatch(ctx context.Context, s *runNowSession,
 		s.ui.Skipped("halted", fmt.Sprintf("session authenticated as %s and could not restore token for %s", conflicting, expected))
 		return stop()
 	}
-	a.syncAccountLocalIdentity(expected)
-	if !a.credentials.ApplyWithoutReload(ctx, tok, expected) {
+	applied := a.applySessionWithoutReloadGuarded(ctx, tok, expected)
+	if !applied {
 		s.ui.Skipped("halted", fmt.Sprintf("session authenticated as %s and could not restore token for %s", conflicting, expected))
 		return stop()
 	}
@@ -310,6 +507,10 @@ func (a *Application) recoverAuthMismatch(ctx context.Context, s *runNowSession,
 // stopped: retry or refresh on the same account, switch to another, or halt.
 // relaunch is false when the run ends with code instead.
 func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child runChildOutcome, prev recoveryHistory, authMismatches int, sessionEmail, sessionLogPath string, currentArgs []string) (next runRecovery, code int, relaunch bool) {
+	return a.recoverRunNowWithContext(ctx, s, child, prev, authMismatches, sessionEmail, sessionLogPath, currentArgs, 0, autoSwapNow(), false)
+}
+
+func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSession, child runChildOutcome, prev recoveryHistory, authMismatches int, sessionEmail, sessionLogPath string, currentArgs []string, attempt int, launchTime time.Time, lastWasOneShotFallback bool) (next runRecovery, code int, relaunch bool) {
 	swapStart := time.Now()
 	class := child.Class
 	if class == agyErrClassAuthMismatch {
@@ -320,11 +521,20 @@ func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child
 		return runRecovery{}, a.finishRunExit(ctx, s.command, s.opts, child.WaitErr), false
 	}
 	step := decideRecovery(class, prev, autoSwapNow())
+	convID := sessionConversationID(sessionLogPath, currentArgs, a.paths.Home, s.cwd)
+	seedCheckpoint, isProactive := "", false
+	if step != recoveryHalt {
+		convID, seedCheckpoint, isProactive = a.consumeProactiveCheckpoint(s, class, sessionEmail, convID)
+	}
+	bannerTrigger := child.Trigger
 	bannerFamily := ""
 	if class == agyErrClassQuota || class == agyErrClassRateLimit {
 		bannerFamily = child.Family
+	} else if isProactive && strings.TrimSpace(seedCheckpoint) == "" {
+		bannerTrigger = proactiveLowQuotaTrigger
+		bannerFamily = child.Family
 	}
-	s.ui.Start(child.Trigger, bannerFamily)
+	s.ui.Start(bannerTrigger, bannerFamily)
 	if step == recoveryHalt {
 		if (class == agyErrClassTOS || class == agyErrClassVerify) && !child.FatalPersisted {
 			a.handleFatalHaltPersistence(sessionEmail, class, child.FatalLine)
@@ -337,9 +547,6 @@ func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child
 		return runRecovery{}, 1, false
 	}
 
-	convID := sessionConversationID(sessionLogPath, currentArgs, a.paths.Home, s.cwd)
-	convID, seedCheckpoint, isProactive := a.consumeProactiveCheckpoint(s, class, sessionEmail, convID)
-
 	accounts, loadErr := a.store.Load(true)
 	if loadErr != nil {
 		return stop()
@@ -349,6 +556,17 @@ func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child
 	}
 	if step == recoveryRefresh && !a.refreshSessionAccount(ctx, accounts, sessionEmail) {
 		step = recoverySwitch
+	}
+	targetFamily := firstString(s.opts.Family, child.Family)
+	need := autoSwapNeed{Family: targetFamily, Model: firstString(child.Label, child.Model), Class: string(class)}
+	if attempt > 0 && step == recoverySwitch && class != agyErrClassProactive {
+		if !a.activeSessionMovedOffForProfile(ctx, s.settings, sessionEmail, s.opts.Profile, need) {
+			if a.recordZeroProgressSwapForAccount(sessionEmail, child.CompletedTurns, autoSwapNow().Sub(launchTime), lastWasOneShotFallback) {
+				st := a.loadAutoSwapState()
+				s.ui.Skipped("circuit_open", firstString(st.CircuitReason, "consecutive zero-progress swaps"))
+				return stop()
+			}
+		}
 	}
 
 	briefCh := a.startRecoveryHandoffBrief(s, accounts, step, convID, sessionEmail, seedCheckpoint)
@@ -361,17 +579,32 @@ func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child
 		}
 	}
 
-	targetFamily := firstString(s.opts.Family, child.Family)
 	targetEmail, adopted, fallbackSwap, swapPaced := sessionEmail, false, false, false
 	if step == recoverySwitch {
 		outcome, ok := a.executeRecoverySwitch(ctx, s, child, sessionEmail, targetFamily, briefCh)
 		if !ok {
-			return stop()
+			if ctx.Err() != nil {
+				return stop()
+			}
+			if class == agyErrClassProactive && outcome.Status != "circuit_open" &&
+				sessionEmail != "" && strings.TrimSpace(convID) != "" && a.canResumeProactiveAccount(sessionEmail) {
+				fmt.Fprintf(a.Err, "agy-swap: no backup ready after compact (%s); resuming %s...\n", firstString(outcome.Reason, outcome.Status), sessionEmail)
+				step = recoveryRetry
+				targetEmail = sessionEmail
+			} else {
+				a.reportSkippedRecoveryOutcome(s, outcome, briefCh)
+				return stop()
+			}
+		} else {
+			targetEmail, adopted, fallbackSwap, swapPaced = outcome.TargetEmail, outcome.Adopted, outcome.Fallback, outcome.paced
+			s.lastSwapEpoch = a.resolveSharedSwapEpoch(autoSwapNow())
 		}
-		targetEmail, adopted, fallbackSwap, swapPaced = outcome.TargetEmail, outcome.Adopted, outcome.Fallback, outcome.paced
+	}
+	if freshAccs, reloadErr := a.store.Load(false); reloadErr == nil && freshAccs != nil {
+		accounts = freshAccs
 	}
 	targetAcc := a.lookupRecoveryTargetAccount(accounts, targetEmail)
-	return a.finishRecoveryRelaunch(ctx, s, recoveryRelaunchSpec{
+	return a.finishRecoveryRelaunch(ctx, s, accounts, recoveryRelaunchSpec{
 		class:              class,
 		step:               step,
 		convID:             convID,
@@ -391,17 +624,34 @@ func (a *Application) recoverRunNow(ctx context.Context, s *runNowSession, child
 	}, briefCh), 0, true
 }
 
-func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSession, child runChildOutcome, sessionEmail, targetFamily string, briefCh <-chan handoffBriefMsg) (autoSwapOutcome, bool) {
+func (a *Application) canResumeProactiveAccount(email string) bool {
+	if a == nil || a.store == nil || strings.TrimSpace(email) == "" {
+		return false
+	}
+	accs, err := a.store.Load(false)
+	if err != nil || accs == nil {
+		return false
+	}
+	acc, ok := accs.Get(email)
+	if !ok || acc == nil || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
+		return false
+	}
+	if _, inelig := accountEligibility(acc); inelig {
+		return false
+	}
+	return true
+}
+
+func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSession, child runChildOutcome, sessionEmail, targetFamily string, _ <-chan handoffBriefMsg) (autoSwapOutcome, bool) {
 	if child.Class == agyErrClassQuota || child.Class == agyErrClassRateLimit {
 		a.applyRecovery429Cooldown(s, child, sessionEmail)
 	}
-	need := autoSwapNeed{Family: targetFamily, Model: firstString(child.Label, child.Model)}
+	need := autoSwapNeed{Family: targetFamily, Model: firstString(child.Label, child.Model), Class: string(child.Class)}
 	outcome, cancelled := a.awaitAutoSwapTarget(ctx, s, sessionEmail, need)
 	if cancelled {
 		return outcome, false
 	}
 	if !outcome.Swapped {
-		a.reportSkippedRecoveryOutcome(s, outcome, briefCh)
 		return outcome, false
 	}
 	return outcome, true
@@ -416,8 +666,67 @@ func (a *Application) startRecoveryHandoffBrief(s *runNowSession, accounts *Acco
 	if sameAccountResume {
 		return nil
 	}
-	redactEmails := a.handoffRedactEmails(accounts, sessionEmail)
-	return a.startHandoffBriefWithOptions(s, convID, seedCheckpoint, redactEmails)
+	redactionSet := a.buildHandoffRedactionSet(accounts, convID, sessionEmail)
+	speculativePaid := a.hasConfirmedPaidBackup(accounts, sessionEmail)
+	return a.startHandoffBriefWithSet(s, convID, seedCheckpoint, redactionSet, speculativePaid)
+}
+
+func (a *Application) buildHandoffRedactionSet(accounts *Accounts, convID string, extraEmails ...string) HandoffRedactionSet {
+	emails := a.handoffRedactEmails(accounts, extraEmails...)
+	var uuids []string
+	if id := strings.TrimSpace(convID); id != "" {
+		uuids = append(uuids, id)
+	}
+	var literals []string
+	seenLit := map[string]bool{}
+	addLit := func(raw string) {
+		v := strings.TrimSpace(raw)
+		if len(v) < minRedactionLiteralLen || seenLit[v] {
+			return
+		}
+		seenLit[v] = true
+		literals = append(literals, v)
+	}
+	if accounts == nil && a != nil && a.store != nil {
+		if loaded, err := a.store.Load(false); err == nil {
+			accounts = loaded
+		}
+	}
+	if accounts != nil {
+		for _, email := range accounts.Order {
+			acc := accounts.ByEmail[email]
+			if acc == nil {
+				continue
+			}
+			addLit(getString(acc, "installation_id"))
+			addLit(getString(acc, "installation_uuid"))
+			addLit(getString(acc, "project_id"))
+			if pc := getMap(acc["project_cache"]); pc != nil {
+				addLit(getString(pc, "project_id"))
+				addLit(getString(pc, "cloudaicompanionProject"))
+			}
+		}
+	}
+	return HandoffRedactionSet{
+		UUIDs:    uuids,
+		Emails:   emails,
+		Literals: literals,
+	}
+}
+
+func (a *Application) hasConfirmedPaidBackup(accounts *Accounts, excludeEmail string) bool {
+	if accounts == nil {
+		return false
+	}
+	for _, email := range accounts.Order {
+		if excludeEmail != "" && strings.EqualFold(email, excludeEmail) {
+			continue
+		}
+		if isConfirmedPaidAccount(accounts.ByEmail[email]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Application) applyRecovery429Cooldown(s *runNowSession, child runChildOutcome, sessionEmail string) {
@@ -484,27 +793,63 @@ type recoveryRelaunchSpec struct {
 	swapStart          time.Time
 }
 
-func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSession, spec recoveryRelaunchSpec, briefCh <-chan handoffBriefMsg) runRecovery {
+func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSession, accounts *Accounts, spec recoveryRelaunchSpec, briefCh <-chan handoffBriefMsg) runRecovery {
 	owner := a.recordConversationOwner(spec.convID, spec.sessionEmail, autoSwapNow())
+	if owner == "" && (spec.step == recoveryRetry || spec.step == recoveryRefresh) && spec.sessionEmail != "" && strings.EqualFold(spec.sessionEmail, spec.targetEmail) {
+		owner = spec.sessionEmail
+	}
 	sameAccount := owner != "" && spec.targetEmail != "" && strings.EqualFold(owner, spec.targetEmail)
-	targetIsFree := a.isAccountFreeTier(spec.targetEmail)
-	handoffMode := resolveRelaunchHandoffMode(
+	handoffMode := a.resolveSessionRelaunchHandoffMode(
+		accounts,
 		s.handoffMode,
 		owner,
 		spec.targetEmail,
+		spec.convID,
 		s.settings.AutoSwap.AllowCrossAccountResume,
-		targetIsFree,
 	)
-	if !sameAccount && s.handoffMode == "resume" && s.settings.AutoSwap.AllowCrossAccountResume && targetIsFree && a.Err != nil {
-		fmt.Fprintf(a.Err, "agy-swap: target %s is Free-tier; falling back from cross-account --resume to 2-tier clean-summary handoff\n", spec.targetEmail)
+	if !sameAccount && s.handoffMode == "resume" && s.settings.AutoSwap.AllowCrossAccountResume && handoffMode == "clean-summary" && a.Err != nil {
+		switch {
+		case hasSwarmOrSubagents(a.paths.Home, spec.convID):
+			fmt.Fprintf(a.Err, "agy-swap: active swarm/subagent state detected; forcing 2-tier clean-summary handoff for cross-account switch to %s\n", spec.targetEmail)
+		case a.isAccountFreeTier(spec.targetEmail):
+			fmt.Fprintf(a.Err, "agy-swap: target %s is Free-tier; falling back from cross-account --resume to 2-tier clean-summary handoff\n", spec.targetEmail)
+		default:
+			fmt.Fprintf(a.Err, "agy-swap: source or target %s is not a confirmed paid account; falling back from cross-account --resume to 2-tier clean-summary handoff\n", spec.targetEmail)
+		}
 	}
 	crossAccount := handoffMode == "resume" && !sameAccount
 	if crossAccount && s.compactor != nil {
 		// Defense-in-depth: never run /compact on Account B when resuming Account A's trajectory.
 		s.compactor.markAttempted(spec.targetEmail)
 	}
-	handoffFile, briefRes := a.collectHandoffBrief(s, handoffMode, crossAccount, briefCh)
-	if handoffMode == "resume" && briefCh == nil && strings.TrimSpace(spec.convID) != "" {
+	targetConfirmedPaid := isConfirmedPaidAccount(spec.targetAccount)
+	if !targetConfirmedPaid && spec.targetAccount == nil {
+		targetConfirmedPaid = a.isAccountConfirmedPaid(spec.targetEmail)
+	}
+
+	handoffFile, briefRes, orchHints := a.collectHandoffBriefFull(s, handoffMode, crossAccount, targetConfirmedPaid, spec.targetEmail, briefCh)
+	var reviveHints sessionResumeReviveHints
+	if handoffMode == "resume" && sameAccount && strings.TrimSpace(spec.convID) != "" {
+		detected := DetectSessionOrchestrationHints(a.paths.Home, spec.convID, s.cwd)
+		reviveHints = toSessionResumeReviveHints(detected)
+		if briefCh == nil {
+			scan := newHandoffTranscriptScan(s.cwd)
+			scan.readTranscript(a.paths.Home, spec.convID)
+			updateModeStateFromScan(&s.modeState, scan)
+			if scan.planModeExplicit {
+				s.modeState.PlanModeActive = scan.planModeActive
+			}
+			briefRes.ActiveWork = detectTranscriptActiveWork(
+				a.paths.Home,
+				spec.convID,
+				s.cwd,
+				extractInitialPromptFromArgs(s.opts.RunArgs),
+			) || detected.SwarmActive || detected.AliveSubagents > 0 || detected.InterruptedTasks > 0 ||
+				(s.chain != nil && s.chain.HasUnattendedMode())
+		} else if detected.SwarmActive || detected.AliveSubagents > 0 || detected.InterruptedTasks > 0 {
+			briefRes.ActiveWork = true
+		}
+	} else if handoffMode == "resume" && briefCh == nil && strings.TrimSpace(spec.convID) != "" {
 		briefRes.ActiveWork = detectTranscriptActiveWork(
 			a.paths.Home,
 			spec.convID,
@@ -512,6 +857,12 @@ func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSessi
 			extractInitialPromptFromArgs(s.opts.RunArgs),
 		)
 	}
+
+	slashPrefix := ""
+	if handoffMode == "clean-summary" {
+		slashPrefix = selectRelaunchSlashPrefix(s.modeState, len(orchHints.UnfinishedWorkers), briefRes.ActiveWork, targetConfirmedPaid)
+	}
+
 	if spec.class == agyErrClassProactive && !sameAccount && !spec.swapPaced {
 		autoSwapPaceSleep(ctx, autoSwapJitter(s.settings.AutoSwap))
 	}
@@ -524,6 +875,8 @@ func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSessi
 		switchMode = "retried"
 	case spec.adopted:
 		switchMode = "adopted"
+	case sameAccount && spec.step == recoverySwitch:
+		switchMode = "retried"
 	}
 	uiHandoffMode := handoffMode
 	if handoffMode == "clean-summary" && spec.forceClean && (spec.hasSeedCP || strings.Contains(briefRes.Markdown, "## Checkpoint Digest")) {
@@ -531,18 +884,43 @@ func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSessi
 	}
 	s.ui.Switched(switchMode, spec.targetEmail, tierLabel, remPct, remKnown, time.Since(spec.swapStart), briefRes, uiHandoffMode)
 
-	args, resumeFallback := buildRelaunchArgsAndFallback(s, spec, handoffMode, handoffFile, briefRes)
+	args, resumeFallback := buildRelaunchArgsAndFallbackWithHints(s, spec, handoffMode, handoffFile, briefRes, s.modeState, slashPrefix, reviveHints)
 	return runRecovery{
-		Args:           args,
-		History:        recoveryHistory{Class: spec.class, At: autoSwapNow(), Step: spec.step},
-		ResumeFallback: resumeFallback,
+		Args:             args,
+		History:          recoveryHistory{Class: spec.class, At: autoSwapNow(), Step: spec.step},
+		ResumeFallback:   resumeFallback,
+		CrossAccountPeer: !sameAccount && spec.adopted,
 	}
+}
+
+// resolveSharedSwapEpoch derives a shared cross-process swap epoch from
+// runtime-state.json's LastSwapAt when recent (within bootGateBurstWindow) so
+// concurrent follower peers share one SwapEpoch and advance BootSeq cleanly.
+func (a *Application) resolveSharedSwapEpoch(now time.Time) int64 {
+	if now.IsZero() {
+		now = autoSwapNow()
+	}
+	if a != nil && a.store != nil {
+		if st := a.loadAutoSwapState(); strings.TrimSpace(st.LastSwapAt) != "" {
+			if lastAt, err := parseUTC(st.LastSwapAt); err == nil && !lastAt.IsZero() {
+				if age := now.Sub(lastAt); age >= -5*time.Second && age <= bootGateBurstWindow {
+					return lastAt.UTC().UnixNano()
+				}
+			}
+		}
+	}
+	return now.UTC().UnixNano()
 }
 
 // sessionConversationID finds the conversation the stopped session was in:
 // from its log, from the launch arguments, or the latest one for cwd.
 func sessionConversationID(logPath string, args []string, home, cwd string) string {
-	if id := extractConversationIDFromLog(logPath); id != "" {
+	if id, fromUserMsg := extractConversationIDFromLogWithSource(logPath); id != "" {
+		if !fromUserMsg {
+			if fallback := firstString(extractConversationArg(args), findLatestConversationID(home, cwd)); fallback != "" && !strings.EqualFold(fallback, id) && isChildConversationOf(home, fallback, id) {
+				return fallback
+			}
+		}
 		return id
 	}
 	if id := extractConversationArg(args); id != "" {
@@ -552,14 +930,46 @@ func sessionConversationID(logPath string, args []string, home, cwd string) stri
 }
 
 type handoffBriefMsg struct {
-	res handoffBriefResult
-	err error
+	res             handoffBriefResult
+	err             error
+	modeState       handoffModeState
+	orch            SessionOrchestrationResult
+	redactionSet    HandoffRedactionSet
+	scan            *handoffTranscriptScan
+	opts            handoffBriefOptions
+	extra           handoffBriefExtra
+	convID          string
+	speculativePaid bool
 }
 
-// startHandoffBriefWithOptions builds the 2-Tier clean-summary handoff in the
+func cloneHandoffChainSnapshot(c *HandoffChain) *HandoffChain {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.GoalAnchor.ModeState = c.GoalAnchor.ModeState.clone()
+	cp.GoalAnchor.Refinements = append([]string(nil), c.GoalAnchor.Refinements...)
+	cp.GoalAnchor.QADecisions = append([]handoffQAPair(nil), c.GoalAnchor.QADecisions...)
+	cp.FailedApproaches = append([]string(nil), c.FailedApproaches...)
+	cp.TouchedFiles = append([]string(nil), c.TouchedFiles...)
+	cp.ReferencedBriefs = append([]string(nil), c.ReferencedBriefs...)
+	cp.ReferencedMedia = append([]string(nil), c.ReferencedMedia...)
+	return &cp
+}
+
+func hasPaidOnlySlashModes(st handoffModeState) bool {
+	for _, m := range st.ActiveSlashModes {
+		if isPaidOnlySlashMode(m) {
+			return true
+		}
+	}
+	return false
+}
+
+// startHandoffBriefWithSet builds the 2-Tier clean-summary handoff in the
 // background while the swap runs (including under opt-in cross-account resume
 // so the 1-shot clean fallback ladder has 0ms latency).
-func (a *Application) startHandoffBriefWithOptions(s *runNowSession, convID, seedCheckpoint string, redactEmails []string) <-chan handoffBriefMsg {
+func (a *Application) startHandoffBriefWithSet(s *runNowSession, convID, seedCheckpoint string, baseSet HandoffRedactionSet, speculativePaid bool) <-chan handoffBriefMsg {
 	ch := make(chan handoffBriefMsg, 1)
 	budget := s.settings.AutoSwap.HandoffMaxBytes
 	if budget <= 0 {
@@ -570,11 +980,60 @@ func (a *Application) startHandoffBriefWithOptions(s *runNowSession, convID, see
 		ContextMaxBytes: defaultHandoffContextMaxBytes,
 		SeedCheckpoint:  seedCheckpoint,
 		FallbackPrompt:  extractInitialPromptFromArgs(s.opts.RunArgs),
-		RedactEmails:    append([]string(nil), redactEmails...),
+		RedactEmails:    append([]string(nil), baseSet.Emails...),
 	}
+	origArgs := append([]string(nil), s.opts.RunArgs...)
+	modeSnapshot := s.modeState.clone()
+	chainSnapshot := cloneHandoffChainSnapshot(s.chain)
 	go func(home, cwd string) {
-		res, err := buildCleanHandoffBriefWithOptions(home, convID, cwd, opts)
-		ch <- handoffBriefMsg{res: res, err: err}
+		redactionSet := baseSet.Merge(HandoffRedactionSet{})
+		var orch SessionOrchestrationResult
+		if strings.TrimSpace(convID) != "" {
+			orch = HarvestSessionOrchestration(home, convID, cwd, "", &redactionSet)
+		}
+		scan := newHandoffTranscriptScan(cwd)
+		scan.readTranscript(home, convID)
+		updateModeStateFromScan(&modeSnapshot, scan)
+		if scan.planModeExplicit {
+			modeSnapshot.PlanModeActive = scan.planModeActive
+		}
+		if orch.Hints.SwarmActive {
+			modeSnapshot.addSlashMode("/swarm")
+		}
+		if chainSnapshot != nil {
+			applyHandoffChainUpdate(chainSnapshot, HandoffChainUpdate{
+				Scan:           scan,
+				FallbackPrompt: opts.FallbackPrompt,
+				OrigArgs:       origArgs,
+				ModeState:      &modeSnapshot,
+				IncrementGen:   true,
+				Status:         "active",
+			}, redactionSet)
+		}
+		extra := handoffBriefExtra{
+			ForceActiveWork:     orch.Active || orch.Hints.SwarmActive || orch.Hints.AliveSubagents > 0 || orch.Hints.InterruptedTasks > 0,
+			RedactionSet:        redactionSet,
+			Chain:               chainSnapshot,
+			PreScanned:          scan,
+			OrchestrationTier1:  orch.Tier1Markdown,
+			OrchestrationTier2:  orch.Tier2Markdown,
+			ExtraStagedFiles:    orch.StagedPatches,
+			TargetConfirmedPaid: speculativePaid,
+			UnfinishedWorkers:   len(orch.Hints.UnfinishedWorkers),
+		}
+		res, err := buildCleanHandoffBriefWithChain(home, convID, cwd, opts, extra)
+		ch <- handoffBriefMsg{
+			res:             res,
+			err:             err,
+			modeState:       modeSnapshot,
+			orch:            orch,
+			redactionSet:    redactionSet,
+			scan:            scan,
+			opts:            opts,
+			extra:           extra,
+			convID:          convID,
+			speculativePaid: speculativePaid,
+		}
 	}(a.paths.Home, s.cwd)
 	return ch
 }
@@ -583,20 +1042,147 @@ func (a *Application) startHandoffBriefWithOptions(s *runNowSession, convID, see
 // Tier-2 (-context.md) with mode 0600. On cross-account resume it also writes
 // the pre-built brief so the 1-shot clean fallback can relaunch in 0ms.
 func (a *Application) collectHandoffBrief(s *runNowSession, handoffMode string, crossAccount bool, briefCh <-chan handoffBriefMsg) (file string, res handoffBriefResult) {
+	file, res, _ = a.collectHandoffBriefFull(s, handoffMode, crossAccount, true, "", briefCh)
+	return file, res
+}
+
+func (a *Application) collectHandoffBriefFull(s *runNowSession, handoffMode string, crossAccount, targetConfirmedPaid bool, targetEmail string, briefCh <-chan handoffBriefMsg) (file string, res handoffBriefResult, orchHints SessionOrchestrationHints) {
 	if handoffMode == "resume" && crossAccount {
 		fmt.Fprintln(a.Err, "agy-swap: warning: --handoff=resume reuses conversation trajectory across accounts.")
 	}
 	if briefCh == nil {
-		return "", handoffBriefResult{}
+		return "", handoffBriefResult{}, SessionOrchestrationHints{}
 	}
 	msg := <-briefCh
 	if msg.err != nil {
-		return "", handoffBriefResult{}
+		return "", handoffBriefResult{}, SessionOrchestrationHints{}
 	}
-	if written, _, err := writeHandoffBriefWithContext(a.paths.Home, s.cwd, msg.res.Markdown, msg.res.ContextMarkdown); err == nil {
+	if !targetConfirmedPaid && msg.speculativePaid && hasPaidOnlySlashModes(msg.modeState) {
+		prevStaged := append([]string(nil), msg.res.StagedFiles...)
+		msg.extra.TargetConfirmedPaid = false
+		if rebuilt, err := buildCleanHandoffBriefWithChain(a.paths.Home, msg.convID, s.cwd, msg.opts, msg.extra); err == nil {
+			msg.res = rebuilt
+			cleanupOrphanedSpeculativeStagingDirs(a.paths.Home, prevStaged, rebuilt.StagedFiles)
+		}
+	}
+	s.modeState = msg.modeState.clone()
+	written, ctxWritten, writeErr := writeHandoffBriefWithContextAndProtectedMedia(
+		a.paths.Home,
+		s.cwd,
+		msg.res.Markdown,
+		msg.res.ContextMarkdown,
+		msg.redactionSet,
+		msg.res.StagedFiles,
+	)
+	if writeErr == nil {
 		file = written
 	}
-	return file, msg.res
+	if s.chain != nil {
+		_ = UpdateHandoffChain(a.paths, s.chain, HandoffChainUpdate{
+			Scan:           msg.scan,
+			FallbackPrompt: msg.opts.FallbackPrompt,
+			OrigArgs:       s.opts.RunArgs,
+			ModeState:      &s.modeState,
+			BriefPath:      file,
+			ContextPath:    ctxWritten,
+			StagedMedia:    msg.res.StagedFiles,
+			IncrementGen:   true,
+			Status:         "active",
+		}, msg.redactionSet)
+		_ = a.AppendEnduranceEvent(EnduranceEventHandoffChainStep, targetEmail, map[string]any{
+			"generation":     s.chain.Generation,
+			"handoff_mode":   handoffMode,
+			"active_work":    msg.res.ActiveWork,
+			"swarm_active":   msg.orch.Hints.SwarmActive,
+			"staged_patches": len(msg.orch.StagedPatches),
+		})
+	}
+	return file, msg.res, msg.orch.Hints
+}
+
+// directMediaStagingChild normalizes a staged file path under
+// ~/.gemini/agy-swap/handoffs/media/<dir>/... up to its direct child directory
+// (<root>/<dir>). It returns false for paths outside mediaRoot or files
+// directly inside mediaRoot with no child directory component.
+func directMediaStagingChild(path, mediaRoot, resolvedRoot string) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	cleanP := filepath.Clean(path)
+	sep := string(filepath.Separator)
+	for _, root := range []string{mediaRoot, resolvedRoot} {
+		if root == "" {
+			continue
+		}
+		rel, err := filepath.Rel(root, cleanP)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+sep) {
+			continue
+		}
+		top, rest, hasRest := strings.Cut(rel, sep)
+		if !hasRest || rest == "" || top == "" || top == "." || top == ".." {
+			return "", false
+		}
+		return filepath.Join(root, top), true
+	}
+	return "", false
+}
+
+// cleanupOrphanedSpeculativeStagingDirs removes staging directories created by
+// a discarded speculative paid handoff build when a non-paid rebuild produces
+// different staged media directories. Removal is strictly bounded to direct,
+// non-symlink child directories under ~/.gemini/agy-swap/handoffs/media/, and
+// normalizes nested paths (e.g. <dir>/patches/w.patch) to their direct child
+// <dir> so shared directories are never deleted.
+func cleanupOrphanedSpeculativeStagingDirs(home string, prevStaged, nextStaged []string) {
+	home = strings.TrimSpace(home)
+	if home == "" || len(prevStaged) == 0 {
+		return
+	}
+	mediaRoot := filepath.Clean(filepath.Join(home, ".gemini", "agy-swap", "handoffs", handoffMediaDirName))
+	resolvedRoot, err := filepath.EvalSymlinks(mediaRoot)
+	if err != nil {
+		return
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+
+	keepDirs := make(map[string]bool, len(nextStaged)*2)
+	for _, p := range nextStaged {
+		if child, ok := directMediaStagingChild(p, mediaRoot, resolvedRoot); ok {
+			keepDirs[child] = true
+			if resolved, rErr := filepath.EvalSymlinks(child); rErr == nil {
+				keepDirs[filepath.Clean(resolved)] = true
+			}
+		}
+		if dir := filepath.Dir(filepath.Clean(p)); dir != "" {
+			if resolvedParent, rErr := filepath.EvalSymlinks(dir); rErr == nil {
+				if child, ok := directMediaStagingChild(filepath.Join(resolvedParent, filepath.Base(p)), mediaRoot, resolvedRoot); ok {
+					keepDirs[child] = true
+				}
+			}
+		}
+	}
+
+	seen := map[string]bool{}
+	for _, p := range prevStaged {
+		childDir, ok := directMediaStagingChild(p, mediaRoot, resolvedRoot)
+		if !ok || seen[childDir] || keepDirs[childDir] {
+			continue
+		}
+		seen[childDir] = true
+		info, lErr := os.Lstat(childDir)
+		if lErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		resolvedDir, rErr := filepath.EvalSymlinks(childDir)
+		if rErr != nil {
+			continue
+		}
+		resolvedDir = filepath.Clean(resolvedDir)
+		if keepDirs[resolvedDir] || resolvedDir == resolvedRoot || filepath.Dir(resolvedDir) != resolvedRoot {
+			continue
+		}
+		_ = os.RemoveAll(childDir)
+	}
 }
 
 // refreshSessionAccount refreshes email's sign-in and makes it active again
@@ -607,6 +1193,9 @@ func (a *Application) refreshSessionAccount(ctx context.Context, accounts *Accou
 		return false
 	}
 	if failures := a.quota.RefreshEmails(ctx, accounts, []string{email}); failures[email] != "" {
+		if authInvalidationError(errors.New(failures[email])) {
+			a.markAccountReauthRequired(email)
+		}
 		return false
 	}
 	reloaded, err := a.store.Load(false)
@@ -621,22 +1210,369 @@ func (a *Application) refreshSessionAccount(ctx context.Context, accounts *Accou
 	if err != nil || strings.TrimSpace(tok) == "" {
 		return false
 	}
-	a.syncAccountLocalIdentity(email)
-	return a.credentials.ApplyWithoutReload(ctx, tok, email)
+	return a.applySessionWithoutReloadGuarded(ctx, tok, email)
+}
+
+func (a *Application) applySessionWithoutReloadGuarded(ctx context.Context, tok, email string) bool {
+	if a == nil || a.credentials == nil || strings.TrimSpace(tok) == "" || strings.TrimSpace(email) == "" {
+		return false
+	}
+	if hasLiveLoginInProgress(a.paths) {
+		return false
+	}
+	if lockPath := strings.TrimSpace(a.paths.SessionLock); lockPath != "" {
+		if err := ensurePrivateDir(filepath.Dir(lockPath)); err != nil {
+			return false
+		}
+		lock, err := acquireFileLock(lockPath)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = lock.Close() }()
+	}
+	if hasLiveLoginInProgress(a.paths) {
+		return false
+	}
+	installID, installUUID := a.resolveAccountIdentity(email)
+	return a.credentials.applyUnlockedWithIdentity(ctx, tok, email, installID, installUUID, false)
+}
+
+func (a *Application) clearExpiredAuto429Limits(email, family string, now time.Time) {
+	if a == nil || a.store == nil || strings.TrimSpace(email) == "" {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		accs, err := a.store.Load(false)
+		if err != nil || accs == nil {
+			return
+		}
+		acc, ok := accs.Get(email)
+		if !ok || acc == nil {
+			return
+		}
+		limits := getMap(acc["quota_limits"])
+		if len(limits) == 0 {
+			return
+		}
+		changed := false
+		for key, raw := range limits {
+			lim := getMap(raw)
+			if lim == nil {
+				continue
+			}
+			source := strings.ToLower(strings.TrimSpace(getString(lim, "source")))
+			if source != "auto_429" {
+				continue
+			}
+			limFam := strings.TrimSpace(getString(lim, "family"))
+			if family != "" && limFam != "" && !familiesOverlap(acc, limFam, family) {
+				continue
+			}
+			resetAt, parseErr := parseUTC(getString(lim, "reset_at"))
+			if parseErr == nil && !resetAt.After(now) {
+				delete(limits, key)
+				changed = true
+			}
+		}
+		if !changed {
+			return
+		}
+		if len(limits) == 0 {
+			delete(acc, "quota_limits")
+		} else {
+			acc["quota_limits"] = limits
+		}
+		accs.Set(email, acc)
+		saveErr := a.store.Save(accs)
+		if saveErr == nil || !errors.Is(saveErr, errStoreConflict) {
+			return
+		}
+	}
+}
+
+var (
+	autoSwapWakeSubPoll    = time.Second
+	autoSwapHotWakeStagger = pidHotWakeJitter
+)
+
+// pidHotWakeJitter returns a deterministic 0-300ms per-PID wake stagger on hot
+// pool-change wakes so concurrent waiting terminals elect one leader and peers
+// adopt without colliding on disk or swap budgets.
+func pidHotWakeJitter(pid int) time.Duration {
+	if pid <= 0 {
+		return 0
+	}
+	return time.Duration((pid*97+13)%301) * time.Millisecond
+}
+
+func (a *Application) newPoolChangeWatch() *MultiFileWatch {
+	if a == nil {
+		return nil
+	}
+	var paths []string
+	add := func(p string) {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	add(a.paths.Accounts)
+	if a.store != nil {
+		add(a.store.QuotaCachePath())
+	}
+	add(a.paths.RuntimeState)
+	add(a.paths.Settings)
+	add(a.paths.PoolWakePath())
+	if len(paths) == 0 {
+		return nil
+	}
+	w := NewMultiFileWatch(paths...)
+	w.Changed() // prime baseline fingerprints
+	return w
+}
+
+func (a *Application) newPoolStructuralWatch() *MultiFileWatch {
+	if a == nil {
+		return nil
+	}
+	var paths []string
+	add := func(p string) {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	add(a.paths.Accounts)
+	add(a.paths.Settings)
+	add(a.paths.PoolWakePath())
+	if len(paths) == 0 {
+		return nil
+	}
+	w := NewMultiFileWatch(paths...)
+	w.Changed() // prime baseline fingerprints
+	return w
+}
+
+// sleepOrWake sleeps up to d in bounded sub-poll steps (default 1s) using
+// autoSwapWaitSleep so unit test mocks remain intact while real wait screens
+// wake within <=1s of an account add or pool state change.
+func sleepOrWake(ctx context.Context, d time.Duration, watch *MultiFileWatch) (elapsed time.Duration, woke bool) {
+	if d <= 0 {
+		return 0, watch != nil && watch.Changed()
+	}
+	stepCap := autoSwapWakeSubPoll
+	if stepCap <= 0 {
+		stepCap = time.Second
+	}
+	rem := d
+	for rem > 0 {
+		step := min(rem, stepCap)
+		autoSwapWaitSleep(ctx, step)
+		elapsed += step
+		rem -= step
+		if ctx.Err() != nil {
+			return elapsed, false
+		}
+		if watch != nil && watch.Changed() {
+			return elapsed, true
+		}
+	}
+	return elapsed, false
+}
+
+func sameAccountResumeMinPct(cfg AutoSwapConfig) float64 {
+	minPct := cfg.SwitchOutPct
+	if minPct < 1 {
+		minPct = 1
+	}
+	return float64(minPct)
+}
+
+func (a *Application) poolChangeRevealedViableCandidate(
+	ctx context.Context,
+	fallbackSettings AppSettings,
+	sessionEmail, profileName string,
+	need autoSwapNeed,
+	structuralChange, allowFallbackPrompt bool,
+	now time.Time,
+	probedNoSnap map[string]bool,
+) bool {
+	if a == nil || a.store == nil {
+		return false
+	}
+	if now.IsZero() {
+		now = autoSwapNow()
+	}
+	settings := fallbackSettings
+	if loaded, err := a.loadSettings(); err == nil {
+		settings = loaded
+	}
+	if norm, err := normalizeSettings(settings); err == nil {
+		settings = norm
+	}
+	cfg := settings.AutoSwap
+	accs, err := a.store.Load(false)
+	if err != nil || accs == nil {
+		return false
+	}
+	if cfg.HaltOnTosViolation {
+		for _, email := range accs.Order {
+			if accountIsSuspended(accs.ByEmail[email]) {
+				// Wake immediately so resolveOrAttemptAutoSwapFor trips CircuitOpen fail-closed.
+				return true
+			}
+		}
+	}
+
+	allowed := map[string]bool{}
+	hasProfileScope := false
+	if profileName != "" && len(settings.Profiles) > 0 {
+		if _, ok := settings.Profiles[profileName]; ok {
+			hasProfileScope = true
+			for _, e := range scopedEligibleEmails(accs, settings, profileName, "") {
+				allowed[strings.ToLower(e)] = true
+			}
+		}
+	}
+
+	activeTierRank := -1
+	if sessionEmail != "" {
+		if activeAcc, ok := accs.Get(sessionEmail); ok && activeAcc != nil {
+			activeTierRank = accountTierRank(activeAcc)
+		}
+	}
+	switchIn := float64(cfg.SwitchInPct)
+	if cfg.SwitchInPct <= 0 {
+		switchIn = float64(defaultSettings().AutoSwap.SwitchInPct)
+	}
+	sameMinPct := sameAccountResumeMinPct(cfg)
+	checkModel := need.checksModel(accs)
+	requireConfirmedModel := checkModel && !allowFallbackPrompt && cfg.ModelPolicy != "allow-fallback"
+	staleWindow := candidateStaleWindow(settings)
+
+	for _, email := range accs.Order {
+		acc := accs.ByEmail[email]
+		if acc == nil || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
+			continue
+		}
+		if _, inelig := accountEligibility(acc); inelig {
+			continue
+		}
+		isSelf := sessionEmail != "" && strings.EqualFold(email, sessionEmail)
+		if !isSelf && hasProfileScope && !allowed[strings.ToLower(email)] {
+			continue
+		}
+		if !isSelf && accountIsProtected(acc) {
+			continue
+		}
+		if cfg.ExcludeFreeTier && accountIsFreeTier(acc) {
+			continue
+		}
+		_, hasSnap := quotaAge(acc, now)
+		if !isSelf && cfg.TierPolicy == "same-tier-only" && activeTierRank >= 0 && accountTierRank(acc) != activeTierRank {
+			if hasSnap || !structuralChange || resolveAccountTier(acc).Class != tierClassUnknown {
+				continue
+			}
+		}
+		if !hasSnap && structuralChange && !isSelf && a.quota != nil {
+			normEmail := normalizeEmail(email)
+			if probedNoSnap == nil || !probedNoSnap[normEmail] {
+				if probedNoSnap != nil {
+					probedNoSnap[normEmail] = true
+				}
+				refreshed, failure := a.refreshReactiveCandidateLocked(ctx, accs, email, checkModel, staleWindow, now)
+				if cfg.HaltOnTosViolation && accountIsSuspended(refreshed) {
+					return true
+				}
+				if failure != "" || refreshed == nil {
+					continue
+				}
+				acc = refreshed
+				if accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
+					continue
+				}
+				if _, ineligAfter := accountEligibility(acc); ineligAfter {
+					continue
+				}
+				if cfg.ExcludeFreeTier && accountIsFreeTier(acc) {
+					continue
+				}
+				if cfg.TierPolicy == "same-tier-only" && activeTierRank >= 0 && accountTierRank(acc) != activeTierRank {
+					continue
+				}
+			}
+		}
+		if !isSelf && checkModel {
+			match := accountModelMatch(acc, need.Model)
+			if requireConfirmedModel {
+				if match != modelMatchAvailable {
+					continue
+				}
+			} else if !allowFallbackPrompt && (match == modelMatchDisabled || match == modelMatchAbsent) {
+				if modelCatalogFresh(acc, now) {
+					continue
+				}
+			}
+		}
+		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
+			continue
+		}
+		pct, known := accountFamilyRemainingPctAt(acc, need.Family, now)
+		if !known {
+			continue
+		}
+		if isSelf {
+			if pct > sameMinPct {
+				return true
+			}
+			continue
+		}
+		if pct >= switchIn {
+			return true
+		}
+	}
+	return false
 }
 
 // awaitAutoSwapTarget asks for a swap target and, while the guardrails say to
-// wait (dwell, hourly budget, no candidate yet), waits up to MaxWaitSeconds,
-// stopping early once another session moves the account. cancelled reports
-// ctx ending during the wait.
+// wait (dwell, hourly/daily budget, pool reset), waits zero-HTTP up to
+// MaxWaitSeconds using MultiFileWatch, waking early on peer switches, cache
+// refreshes, newly added eligible accounts, or CircuitOpen, and probing under
+// .reactive-guard-refresh.lock with bounded clock-skew retries and same-account
+// post-reset resume.
 func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession, sessionEmail string, need autoSwapNeed) (outcome autoSwapOutcome, cancelled bool) {
 	maxWait := s.settings.AutoSwap.MaxWaitSeconds
 	if maxWait <= 0 {
-		maxWait = 7200
+		maxWait = defaultMaxWaitSeconds
 	}
 	outcome = a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
+	stateFileWritten := false
+	defer func() {
+		if !stateFileWritten {
+			return
+		}
+		if s.sessionStateOwned {
+			chainID := ""
+			if s.chain != nil {
+				chainID = s.chain.ChainID
+			}
+			_ = WriteSessionStateFile(a.paths, SessionStateRecord{
+				PID:       os.Getpid(),
+				Account:   firstString(outcome.TargetEmail, sessionEmail),
+				State:     "active",
+				CWD:       s.cwd,
+				ChainID:   chainID,
+				StartedAt: s.sessionStartedAt,
+			})
+		} else {
+			_ = RemoveSessionStateFile(a.paths, os.Getpid())
+		}
+	}()
+	userChoseModelWait := false
+	probedNoSnap := map[string]bool{}
 	for !outcome.Swapped {
-		if outcome.Status == "model_mismatch" && s.interactiveTTY && s.settings.AutoSwap.ModelPolicy == "ask" && outcome.Mismatch != nil {
+		if !userChoseModelWait && outcome.Status == "model_mismatch" && s.interactiveTTY && s.settings.AutoSwap.ModelPolicy == "ask" && outcome.Mismatch != nil {
 			next, enterWait, aborted := a.resolveModelMismatchInteractive(ctx, s, sessionEmail, need, outcome, maxWait)
 			if aborted {
 				s.ui.ClearWait()
@@ -646,24 +1582,143 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 			if outcome.Swapped || !enterWait {
 				break
 			}
+			if outcome.Status == "model_mismatch" {
+				userChoseModelWait = true
+			}
 		}
 		if outcome.WaitSeconds <= 0 || outcome.WaitSeconds > maxWait ||
-			!oneOf(outcome.Status, "dwell_wait", "hourly_budget_exceeded", "no_candidate", "model_mismatch") {
+			!oneOf(outcome.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded", "no_candidate", "all_exhausted_wait", "model_mismatch") {
 			break
 		}
-		remaining := time.Duration(outcome.WaitSeconds) * time.Second
+
+		waitDur := time.Duration(outcome.WaitSeconds) * time.Second
+		if !outcome.ResetAt.IsZero() {
+			wakeAt := wakeTimeWithJitter(outcome.ResetAt, firstString(outcome.RecoveryEmail, sessionEmail), os.Getpid())
+			if jittered := wakeAt.Sub(autoSwapNow()); jittered > waitDur && jittered <= time.Duration(maxWait)*time.Second+90*time.Second {
+				waitDur = jittered
+			}
+		}
+		waitUntil := autoSwapNow().Add(waitDur)
+		chainID := ""
+		if s.chain != nil {
+			chainID = s.chain.ChainID
+		}
+		startedAt := s.sessionStartedAt
+		if startedAt == "" {
+			startedAt = isoTime(autoSwapNow())
+		}
+		_ = WriteSessionStateFile(a.paths, SessionStateRecord{
+			PID:        os.Getpid(),
+			Account:    sessionEmail,
+			State:      "waiting_reset",
+			CWD:        s.cwd,
+			ChainID:    chainID,
+			WaitReason: outcome.Status,
+			ResumeAt:   isoTime(waitUntil),
+			StartedAt:  startedAt,
+		})
+		stateFileWritten = true
+		_ = a.AppendEnduranceEvent(EnduranceEventWaitForReset, sessionEmail, map[string]any{
+			"status":              outcome.Status,
+			"wait_seconds":        int(waitDur.Seconds()),
+			"recovery_email":      outcome.RecoveryEmail,
+			"same_account_resume": outcome.SameAccountResume,
+		})
+
+		watch := a.newPoolChangeWatch()
+		structWatch := a.newPoolStructuralWatch()
+		isResetWait := oneOf(outcome.Status, "no_candidate", "all_exhausted_wait", "model_mismatch")
+		sliceCap := 5 * time.Second
+		if !s.interactiveTTY && isResetWait && waitDur > 60*time.Second {
+			sliceCap = 60 * time.Second
+		}
+
+		remaining := waitDur
 		adoptedEarly := false
-		for remaining > 0 && !adoptedEarly {
+		circuitTripped := false
+		peerCacheReady := false
+		for remaining > 0 && !adoptedEarly && !circuitTripped && !peerCacheReady {
 			s.ui.UpdateWait(remaining, outcome.Status)
-			slice := min(remaining, 5*time.Second)
-			autoSwapWaitSleep(ctx, slice)
+			slice := min(remaining, sliceCap)
+			elapsed, filesChanged := sleepOrWake(ctx, slice, watch)
 			if ctx.Err() != nil {
 				s.ui.ClearWait()
 				return outcome, true
 			}
-			remaining -= slice
-			adoptedEarly = a.activeSessionMovedOffFor(ctx, s.settings, sessionEmail, need)
+			remaining -= elapsed
+			if filesChanged {
+				if st := a.loadAutoSwapState(); st.CircuitOpen {
+					circuitTripped = true
+					outcome = autoSwapOutcome{
+						Status: "circuit_open",
+						Reason: firstString(st.CircuitReason, "auto-swap circuit breaker opened while waiting"),
+					}
+					break
+				}
+			}
+			if a.activeSessionMovedOffForProfile(ctx, s.settings, sessionEmail, s.opts.Profile, need) {
+				adoptedEarly = true
+				break
+			}
+			if isResetWait && filesChanged {
+				structuralChanged := structWatch != nil && structWatch.Changed()
+				allowFB := !userChoseModelWait && s.settings.AutoSwap.ModelPolicy == "allow-fallback"
+				if a.poolChangeRevealedViableCandidate(ctx, s.settings, sessionEmail, s.opts.Profile, need, structuralChanged, allowFB, autoSwapNow(), probedNoSnap) {
+					peerCacheReady = true
+					break
+				}
+			}
 		}
+		if circuitTripped {
+			break
+		}
+
+		// When a peer terminal's cache refresh or account add woke us early,
+		// apply a small deterministic per-PID stagger (0-300ms) so one leader
+		// swaps while followers adopt, then immediately attempt resolution
+		// without entering the 4-retry clock-skew backoff loop.
+		if peerCacheReady {
+			if autoSwapHotWakeStagger != nil {
+				if stagger := autoSwapHotWakeStagger(os.Getpid()); stagger > 0 {
+					autoSwapWaitSleep(ctx, stagger)
+					if ctx.Err() != nil {
+						s.ui.ClearWait()
+						return outcome, true
+					}
+				}
+			}
+			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
+			if next.Swapped || next.Status == "circuit_open" {
+				outcome = next
+				break
+			}
+			if outcome.SameAccountResume {
+				if probed, handled, aborted := a.probePostResetWake(ctx, s, sessionEmail, need, outcome, false); aborted {
+					s.ui.ClearWait()
+					return probed, true
+				} else if handled && (probed.Swapped || probed.Status == "circuit_open") {
+					outcome = probed
+					break
+				}
+			}
+			outcome = next
+			continue
+		}
+
+		// Serialized post-wake probe for pool reset recovery with bounded
+		// 4-attempt clock-skew retry schedule and same-account post-reset resume.
+		if !adoptedEarly && (outcome.SameAccountResume || outcome.RecoveryEmail != "") && isResetWait {
+			if probed, handled, aborted := a.probePostResetWake(ctx, s, sessionEmail, need, outcome, true); aborted {
+				s.ui.ClearWait()
+				return probed, true
+			} else if handled {
+				outcome = probed
+				if outcome.Swapped || outcome.Status == "circuit_open" {
+					break
+				}
+			}
+		}
+
 		outcome = a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
 		if adoptedEarly && outcome.Swapped {
 			break
@@ -673,9 +1728,112 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 	return outcome, false
 }
 
+func (a *Application) probePostResetWake(
+	ctx context.Context,
+	s *runNowSession,
+	sessionEmail string,
+	need autoSwapNeed,
+	waitOutcome autoSwapOutcome,
+	allowClockSkewRetries bool,
+) (res autoSwapOutcome, handled, aborted bool) {
+	probeEmail := firstString(waitOutcome.RecoveryEmail, sessionEmail)
+	if probeEmail == "" {
+		return autoSwapOutcome{}, false, false
+	}
+	sameMinPct := sameAccountResumeMinPct(s.settings.AutoSwap)
+	maxRetries := 0
+	if allowClockSkewRetries {
+		maxRetries = len(poolResetClockSkewSchedule)
+	}
+	watch := a.newPoolChangeWatch()
+	structWatch := a.newPoolStructuralWatch()
+	probedNoSnap := map[string]bool{}
+	for retry := 0; retry <= maxRetries; retry++ {
+		if ctx.Err() != nil {
+			return waitOutcome, true, true
+		}
+		if st := a.loadAutoSwapState(); st.CircuitOpen {
+			return autoSwapOutcome{
+				Status: "circuit_open",
+				Reason: firstString(st.CircuitReason, "auto-swap circuit breaker is open"),
+			}, true, false
+		}
+		accounts, err := a.store.Load(true)
+		if err != nil || accounts == nil {
+			return autoSwapOutcome{}, false, false
+		}
+		acc, _ := accounts.Get(probeEmail)
+		if a.quota != nil {
+			refreshed, _ := a.refreshReactiveCandidateLocked(ctx, accounts, probeEmail, need.checksModel(accounts), 15*time.Second, autoSwapNow())
+			if ctx.Err() != nil {
+				return waitOutcome, true, true
+			}
+			if refreshed != nil {
+				acc = refreshed
+			}
+		}
+		if s.settings.AutoSwap.HaltOnTosViolation && accountIsSuspended(acc) {
+			reason := "suspended account detected: " + probeEmail
+			a.tripAutoSwapCircuitLocked(autoSwapNow(), reason)
+			return autoSwapOutcome{Status: "circuit_open", Reason: reason}, true, false
+		}
+		if waitOutcome.SameAccountResume && strings.EqualFold(probeEmail, sessionEmail) && acc != nil && !accountIsSuspended(acc) && !accountTokenReauthRequired(acc) {
+			if _, inelig := accountEligibility(acc); !inelig {
+				if pct, known := accountFamilyRemainingPctAt(acc, need.Family, autoSwapNow()); known && pct > sameMinPct {
+					a.clearExpiredAuto429Limits(sessionEmail, need.Family, autoSwapNow())
+					return autoSwapOutcome{
+						Swapped:           true,
+						TargetEmail:       sessionEmail,
+						Status:            "same_account_resume",
+						SameAccountResume: true,
+						Reason:            fmt.Sprintf("same account %s recovered (%.0f%% > %d%%) after pool reset", sessionEmail, pct, int(sameMinPct)),
+					}, true, false
+				}
+			}
+		}
+		if !waitOutcome.SameAccountResume {
+			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
+			if next.Swapped || next.Status == "circuit_open" {
+				return next, true, false
+			}
+		}
+		delay, ok := clockSkewRetryDelay(retry)
+		if !ok {
+			break
+		}
+		s.ui.UpdateWait(delay, "reset_probe_retry")
+		_, woke := sleepOrWake(ctx, delay, watch)
+		if ctx.Err() != nil {
+			return waitOutcome, true, true
+		}
+		if woke {
+			if st := a.loadAutoSwapState(); st.CircuitOpen {
+				return autoSwapOutcome{
+					Status: "circuit_open",
+					Reason: firstString(st.CircuitReason, "auto-swap circuit breaker opened while waiting"),
+				}, true, false
+			}
+			structuralChanged := structWatch != nil && structWatch.Changed()
+			allowFB := s.settings.AutoSwap.ModelPolicy == "allow-fallback"
+			if a.activeSessionMovedOffForProfile(ctx, s.settings, sessionEmail, s.opts.Profile, need) ||
+				a.poolChangeRevealedViableCandidate(ctx, s.settings, sessionEmail, s.opts.Profile, need, structuralChanged, allowFB, autoSwapNow(), probedNoSnap) {
+				next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
+				if next.Swapped || next.Status == "circuit_open" {
+					return next, true, false
+				}
+			}
+		}
+	}
+	return autoSwapOutcome{}, false, false
+}
+
 // activeSessionMovedOffFor reports whether the signed-in account moved to a
 // different saved account that is adoptable right now.
 func (a *Application) activeSessionMovedOffFor(ctx context.Context, settings AppSettings, sessionEmail string, need autoSwapNeed) bool {
+	return a.activeSessionMovedOffForProfile(ctx, settings, sessionEmail, "", need)
+}
+
+func (a *Application) activeSessionMovedOffForProfile(ctx context.Context, settings AppSettings, sessionEmail, profileName string, need autoSwapNeed) bool {
 	if sessionEmail == "" {
 		return false
 	}
@@ -693,7 +1851,7 @@ func (a *Application) activeSessionMovedOffFor(ctx context.Context, settings App
 	if norm, normErr := normalizeSettings(settings); normErr == nil {
 		settings = norm
 	}
-	return a.isAdoptableAccount(ctx, settings, accs, nowEmail, need, autoSwapNow())
+	return a.isAdoptableAccountForSession(ctx, settings, accs, nowEmail, sessionEmail, profileName, need, false, autoSwapNow())
 }
 
 // targetQuotaSummary is the tier and remaining quota shown for the account a

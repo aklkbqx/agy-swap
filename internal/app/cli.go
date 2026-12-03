@@ -83,7 +83,7 @@ func writerTerminal(writer io.Writer) bool {
 
 type cliArgs struct {
 	command, account, token, family, duration, group                            string
-	verbose, refresh, force, help, version                                      bool
+	verbose, refresh, force, help, version, jsonOut                             bool
 	legacyAdd, legacyList, legacyNext, legacySwitch, legacyStatus, legacyLogout bool
 	legacyRemove, stringSwitch                                                  string
 	updateCheck, limitClear, groupSet                                           bool
@@ -100,6 +100,9 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 	if len(argv) > 0 && (argv[0] == "--sync-session" || argv[0] == "session-sync" || argv[0] == "__session-sync") {
 		a.reconcileActiveSession(ctx)
 		return 0
+	}
+	if len(argv) > 0 && argv[0] == "serve" {
+		return a.cmdServe(ctx, argv[1:])
 	}
 	if isExtendedCommand(argv) {
 		a.syncQuotaSettings()
@@ -167,23 +170,43 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 	case "add":
 		code = a.cmdAdd(ctx, args)
 	case "list":
-		code = a.cmdList(ctx, args)
+		if args.jsonOut {
+			code = a.cmdListJSON(ctx, args, false)
+		} else {
+			code = a.cmdList(ctx, args)
+		}
 	case "limits":
-		code = a.cmdLimits(ctx, args)
+		if args.jsonOut {
+			code = a.cmdListJSON(ctx, args, true)
+		} else {
+			code = a.cmdLimits(ctx, args)
+		}
 	case "limit":
 		code = a.cmdSetLimit(ctx, args)
 	case "logout":
 		code = a.cmdLogout(ctx)
 	case "next":
-		code = a.cmdNext(ctx, args)
+		if args.jsonOut {
+			code = a.cmdNextJSON(ctx, args)
+		} else {
+			code = a.cmdNext(ctx, args)
+		}
 	case "switch":
-		code = a.cmdSwitch(ctx, args)
+		if args.jsonOut {
+			code = a.cmdSwitchJSON(ctx, args)
+		} else {
+			code = a.cmdSwitch(ctx, args)
+		}
 	case "verify":
 		code = a.cmdVerify(ctx, args)
 	case "remove":
 		code = a.cmdRemove(ctx, args)
 	case "status":
-		code = a.cmdStatus(ctx)
+		if args.jsonOut {
+			code = a.cmdStatusJSON(ctx)
+		} else {
+			code = a.cmdStatus(ctx)
+		}
 	case "update":
 		code = a.cmdUpdate(ctx, args)
 	default:
@@ -200,7 +223,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
                  doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
-                 history,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,install-agy,donate} ...
+                 history,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,install-agy,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
 
@@ -232,6 +255,7 @@ extended commands:
   run                 Launch a configured CLI target (e.g. 'agy-swap run -c', '--auto-swap')
   sessions            List active/idle local agy sessions and macOS session budget
   auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
+  serve               Run the loopback multi-provider swap daemon ('serve plist' prints LaunchAgent XML)
   install-agy         Download, verify, and install the Antigravity CLI (agy)
   donate              Show GitHub Sponsors support link (--open)
   completion          Print bash, zsh, fish, or PowerShell completion
@@ -301,6 +325,8 @@ func parseCLI(argv []string) (cliArgs, error) {
 			result.refresh = true
 		case "--force":
 			result.force = true
+		case "--json":
+			result.jsonOut = true
 		case "--restart-ide":
 			result.restartIDE = true
 		case "--no-restart-ide":

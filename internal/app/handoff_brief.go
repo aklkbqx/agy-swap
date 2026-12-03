@@ -6,6 +6,26 @@ import (
 	"unicode/utf8"
 )
 
+// handoffBriefExtra carries optional v3.0 continuity inputs for
+// buildCleanHandoffBriefWithChain while preserving 100% backward compatibility
+// for buildCleanHandoffBrief, buildCleanHandoffBriefWithCheckpoint, and
+// buildCleanHandoffBriefWithOptions.
+type handoffBriefExtra struct {
+	ForceActiveWork      bool
+	RedactionSet         HandoffRedactionSet
+	Chain                *HandoffChain
+	PreScanned           *handoffTranscriptScan
+	ModeHeader           string
+	GoalAnchorSection    string
+	GroundTruthSection   string
+	OrchestrationTier1   string
+	OrchestrationTier2   string
+	ExtraContextSections []string
+	ExtraStagedFiles     []string
+	TargetConfirmedPaid  bool
+	UnfinishedWorkers    int
+}
+
 func renderExchangeSection(turns []handoffTurn, stagedMedia []string, budget int) string {
 	if len(turns) == 0 && len(stagedMedia) == 0 {
 		return ""
@@ -134,9 +154,20 @@ func selectRecentExchangeEntries(recent []handoffTurn, rem int) []string {
 	return selected
 }
 
-func allocateSectionBudgets(avail int, rawLens [5]int) [5]int {
-	weights := [5]int{25, 15, 22, 23, 15}
-	var out [5]int
+// allocateBriefSectionBudgets partitions avail bytes across the 6 protected
+// Tier-1 slots:
+//   - [0] GoalAnchor (15%)
+//   - [1] GroundTruthLedger / Workspace Git State (20%)
+//   - [2] Live Progress & Active Plan (20%)
+//   - [3] Latest Exchange & Delta (20%)
+//   - [4] Checkpoint Digest (25%)
+//   - [5] Optional OrchestrationSection (when non-empty, shares proportionally)
+func allocateBriefSectionBudgets(avail int, rawLens [6]int) [6]int {
+	weights := [6]int{15, 20, 20, 20, 25, 0}
+	if rawLens[5] > 0 {
+		weights = [6]int{13, 16, 15, 16, 20, 20}
+	}
+	var out [6]int
 	if avail <= 0 {
 		return out
 	}
@@ -154,7 +185,7 @@ func allocateSectionBudgets(avail int, rawLens [5]int) [5]int {
 		used += out[i]
 	}
 	leftover := avail - used
-	for _, i := range []int{0, 3, 2, 1, 4} {
+	for _, i := range []int{0, 5, 3, 4, 2, 1} {
 		if leftover <= 0 {
 			break
 		}
@@ -191,6 +222,14 @@ func buildCleanHandoffBriefWithCheckpoint(home, convID, cwd string, maxBytes int
 // optional seedCheckpoint, fallback -i/-p prompt, and saved/active emails to
 // redact.
 func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBriefOptions) (handoffBriefResult, error) {
+	return buildCleanHandoffBriefWithChain(home, convID, cwd, opts, handoffBriefExtra{})
+}
+
+// buildCleanHandoffBriefWithChain builds the v3.0 2-Tier clean handoff brief
+// with full HandoffRedactionSet redaction, canonical GoalAnchor, recomputed
+// GroundTruthLedger, session mode/language header, optional swarm/worktree
+// orchestration sections, and post-compact activeWork continuity.
+func buildCleanHandoffBriefWithChain(home, convID, cwd string, opts handoffBriefOptions, extra handoffBriefExtra) (handoffBriefResult, error) {
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = defaultHandoffMaxBytes
@@ -200,8 +239,13 @@ func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBri
 		contextMaxBytes = defaultHandoffContextMaxBytes
 	}
 
-	scan := newHandoffTranscriptScan(cwd)
-	scan.readTranscript(home, convID)
+	var scan *handoffTranscriptScan
+	if extra.PreScanned != nil {
+		scan = extra.PreScanned.clone()
+	} else {
+		scan = newHandoffTranscriptScan(cwd)
+		scan.readTranscript(home, convID)
+	}
 	if trimmedSeed := strings.TrimSpace(opts.SeedCheckpoint); trimmedSeed != "" {
 		if !scan.seenCheckpoint || strings.TrimSpace(scan.latestCheckpoint) != trimmedSeed {
 			scan.resetForCheckpoint(trimmedSeed)
@@ -209,7 +253,7 @@ func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBri
 	}
 	if !scan.hasUserTurn() && strings.TrimSpace(opts.FallbackPrompt) != "" {
 		cleaned, uploads := parseUserInputWithUploads(opts.FallbackPrompt)
-		if cleaned != "" {
+		if cleaned != "" && !isSyntheticAutoSwapPrompt(cleaned) {
 			scan.turns = append([]handoffTurn{{role: "user", text: cleaned, uploads: uploads}}, scan.turns...)
 			if len(scan.turns) == 1 {
 				scan.lastTurnInterrupted = true
@@ -218,14 +262,29 @@ func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBri
 	}
 
 	activeSteps := scan.activeStepCount()
-	activeWork := activeSteps > 0 || scan.lastTurnInterrupted
+	activeWork := activeSteps > 0 ||
+		scan.hasIncompletePreCheckpointSteps() ||
+		scan.lastTurnInterrupted ||
+		extra.ForceActiveWork ||
+		(extra.Chain != nil && extra.Chain.HasUnattendedMode())
 	recentEdits, totalEdited := scan.recentEdits()
 	recentReads := scan.recentFilesRead()
 
-	replacements, stagedMedia, stagedArtifacts, allStaged := stageHandoffAssetsWithOptions(
-		home, convID, cwd, scan.turns, scan.referencedTexts(), opts.RedactEmails,
+	var baseUUIDs []string
+	if strings.TrimSpace(convID) != "" {
+		baseUUIDs = []string{convID}
+	}
+	redactionSet := extra.RedactionSet.Merge(HandoffRedactionSet{
+		UUIDs:  baseUUIDs,
+		Emails: opts.RedactEmails,
+	})
+
+	replacements, stagedMedia, stagedArtifacts, allStaged, _ := StageHandoffAssetsWithSet(
+		home, convID, cwd, scan.turns, scan.referencedTexts(), redactionSet,
 	)
-	scan.rewriteForHandoff(replacements, convID, opts.RedactEmails)
+	scan.rewriteForHandoffWithSet(replacements, redactionSet)
+	allStaged = mergeUniqueStrings(allStaged, extra.ExtraStagedFiles, false)
+
 	// Read slices after in-place redaction on scan fields.
 	recentCmds := scan.recentCommands()
 	recentQAs := scan.recentQAs()
@@ -235,17 +294,39 @@ func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBri
 	gitState := collectCompactGitStateForFiles(cwd, recentEdits)
 	taskPointer := collectTaskTrackerPointer(cwd)
 
-	header := renderBriefHeader(scan.cleanCwd, gitState.branch, convID, opts.RedactEmails, activeWork)
-	planSec := renderBriefPlanSection(scan.latestSteps, interruptedTools, stagedArtifacts, scan.latestPlan, taskPointer, convID, opts.RedactEmails)
-	deltaSec := renderBriefDeltaSection(scan.seenCheckpoint, recentEdits, recentCmds, recentQAs, recentReads, recentNonShell, convID, opts.RedactEmails)
+	header := renderBriefHeaderWithSet(scan.cleanCwd, gitState.branch, redactionSet, activeWork)
+	if modeSec := resolveBriefModeHeader(extra, scan, activeWork, redactionSet); modeSec != "" {
+		header += modeSec
+	}
+
+	goalSec := resolveBriefGoalAnchorSection(extra, redactionSet)
+	ledgerSec := resolveBriefLedgerSection(cwd, gitState.body, extra, redactionSet)
+	planSec := renderBriefPlanSectionWithSet(scan.latestSteps, interruptedTools, stagedArtifacts, scan.latestPlan, taskPointer, redactionSet)
+	deltaSec := renderBriefDeltaSectionWithSet(scan.seenCheckpoint, recentEdits, recentCmds, recentQAs, recentReads, recentNonShell, redactionSet)
 	cpSec := renderBriefCheckpointSection(scan.latestCheckpoint)
-	gitSec := renderBriefGitSection(gitState.body, convID, opts.RedactEmails)
+	orchSec := redactHandoffExtraSection(extra.OrchestrationTier1, redactionSet)
 
 	avail := maxBytes - len(header) - 32
 	fullExchange := renderExchangeSection(scan.turns, stagedMedia, max(avail, 256))
-	rawSecs := [5]string{fullExchange, planSec, deltaSec, cpSec, gitSec}
-	result := assembleBriefMarkdown(header, scan.turns, stagedMedia, scan.latestCheckpoint, rawSecs, avail, maxBytes)
-	contextMD := buildHandoffContextMarkdown(scan, gitState, convID, opts.RedactEmails, contextMaxBytes)
+	result := assembleBriefMarkdownV3(
+		header,
+		scan.turns,
+		stagedMedia,
+		scan.latestCheckpoint,
+		[6]string{goalSec, ledgerSec, planSec, fullExchange + deltaSec, cpSec, orchSec},
+		fullExchange,
+		deltaSec,
+		extra.Chain != nil || strings.TrimSpace(extra.GroundTruthSection) != "",
+		avail,
+		maxBytes,
+	)
+
+	var extraCtx []string
+	if strings.TrimSpace(extra.OrchestrationTier2) != "" {
+		extraCtx = append(extraCtx, extra.OrchestrationTier2)
+	}
+	extraCtx = append(extraCtx, extra.ExtraContextSections...)
+	contextMD := buildHandoffContextMarkdownWithSet(scan, gitState, redactionSet, extraCtx, contextMaxBytes)
 
 	return handoffBriefResult{
 		Markdown:        result,
@@ -258,7 +339,46 @@ func buildCleanHandoffBriefWithOptions(home, convID, cwd string, opts handoffBri
 	}, nil
 }
 
-func renderBriefHeader(cleanCwd, gitBranch, convID string, redactEmails []string, activeWork bool) string {
+func resolveBriefModeHeader(extra handoffBriefExtra, scan *handoffTranscriptScan, activeWork bool, set HandoffRedactionSet) string {
+	if strings.TrimSpace(extra.ModeHeader) != "" {
+		return redactHandoffExtraSection(extra.ModeHeader, set)
+	}
+	if extra.Chain == nil {
+		return ""
+	}
+	modeState := extra.Chain.GoalAnchor.ModeState.clone()
+	updateModeStateFromScan(&modeState, scan)
+	if scan != nil && scan.planModeExplicit {
+		modeState.PlanModeActive = scan.planModeActive
+	}
+	prefix := selectRelaunchSlashPrefix(modeState, extra.UnfinishedWorkers, activeWork, extra.TargetConfirmedPaid)
+	rendered := renderSessionModeHeader(modeState, prefix, extra.TargetConfirmedPaid)
+	return redactHandoffExtraSection(rendered, set)
+}
+
+func resolveBriefGoalAnchorSection(extra handoffBriefExtra, set HandoffRedactionSet) string {
+	if strings.TrimSpace(extra.GoalAnchorSection) != "" {
+		return redactHandoffExtraSection(extra.GoalAnchorSection, set)
+	}
+	if extra.Chain == nil {
+		return ""
+	}
+	return redactHandoffExtraSection(RenderCanonicalGoalAnchor(extra.Chain), set)
+}
+
+func resolveBriefLedgerSection(cwd, gitBody string, extra handoffBriefExtra, set HandoffRedactionSet) string {
+	if strings.TrimSpace(extra.GroundTruthSection) != "" {
+		return redactHandoffExtraSection(extra.GroundTruthSection, set)
+	}
+	if extra.Chain != nil {
+		if ledger := BuildGroundTruthLedger(cwd, extra.Chain.BaseGitHead, extra.Chain); ledger != "" {
+			return redactHandoffExtraSection(ledger, set)
+		}
+	}
+	return renderBriefGitSectionWithSet(gitBody, set)
+}
+
+func renderBriefHeaderWithSet(cleanCwd, gitBranch string, set HandoffRedactionSet, activeWork bool) string {
 	var header strings.Builder
 	header.WriteString("# Clean Session Handoff\n\n")
 	if activeWork {
@@ -270,20 +390,19 @@ func renderBriefHeader(cleanCwd, gitBranch, convID string, redactEmails []string
 		header.WriteString("\n## Workspace\n")
 		header.WriteString("- Path: `" + cleanCwd + "`\n")
 		if gitBranch != "" {
-			header.WriteString("- Branch: `" + redactHandoffTextWithEmails(gitBranch, convID, redactEmails) + "`\n")
+			header.WriteString("- Branch: `" + RedactHandoffTextWithSet(gitBranch, set) + "`\n")
 		}
 	}
 	return header.String()
 }
 
-func renderBriefPlanSection(
+func renderBriefPlanSectionWithSet(
 	steps []handoffStep,
 	interruptedTools []handoffToolAction,
 	stagedArtifacts []string,
 	latestPlan string,
 	taskPointer string,
-	convID string,
-	redactEmails []string,
+	set HandoffRedactionSet,
 ) string {
 	if len(steps) == 0 && len(interruptedTools) == 0 && latestPlan == "" && len(stagedArtifacts) == 0 && taskPointer == "" {
 		return ""
@@ -302,7 +421,7 @@ func renderBriefPlanSection(
 		case "failed":
 			mark = "[!]"
 		}
-		planSB.WriteString("- " + mark + " " + redactHandoffTextWithEmails(s.Title, convID, redactEmails) + "\n")
+		planSB.WriteString("- " + mark + " " + RedactHandoffTextWithSet(s.Title, set) + "\n")
 	}
 	if len(interruptedTools) > 0 {
 		planSB.WriteString("\n### Interrupted In-Flight Tool Calls\n")
@@ -315,7 +434,7 @@ func renderBriefPlanSection(
 		}
 	}
 	if taskPointer != "" {
-		planSB.WriteString("\n### Active Task Tracker\n" + redactHandoffTextWithEmails(taskPointer, convID, redactEmails) + "\n")
+		planSB.WriteString("\n### Active Task Tracker\n" + RedactHandoffTextWithSet(taskPointer, set) + "\n")
 	}
 	if len(stagedArtifacts) > 0 {
 		planSB.WriteString("\n### Staged Artifacts\n")
@@ -329,15 +448,14 @@ func renderBriefPlanSection(
 	return planSB.String()
 }
 
-func renderBriefDeltaSection(
+func renderBriefDeltaSectionWithSet(
 	seenCheckpoint bool,
 	recentEdits []string,
 	cmds []handoffCmdOutcome,
 	qas []handoffQAPair,
 	filesRead []handoffFileRead,
 	nonShell []handoffToolAction,
-	convID string,
-	redactEmails []string,
+	set HandoffRedactionSet,
 ) string {
 	if len(recentEdits) == 0 && len(cmds) == 0 && len(qas) == 0 && len(filesRead) == 0 && len(nonShell) == 0 {
 		return ""
@@ -361,15 +479,15 @@ func renderBriefDeltaSection(
 	if len(recentEdits) > 0 {
 		deltaSB.WriteString("\n### Modified Files\n")
 		for _, p := range recentEdits {
-			deltaSB.WriteString("- `" + redactHandoffTextWithEmails(p, convID, redactEmails) + "`\n")
+			deltaSB.WriteString("- `" + RedactHandoffTextWithSet(p, set) + "`\n")
 		}
 	}
 	if len(cmds) > 0 {
 		deltaSB.WriteString("\n### Recent Commands\n")
 		for _, c := range cmds {
-			line := "- `" + redactHandoffTextWithEmails(c.Command, convID, redactEmails) + "`"
+			line := "- `" + RedactHandoffTextWithSet(c.Command, set) + "`"
 			if c.Summary != "" {
-				summary := redactHandoffTextWithEmails(c.Summary, convID, redactEmails)
+				summary := RedactHandoffTextWithSet(c.Summary, set)
 				if c.Failed && strings.Contains(summary, "\n") {
 					deltaSB.WriteString(line + " (failed):\n```text\n" + summary + "\n```\n")
 					continue
@@ -382,7 +500,7 @@ func renderBriefDeltaSection(
 	if len(filesRead) > 0 {
 		deltaSB.WriteString("\n### Files Read\n")
 		for _, fr := range filesRead {
-			cleanPath := redactHandoffTextWithEmails(fr.Path, convID, redactEmails)
+			cleanPath := RedactHandoffTextWithSet(fr.Path, set)
 			switch {
 			case fr.StartLine > 0 && fr.EndLine >= fr.StartLine:
 				fmt.Fprintf(&deltaSB, "- `%s` (L%d-L%d)\n", cleanPath, fr.StartLine, fr.EndLine)
@@ -432,39 +550,90 @@ func renderBriefCheckpointSectionWithBudget(latestCheckpoint string, budget int)
 	return ""
 }
 
-func renderBriefGitSection(gitBody, convID string, redactEmails []string) string {
+func renderBriefGitSectionWithSet(gitBody string, set HandoffRedactionSet) string {
 	if gitBody == "" {
 		return ""
 	}
-	return "\n## Workspace Git State\n" + redactHandoffTextWithEmails(gitBody, convID, redactEmails) + "\n"
+	return "\n## Workspace Git State\n" + RedactHandoffTextWithSet(gitBody, set) + "\n"
 }
 
-func assembleBriefMarkdown(header string, turns []handoffTurn, stagedMedia []string, latestCheckpoint string, rawSecs [5]string, avail, maxBytes int) string {
-	var rawLens [5]int
+func renderExchangeAndDeltaToBudget(turns []handoffTurn, stagedMedia []string, fullExchange, deltaSec string, budget int) string {
+	if budget <= 0 || (fullExchange == "" && deltaSec == "") {
+		return ""
+	}
+	if len(fullExchange)+len(deltaSec) <= budget {
+		return fullExchange + deltaSec
+	}
+	if fullExchange == "" {
+		if budget > 48 {
+			return truncateUTF8(deltaSec, budget-2) + "\n"
+		}
+		return ""
+	}
+	if deltaSec == "" {
+		return renderExchangeSection(turns, stagedMedia, budget)
+	}
+
+	exBudget := budget
+	if budget > 160 {
+		exBudget = min(len(fullExchange), max(budget/2, min(budget-64, 512)))
+	}
+	ex := renderExchangeSection(turns, stagedMedia, exBudget)
+	remDelta := budget - len(ex)
+	if remDelta <= 48 {
+		return ex
+	}
+	if len(deltaSec) <= remDelta {
+		return ex + deltaSec
+	}
+	return ex + truncateUTF8(deltaSec, remDelta-2) + "\n"
+}
+
+func assembleBriefMarkdownV3(
+	header string,
+	turns []handoffTurn,
+	stagedMedia []string,
+	latestCheckpoint string,
+	rawSecs [6]string,
+	fullExchange string,
+	deltaSec string,
+	ledgerFirst bool,
+	avail, maxBytes int,
+) string {
+	var rawLens [6]int
 	for i := range rawSecs {
 		rawLens[i] = len(rawSecs[i])
 	}
-	budgets := allocateSectionBudgets(avail, rawLens)
+	budgets := allocateBriefSectionBudgets(avail, rawLens)
+
+	order := []int{0, 3, 2, 5, 4, 1}
+	if ledgerFirst {
+		order = []int{0, 1, 2, 5, 3, 4}
+	}
 
 	var out strings.Builder
 	out.WriteString(header)
-	if budgets[0] > 0 {
-		out.WriteString(renderExchangeSection(turns, stagedMedia, budgets[0]))
-	}
-	for _, idx := range []int{1, 2, 3, 4} {
+	for _, idx := range order {
 		if budgets[idx] <= 0 || rawSecs[idx] == "" {
 			continue
 		}
-		if idx == 3 && len(rawSecs[idx]) > budgets[idx] {
-			// Priority-aware checkpoint truncation preserves Next Steps, Active Context,
-			// and Commitments & Constraints by trimming Code Map / middle sections first.
-			out.WriteString(renderBriefCheckpointSectionWithBudget(latestCheckpoint, budgets[idx]))
-			continue
-		}
-		if len(rawSecs[idx]) <= budgets[idx] {
-			out.WriteString(rawSecs[idx])
-		} else if budgets[idx] > 48 {
-			out.WriteString(truncateUTF8(rawSecs[idx], budgets[idx]-2) + "\n")
+		switch idx {
+		case 3:
+			out.WriteString(renderExchangeAndDeltaToBudget(turns, stagedMedia, fullExchange, deltaSec, budgets[3]))
+		case 4:
+			if len(rawSecs[4]) > budgets[4] {
+				// Priority-aware checkpoint truncation preserves Next Steps, Active Context,
+				// and Commitments & Constraints by trimming Code Map / middle sections first.
+				out.WriteString(renderBriefCheckpointSectionWithBudget(latestCheckpoint, budgets[4]))
+			} else {
+				out.WriteString(rawSecs[4])
+			}
+		default:
+			if len(rawSecs[idx]) <= budgets[idx] {
+				out.WriteString(rawSecs[idx])
+			} else if budgets[idx] > 48 {
+				out.WriteString(truncateUTF8(rawSecs[idx], budgets[idx]-2) + "\n")
+			}
 		}
 	}
 	result := out.String()

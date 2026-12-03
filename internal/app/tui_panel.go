@@ -467,7 +467,7 @@ func bayRailLayout(lang string, pool poolView, rightW int, now time.Time) (railW
 }
 
 // renderHorizonBayColumn draws one pool column with slim digits and weekly-first rails.
-func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, showSub bool, errReason, staleNote string, now time.Time) []string {
+func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, showSub bool, errReason, staleNote, catalogNote string, now time.Time) []string {
 	muted := p.muted()
 	tickFg := firstString(p.Tick, muted)
 	colPad := func(s string) string { return fitVisible(s, colW, p) }
@@ -527,6 +527,8 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 		rightRows[3] = "   " + p.Yellow + errReason + p.Reset
 	case staleNote != "":
 		rightRows[3] = "   " + p.Yellow + staleNote + p.Reset
+	case catalogNote != "":
+		rightRows[3] = fitVisible("   "+muted+catalogNote+p.Reset, rightW, p)
 	default:
 		rightRows[3] = "   " + tickFg + tuiTickRuler(railW) + p.Reset
 	}
@@ -620,7 +622,7 @@ func formatShortDesktopCompanion(p palette, lang string, pool poolView, now time
 	return ""
 }
 
-func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errReason, staleNote string, width, innerMax int, now time.Time) []string {
+func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errReason, staleNote, catalogNote string, width, innerMax int, now time.Time) []string {
 	muted := p.muted()
 	innerW := width
 	if p.PanelBg == "" {
@@ -669,10 +671,15 @@ func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errRe
 		}
 		rows = append(rows, fitVisible(line, innerW, p))
 	}
-	if errReason != "" && len(rows) < innerMax {
-		rows = append(rows, "  "+p.Yellow+errReason+p.Reset)
-	} else if staleNote != "" && len(rows) < innerMax {
-		rows = append(rows, "  "+p.Yellow+staleNote+p.Reset)
+	if len(rows) < innerMax {
+		switch {
+		case errReason != "":
+			rows = append(rows, "  "+p.Yellow+errReason+p.Reset)
+		case staleNote != "":
+			rows = append(rows, "  "+p.Yellow+staleNote+p.Reset)
+		case catalogNote != "":
+			rows = append(rows, "  "+muted+catalogNote+p.Reset)
+		}
 	}
 	return tuiWrapPanelSurface(p, rows, width, "")
 }
@@ -681,7 +688,22 @@ func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errRe
 // columns room for its rails and reset line.
 const bayThreeColumnMinW = 108
 
-func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason, staleNote string, innerW int, now time.Time) []string {
+func assignBayCatalogNotes(ordered []poolView, catalogNote string, cols int) []string {
+	notes := make([]string, cols)
+	if catalogNote == "" || cols <= 0 {
+		return notes
+	}
+	limit := minInt(len(ordered), cols)
+	for i := 0; i < limit; i++ {
+		if ordered[i].state != poolUsedUp || ordered[i].backIn <= 0 {
+			notes[i] = catalogNote
+			return notes
+		}
+	}
+	return notes
+}
+
+func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason, staleNote, catalogNote string, innerW int, now time.Time) []string {
 	muted := p.muted()
 	sep := p.Track + "│" + p.Reset
 	var body []string
@@ -689,16 +711,18 @@ func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason,
 	case len(ordered) >= 3 && innerW >= bayThreeColumnMinW:
 		// Two " │ " separators take six columns between the three pools.
 		colW := (innerW - 6) / 3
-		c0 := renderHorizonBayColumn(p, lang, ordered[0], colW, false, errReason, staleNote, now)
-		c1 := renderHorizonBayColumn(p, lang, ordered[1], colW, false, errReason, staleNote, now)
-		c2 := renderHorizonBayColumn(p, lang, ordered[2], innerW-6-2*colW, false, errReason, staleNote, now)
+		notes := assignBayCatalogNotes(ordered, catalogNote, 3)
+		c0 := renderHorizonBayColumn(p, lang, ordered[0], colW, false, errReason, staleNote, notes[0], now)
+		c1 := renderHorizonBayColumn(p, lang, ordered[1], colW, false, errReason, staleNote, notes[1], now)
+		c2 := renderHorizonBayColumn(p, lang, ordered[2], innerW-6-2*colW, false, errReason, staleNote, notes[2], now)
 		for i := range c0 {
 			body = append(body, "  "+c0[i]+" "+sep+" "+c1[i]+" "+sep+" "+c2[i]+"  ")
 		}
 	case len(ordered) >= 2:
 		half := (innerW - 3) / 2
-		left := renderHorizonBayColumn(p, lang, ordered[0], half, half >= 44, errReason, staleNote, now)
-		right := renderHorizonBayColumn(p, lang, ordered[1], half, half >= 44, errReason, staleNote, now)
+		notes := assignBayCatalogNotes(ordered, catalogNote, 2)
+		left := renderHorizonBayColumn(p, lang, ordered[0], half, half >= 44, errReason, staleNote, notes[0], now)
+		right := renderHorizonBayColumn(p, lang, ordered[1], half, half >= 44, errReason, staleNote, notes[1], now)
 		midSep := sep
 		if innerW-3-2*half > 0 {
 			midSep = " " + sep
@@ -724,7 +748,7 @@ func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason,
 			body = append(body, "  "+fitVisible(extraRow, innerW, p)+"  ")
 		}
 	default:
-		for _, r := range renderHorizonBayColumn(p, lang, ordered[0], innerW, true, errReason, staleNote, now) {
+		for _, r := range renderHorizonBayColumn(p, lang, ordered[0], innerW, true, errReason, staleNote, catalogNote, now) {
 			body = append(body, "  "+r+"  ")
 		}
 	}
@@ -758,15 +782,16 @@ func (a *Application) tuiHorizonDesktopBay(state *tuiState, width, maxRows int) 
 	}
 
 	ordered := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
+	catalogNote := accountDisabledModelsNote(account, 4)
 	innerMax := maxRows
 	if p.PanelBg == "" && maxRows > 0 {
 		innerMax = maxInt(1, maxRows-2)
 	}
 	if maxRows > 0 && innerMax < 8 {
-		return renderHorizonBayShortRows(p, lang, ordered, errReason, staleNote, width, innerMax, now)
+		return renderHorizonBayShortRows(p, lang, ordered, errReason, staleNote, catalogNote, width, innerMax, now)
 	}
 
-	body := renderHorizonBayBody(p, lang, ordered, errReason, staleNote, maxInt(1, width-4), now)
+	body := renderHorizonBayBody(p, lang, ordered, errReason, staleNote, catalogNote, maxInt(1, width-4), now)
 	framed := make([]string, 0, len(body)+2)
 	if maxRows <= 0 || len(body)+2 <= innerMax {
 		framed = append(framed, "")

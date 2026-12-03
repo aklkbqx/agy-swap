@@ -12,6 +12,9 @@ func (s *handoffTranscriptScan) consumeGenericResult(entry map[string]any) {
 	if text == "" && entry["answers"] == nil {
 		return
 	}
+	// Capture plan mode transitions BEFORE matchPendingCall / isIgnorableGenericNoise
+	// drops "Plan mode is on." / "Plan mode is off." lines.
+	s.observePlanModeGeneric(text)
 
 	idx := s.matchPendingCall(callID, toolName, entry, text)
 	if idx < 0 {
@@ -149,6 +152,19 @@ func appendNonShellTool(list []handoffToolAction, act handoffToolAction) []hando
 	return list
 }
 
+func (s *handoffTranscriptScan) observePlanModeGeneric(text string) {
+	lines := extractGenericBodyLines(text)
+	if len(lines) == 0 {
+		return
+	}
+	switch lines[0] {
+	case "Plan mode is on.":
+		s.planModeActive = true
+	case "Plan mode is off.":
+		s.planModeActive = false
+	}
+}
+
 func isIgnorableGenericNoise(text string) bool {
 	lines := extractGenericBodyLines(text)
 	if len(lines) == 0 {
@@ -279,11 +295,9 @@ func (s *handoffTranscriptScan) referencedTexts() []string {
 	return texts
 }
 
-// rewriteForHandoff points staged files at their private copies, strips any
-// remaining unstaged brain/conversation paths, and redacts all handoff text.
-func (s *handoffTranscriptScan) rewriteForHandoff(replacements map[string]string, convID string, redactEmails []string) {
+func (s *handoffTranscriptScan) rewriteForHandoffWithSet(replacements map[string]string, set HandoffRedactionSet) {
 	rw := func(in string) string {
-		return rewriteAndRedactHandoffText(in, replacements, convID, redactEmails)
+		return RewriteAndRedactHandoffTextWithSet(in, replacements, set)
 	}
 	for i := range s.turns {
 		s.turns[i].text = rw(s.turns[i].text)

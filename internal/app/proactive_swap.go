@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"path/filepath"
 	"time"
 )
 
@@ -33,11 +34,17 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 		return false
 	}
 	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, "", profileName, need, now)
-	requireConfirmed := need.checksModel(accounts) && cfg.ModelPolicy != "allow-fallback"
+	checkModel := need.checksModel(accounts)
+	requireConfirmed := checkModel && cfg.ModelPolicy != "allow-fallback"
+	allowFallbackPrompt := checkModel && cfg.ModelPolicy == "allow-fallback"
 	staleWindow := candidateStaleWindow(settings)
 	for _, cand := range pool.candidates {
+		acc := accounts.ByEmail[cand.email]
+		if isAccountReauthRequired(acc) {
+			continue
+		}
 		if requireConfirmed && !cand.modelOK {
-			if cand.modelMatch != modelMatchUnknown || modelCatalogFresh(accounts.ByEmail[cand.email], now) {
+			if cand.modelMatch != modelMatchUnknown || modelCatalogFresh(acc, now) {
 				continue
 			}
 		}
@@ -46,6 +53,21 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 		}
 		if cand.known && cand.pct >= float64(cfg.SwitchInPct) {
 			return true
+		}
+	}
+	if allowFallbackPrompt {
+		for _, fb := range pool.fallbacks {
+			acc, ok := accounts.Get(fb.Email)
+			if !ok || acc == nil || isAccountReauthRequired(acc) {
+				continue
+			}
+			age, hasSnap := quotaAge(acc, now)
+			if !hasSnap || age > staleWindow {
+				return true
+			}
+			if fb.Known && fb.Pct >= float64(cfg.SwitchInPct) {
+				return true
+			}
 		}
 	}
 	return false
@@ -75,25 +97,31 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 	if state.CircuitOpen {
 		return false
 	}
+	loadedFromDisk := false
 	if accounts == nil {
 		var loadErr error
 		accounts, loadErr = a.store.Load(false)
 		if loadErr != nil || accounts == nil {
 			return false
 		}
+		loadedFromDisk = true
 	}
 	if _, stopped, _ := autoSwapGateCheck(cfg, accounts, state, activeEmail, need.Family, true, now); stopped {
 		return false
 	}
 	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, "", profileName, need, now)
-	if len(pool.candidates) == 0 {
-		return false
-	}
 	checkModel := need.checksModel(accounts)
 	requireConfirmed := checkModel && cfg.ModelPolicy != "allow-fallback"
+	allowFallbackPrompt := checkModel && cfg.ModelPolicy == "allow-fallback"
+	if len(pool.candidates) == 0 && (!allowFallbackPrompt || len(pool.fallbacks) == 0) {
+		return false
+	}
 	freshWindow := minDuration(candidateStaleWindow(settings), proactiveVerifyFreshWindow)
 	for _, cand := range pool.candidates {
 		acc := accounts.ByEmail[cand.email]
+		if isAccountReauthRequired(acc) {
+			continue
+		}
 		if !cand.hasSnap || cand.age > freshWindow {
 			continue
 		}
@@ -104,14 +132,75 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 			return true
 		}
 	}
+	if allowFallbackPrompt {
+		for _, fb := range pool.fallbacks {
+			acc, ok := accounts.Get(fb.Email)
+			if !ok || acc == nil || isAccountReauthRequired(acc) {
+				continue
+			}
+			age, hasSnap := quotaAge(acc, now)
+			if !hasSnap || age > freshWindow {
+				continue
+			}
+			if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
+				continue
+			}
+			if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {
+				return true
+			}
+		}
+	}
 	if a.quota == nil {
 		return false
 	}
 	a.applyQuotaSettings(settings)
-	return a.verifyProactiveCandidatesOnEdge(ctx, cfg, accounts, pool, need, checkModel, requireConfirmed, freshWindow, now)
+	return a.verifyProactiveCandidatesOnEdge(ctx, cfg, accounts, pool, need, checkModel, requireConfirmed, allowFallbackPrompt, freshWindow, loadedFromDisk, now)
 }
 
-func (a *Application) verifyProactiveCandidatesOnEdge(ctx context.Context, cfg AutoSwapConfig, accounts *Accounts, pool autoSwapPool, need autoSwapNeed, checkModel, requireConfirmed bool, freshWindow time.Duration, now time.Time) bool {
+func acquireReactiveGuardLock(configDir string) (*fileLock, bool) {
+	lockPath := reactiveGuardRefreshLockPath(configDir)
+	if lockPath == "" || ensurePrivateDir(filepath.Dir(lockPath)) != nil {
+		return nil, false
+	}
+	if lock, err := tryAcquireFileLock(lockPath); err == nil {
+		return lock, false
+	}
+	lock, err := acquireFileLock(lockPath)
+	if err != nil {
+		return nil, false
+	}
+	return lock, true
+}
+
+func (a *Application) verifyProactiveCandidatesOnEdge(ctx context.Context, cfg AutoSwapConfig, accounts *Accounts, pool autoSwapPool, need autoSwapNeed, checkModel, requireConfirmed, allowFallbackPrompt bool, freshWindow time.Duration, loadedFromDisk bool, now time.Time) bool {
+	ready, suspendedEmail := a.verifyProactiveCandidatesOnEdgeLocked(ctx, cfg, accounts, pool, need, checkModel, requireConfirmed, allowFallbackPrompt, freshWindow, loadedFromDisk, now)
+	if suspendedEmail != "" && cfg.HaltOnTosViolation {
+		// Persist CircuitOpen=true strictly after releasing .reactive-guard-refresh.lock
+		// so lock ordering against .autoswap.lock remains acyclic.
+		a.tripAutoSwapCircuitLocked(now, "suspended account detected: "+suspendedEmail)
+		return false
+	}
+	return ready
+}
+
+func (a *Application) verifyProactiveCandidatesOnEdgeLocked(ctx context.Context, cfg AutoSwapConfig, accounts *Accounts, pool autoSwapPool, need autoSwapNeed, checkModel, requireConfirmed, allowFallbackPrompt bool, freshWindow time.Duration, loadedFromDisk bool, now time.Time) (bool, string) {
+	lock, waited := acquireReactiveGuardLock(a.paths.ConfigDir)
+	if lock != nil {
+		defer func() { _ = lock.Close() }()
+	}
+	if ctx.Err() != nil {
+		return false, ""
+	}
+	shouldRecheckDisk := waited || loadedFromDisk
+	if shouldRecheckDisk && a.loadAutoSwapState().CircuitOpen {
+		return false, ""
+	}
+	var freshAccounts *Accounts
+	if shouldRecheckDisk && a.store != nil {
+		if loaded, err := a.store.Load(false); err == nil && loaded != nil {
+			freshAccounts = loaded
+		}
+	}
 	batch := a.quota.newRefreshBatch(accounts)
 	defer batch.flush(ctx)
 	probes := 0
@@ -120,27 +209,56 @@ func (a *Application) verifyProactiveCandidatesOnEdge(ctx context.Context, cfg A
 			break
 		}
 		acc := accounts.ByEmail[cand.email]
-		needsCatalog := checkModel && (!modelCatalogFresh(acc, now) || (requireConfirmed && !cand.modelOK))
-		needsQuota := !cand.hasSnap || cand.age > freshWindow
-		if !needsQuota && !needsCatalog {
+		if isAccountReauthRequired(acc) {
 			continue
 		}
-		probes++
-		if err := batch.refreshOne(ctx, cand.email, false, needsCatalog); err != nil {
-			acc = accounts.ByEmail[cand.email]
-			if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
-				return false
+		refreshedFromDisk := false
+		if freshAccounts != nil {
+			if freshAcc, ok := freshAccounts.Get(cand.email); ok && freshAcc != nil {
+				accounts.Set(cand.email, freshAcc)
+				acc = freshAcc
+				if accountIsSuspended(acc) {
+					if cfg.HaltOnTosViolation {
+						return false, cand.email
+					}
+					continue
+				}
+				if isAccountReauthRequired(acc) {
+					continue
+				}
+				age, hasSnap := quotaAge(acc, now)
+				needsDiskCatalog := checkModel && !modelCatalogFresh(acc, now)
+				if hasSnap && age <= freshWindow && !needsDiskCatalog {
+					refreshedFromDisk = true
+				}
 			}
-			continue
 		}
-		acc = accounts.ByEmail[cand.email]
+		if !refreshedFromDisk {
+			needsCatalog := checkModel && (!modelCatalogFresh(acc, now) || (requireConfirmed && !cand.modelOK))
+			needsQuota := !cand.hasSnap || cand.age > freshWindow
+			if !needsQuota && !needsCatalog {
+				continue
+			}
+			probes++
+			if err := batch.refreshOne(ctx, cand.email, false, needsCatalog); err != nil {
+				acc = accounts.ByEmail[cand.email]
+				if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
+					return false, cand.email
+				}
+				continue
+			}
+			acc = accounts.ByEmail[cand.email]
+		}
 		if acc == nil || accountIsSuspended(acc) {
 			if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
-				return false
+				return false, cand.email
 			}
 			continue
 		}
 		if _, ineligible := accountEligibility(acc); ineligible {
+			continue
+		}
+		if isAccountReauthRequired(acc) {
 			continue
 		}
 		if (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
@@ -159,9 +277,89 @@ func (a *Application) verifyProactiveCandidatesOnEdge(ctx context.Context, cfg A
 		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
 			continue
 		}
-		if pct, known := accountFamilyRemainingPct(acc, need.Family); known && pct >= float64(cfg.SwitchInPct) {
-			return true
+		if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {
+			return true, ""
 		}
 	}
-	return false
+	if allowFallbackPrompt && len(pool.fallbacks) > 0 {
+		return a.verifyProactiveFallbacksOnEdgeLocked(ctx, cfg, accounts, batch, freshAccounts, &pool, need, freshWindow, probes, now)
+	}
+	return false, ""
+}
+
+func (a *Application) verifyProactiveFallbacksOnEdgeLocked(
+	ctx context.Context,
+	cfg AutoSwapConfig,
+	accounts *Accounts,
+	batch *quotaRefreshBatch,
+	freshAccounts *Accounts,
+	pool *autoSwapPool,
+	need autoSwapNeed,
+	freshWindow time.Duration,
+	probes int,
+	now time.Time,
+) (bool, string) {
+	for _, fb := range a.rankFallbackCandidates(cfg, accounts, pool) {
+		if probes >= proactiveVerifyMaxProbes || ctx.Err() != nil {
+			break
+		}
+		acc := accounts.ByEmail[fb.email]
+		if acc == nil || isAccountReauthRequired(acc) {
+			continue
+		}
+		refreshedFromDisk := false
+		if freshAccounts != nil {
+			if freshAcc, ok := freshAccounts.Get(fb.email); ok && freshAcc != nil {
+				accounts.Set(fb.email, freshAcc)
+				acc = freshAcc
+				if accountIsSuspended(acc) {
+					if cfg.HaltOnTosViolation {
+						return false, fb.email
+					}
+					continue
+				}
+				if isAccountReauthRequired(acc) {
+					continue
+				}
+				age, hasSnap := quotaAge(acc, now)
+				if hasSnap && age <= freshWindow {
+					refreshedFromDisk = true
+				}
+			}
+		}
+		if !refreshedFromDisk {
+			age, hasSnap := quotaAge(acc, now)
+			if !hasSnap || age > freshWindow {
+				probes++
+				if err := batch.refreshOne(ctx, fb.email, false, false); err != nil {
+					acc = accounts.ByEmail[fb.email]
+					if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
+						return false, fb.email
+					}
+					continue
+				}
+				acc = accounts.ByEmail[fb.email]
+			}
+		}
+		if acc == nil || accountIsSuspended(acc) {
+			if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
+				return false, fb.email
+			}
+			continue
+		}
+		if _, ineligible := accountEligibility(acc); ineligible || isAccountReauthRequired(acc) {
+			continue
+		}
+		if (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
+			(cfg.TierPolicy == "same-tier-only" && pool.activeTierRank >= 0 && accountTierRank(acc) != pool.activeTierRank) {
+			continue
+		}
+		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
+			continue
+		}
+		if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {
+			return true, ""
+		}
+	}
+	return false, ""
 }

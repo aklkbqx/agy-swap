@@ -156,6 +156,94 @@ func parseStepsSlice(raw any) []handoffStep {
 	return steps
 }
 
+// SanitizeTranscriptEntry recursively strips internal reasoning/thinking blocks,
+// cryptographic signatures, step indices, and prompt cache keys from a decoded
+// transcript JSON entry (including nested maps and slices such as parts[]). It
+// returns false when the entire entry must be dropped (nil, SYSTEM_MESSAGE, or
+// ERROR_MESSAGE).
+func SanitizeTranscriptEntry(entry map[string]any) bool {
+	if entry == nil {
+		return false
+	}
+	kind := strings.ToUpper(strings.TrimSpace(getString(entry, "type")))
+	if kind == "SYSTEM_MESSAGE" || kind == "ERROR_MESSAGE" {
+		return false
+	}
+	sanitizeTranscriptMap(entry)
+	return true
+}
+
+func isStrippedTranscriptKey(key string) bool {
+	switch lowerASCII(strings.TrimSpace(key)) {
+	case "thinking",
+		"thought",
+		"redacted_thinking",
+		"reasoning",
+		"thoughtsignature",
+		"thought_signature",
+		"signature",
+		"step_index",
+		"prompt_cache_key":
+		return true
+	default:
+		return false
+	}
+}
+
+func isHiddenReasoningBlock(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	switch lowerASCII(strings.TrimSpace(getString(m, "type"))) {
+	case "thinking", "thought", "redacted_thinking", "reasoning":
+		return true
+	}
+	for _, flagKey := range []string{"thought", "thinking", "redacted_thinking", "reasoning"} {
+		if b, ok := m[flagKey].(bool); ok && b {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeTranscriptMap(m map[string]any) {
+	for k, v := range m {
+		if isStrippedTranscriptKey(k) {
+			delete(m, k)
+			continue
+		}
+		switch typed := v.(type) {
+		case map[string]any:
+			if isHiddenReasoningBlock(typed) {
+				delete(m, k)
+				continue
+			}
+			sanitizeTranscriptMap(typed)
+		case []any:
+			m[k] = sanitizeTranscriptSlice(typed)
+		}
+	}
+}
+
+func sanitizeTranscriptSlice(items []any) []any {
+	out := make([]any, 0, len(items))
+	for _, elem := range items {
+		switch typed := elem.(type) {
+		case map[string]any:
+			if isHiddenReasoningBlock(typed) {
+				continue
+			}
+			sanitizeTranscriptMap(typed)
+			out = append(out, typed)
+		case []any:
+			out = append(out, sanitizeTranscriptSlice(typed))
+		default:
+			out = append(out, elem)
+		}
+	}
+	return out
+}
+
 func extractTranscriptText(entry map[string]any, fields ...string) string {
 	for _, field := range fields {
 		raw, ok := entry[field]
@@ -168,7 +256,10 @@ func extractTranscriptText(entry map[string]any, fields ...string) string {
 				return trimmed
 			}
 		case map[string]any:
-			if s := extractTranscriptText(typed, "text", "content", "summary", "message", "response", "user_response"); s != "" {
+			if isHiddenReasoningBlock(typed) {
+				continue
+			}
+			if s := extractTranscriptText(typed, "text", "content", "parts", "summary", "message", "response", "user_response"); s != "" {
 				return s
 			}
 		case []any:
@@ -180,12 +271,11 @@ func extractTranscriptText(entry map[string]any, fields ...string) string {
 						parts = append(parts, s)
 					}
 				case map[string]any:
-					// Explicitly skip thinking/thought blocks so internal scratchpads never leak.
-					partType := strings.ToLower(strings.TrimSpace(getString(e, "type")))
-					if partType == "thinking" || partType == "thought" {
+					// Explicitly skip thinking/thought/redacted_thinking/reasoning blocks so internal scratchpads never leak.
+					if isHiddenReasoningBlock(e) {
 						continue
 					}
-					if s := extractTranscriptText(e, "text", "content"); s != "" {
+					if s := extractTranscriptText(e, "text", "content", "parts"); s != "" {
 						parts = append(parts, s)
 					}
 				}

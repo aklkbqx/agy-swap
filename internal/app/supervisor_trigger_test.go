@@ -275,6 +275,24 @@ func TestSupervisorTriggerFatalHaltForLine(t *testing.T) {
 			class: agyErrClassNone,
 			fatal: false,
 		},
+		{
+			name:  "fatal glog F-line triggers fatal halt",
+			line:  `F1203 12:00:00.000000 1 errorreport.go:282] TOS_VIOLATION: account suspended`,
+			class: agyErrClassTOS,
+			fatal: true,
+		},
+		{
+			name:  "plain F-prefixed continuation line mentioning terms of service is ignored",
+			line:  `For more information, please review the terms of service and policy violation guidelines.`,
+			class: agyErrClassNone,
+			fatal: false,
+		},
+		{
+			name:  "plain E-prefixed prose mentioning verify your account is ignored",
+			line:  `Ensure you verify your account before opening a support ticket.`,
+			class: agyErrClassNone,
+			fatal: false,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,5 +328,31 @@ func TestSupervisorTriggerFatalHaltForLine(t *testing.T) {
 	}
 	if got := recoveryHaltReason(agyErrClassVerify); !strings.Contains(strings.ToLower(got), "verification") {
 		t.Fatalf("recoveryHaltReason(verify) = %q", got)
+	}
+}
+
+func TestSupervisorTriggerPreInvocationHookAndMCPRegistryNoise(t *testing.T) {
+	info, ended := supervisorTriggerForLine(
+		`E1203 19:09:36.301303 165845 errorreport.go:282] pre-invocation hook: context summarization: context deadline exceeded`,
+		true,
+	)
+	if info.Class != agyErrClassTransient || !ended {
+		t.Fatalf("pre-invocation hook transient = (%+v, ended=%v), want transient ended=true", info, ended)
+	}
+
+	mcpInfo, mcpEnded := supervisorTriggerForLine(
+		`E1203 18:31:34.000000 1234 errorreport.go:282] failed to construct executor: failed to resolve components: unknown component: tool "call_mcp_tool" not found in registry`,
+		true,
+	)
+	if mcpInfo.Class != agyErrClassNone || mcpEnded {
+		t.Fatalf("local MCP registry error must not trigger supervisor, got (%+v, ended=%v)", mcpInfo, mcpEnded)
+	}
+
+	bare503, bareEnded := supervisorTriggerForLine(
+		`E1203 19:08:19.000000 1234 errorreport.go:282] UNAVAILABLE (code 503): The service is currently unavailable.`,
+		true,
+	)
+	if bare503.Class != agyErrClassTransient || bareEnded {
+		t.Fatalf("bare UNAVAILABLE 503 = (%+v, ended=%v), want transient ended=false (retried gate)", bare503, bareEnded)
 	}
 }

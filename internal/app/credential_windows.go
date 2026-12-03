@@ -43,8 +43,11 @@ var procCredWrite = advapi.NewProc("CredWriteW")
 var procCredDelete = advapi.NewProc("CredDeleteW")
 var procCredFree = advapi.NewProc("CredFree")
 
-func platformCredentialGet(context.Context) string {
-	target, _ := windows.UTF16PtrFromString("gemini:antigravity")
+func readWindowsCredentialTarget(targetName string) string {
+	target, err := windows.UTF16PtrFromString(targetName)
+	if err != nil {
+		return ""
+	}
 	var pointer *credential
 	ok, _, _ := procCredRead.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0, uintptr(unsafe.Pointer(&pointer)))
 	if ok == 0 || pointer == nil {
@@ -55,7 +58,24 @@ func platformCredentialGet(context.Context) string {
 		return ""
 	}
 	blob := unsafe.Slice(pointer.CredentialBlob, pointer.CredentialBlobSize)
-	return string(blob)
+	return decodeWindowsCredentialBlob(blob)
+}
+
+func platformCredentialGet(context.Context) string {
+	fallback := ""
+	for _, name := range windowsCredentialTargetNames {
+		val := readWindowsCredentialTarget(name)
+		if val == "" {
+			continue
+		}
+		if hasOAuthSession(val) {
+			return val
+		}
+		if fallback == "" {
+			fallback = val
+		}
+	}
+	return fallback
 }
 func (osCredentialBackend) PrepareSession(value string) (string, error) {
 	return windowsSessionCredential(value)
@@ -78,7 +98,16 @@ func platformCredentialSet(_ context.Context, value string) bool {
 	return false
 }
 func platformCredentialDelete(context.Context) bool {
-	target, _ := windows.UTF16PtrFromString("gemini:antigravity")
-	ok, _, err := procCredDelete.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
-	return ok != 0 || err == syscall.ERROR_NOT_FOUND || err == errorNoSuchLogonSession
+	allOK := true
+	for _, name := range windowsCredentialTargetNames {
+		target, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		ok, _, callErr := procCredDelete.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
+		if ok == 0 && callErr != syscall.ERROR_NOT_FOUND && callErr != errorNoSuchLogonSession {
+			allOK = false
+		}
+	}
+	return allOK
 }

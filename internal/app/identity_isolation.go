@@ -8,34 +8,79 @@ import (
 	"strings"
 )
 
+// randReadFunc allows tests to deterministically simulate CSPRNG failures.
+var randReadFunc = rand.Read
+
 // newRandomUUID returns a cryptographically random RFC 4122 v4 UUID string.
-func newRandomUUID() string {
+// It fails closed with an error if the OS CSPRNG fails rather than emitting a
+// predictable or all-zeros fallback UUID.
+func newRandomUUID() (string, error) {
 	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "00000000-0000-4000-8000-000000000000"
+	if _, err := randReadFunc(b[:]); err != nil {
+		return "", fmt.Errorf("generate random UUID: %w", err)
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
 // ensureAccountIdentity returns stable per-account installation_id and
 // installation_uuid values, generating and storing them on account when absent.
+// On CSPRNG failure it fails closed without mutating account or emitting a
+// zero UUID fallback.
 func ensureAccountIdentity(account Account) (string, string) {
 	if account == nil {
 		return "", ""
 	}
 	installID := strings.TrimSpace(getString(account, "installation_id"))
-	if installID == "" {
-		installID = newRandomUUID()
-		account["installation_id"] = installID
+	needID := installID == ""
+	if needID {
+		generated, err := newRandomUUID()
+		if err != nil {
+			return "", ""
+		}
+		installID = generated
 	}
 	installUUID := strings.TrimSpace(getString(account, "installation_uuid"))
-	if installUUID == "" {
-		installUUID = newRandomUUID()
+	needUUID := installUUID == ""
+	if needUUID {
+		generated, err := newRandomUUID()
+		if err != nil {
+			return "", ""
+		}
+		installUUID = generated
+	}
+	if needID {
+		account["installation_id"] = installID
+	}
+	if needUUID {
 		account["installation_uuid"] = installUUID
 	}
 	return installID, installUUID
+}
+
+// lookupStoredAccountIdentity reads persisted installation_id and
+// installation_uuid for email directly from accountsPath without acquiring
+// AccountsLock (safe to call while SessionLock is held).
+func lookupStoredAccountIdentity(accountsPath, email string) (string, string) {
+	accountsPath = strings.TrimSpace(accountsPath)
+	email = normalizeEmail(email)
+	if accountsPath == "" || email == "" {
+		return "", ""
+	}
+	data, err := os.ReadFile(accountsPath)
+	if err != nil || len(data) == 0 {
+		return "", ""
+	}
+	accounts, err := decodeOrderedAccounts(data)
+	if err != nil || accounts == nil {
+		return "", ""
+	}
+	acc, ok := accounts.Get(email)
+	if !ok || acc == nil {
+		return "", ""
+	}
+	return strings.TrimSpace(getString(acc, "installation_id")), strings.TrimSpace(getString(acc, "installation_uuid"))
 }
 
 // syncAccountIdentityFiles writes the active account's per-account
@@ -53,7 +98,11 @@ func syncAccountIdentityFiles(home, installID, installUUID string) {
 		for _, sub := range []string{"antigravity", "antigravity-cli"} {
 			dir := filepath.Join(home, ".gemini", sub)
 			if info, err := os.Stat(dir); err == nil && info.IsDir() {
-				_ = atomicWrite(filepath.Join(dir, "installation_id"), []byte(installID+"\n"), 0o600)
+				targetPath := filepath.Join(dir, "installation_id")
+				if raw, readErr := os.ReadFile(targetPath); readErr == nil && strings.TrimSpace(string(raw)) == installID {
+					continue
+				}
+				_ = atomicWrite(targetPath, []byte(installID+"\n"), 0o600)
 			}
 		}
 	}

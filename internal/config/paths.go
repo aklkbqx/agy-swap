@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -45,24 +46,33 @@ var TierNames = map[string]string{
 
 // Paths contains resolved filesystem locations for agy-swap storage and Google Antigravity tokens.
 type Paths struct {
-	Home             string
-	ConfigDir        string
-	Accounts         string
-	AccountsBackup   string
-	AccountsLock     string
-	QuotaCache       string
-	QuotaCacheLock   string
-	SessionLock      string
-	LogCache         string
-	Settings         string
-	History          string
-	RuntimeState     string
-	JournalDir       string
-	OAuthToken       string
-	IDEOAuthToken    string
-	OAuthCredentials string
-	GoogleAccounts   string
-	JetskiToken      string
+	Home                 string
+	ConfigDir            string
+	Accounts             string
+	AccountsBackup       string
+	AccountsLock         string
+	QuotaCache           string
+	QuotaCacheLock       string
+	SessionLock          string
+	LogCache             string
+	Settings             string
+	History              string
+	RuntimeState         string
+	JournalDir           string
+	OAuthToken           string
+	IDEOAuthToken        string
+	OAuthCredentials     string
+	GoogleAccounts       string
+	JetskiToken          string
+	BootGateLock         string
+	BootGateState        string
+	MCPOAuthTokens       string
+	MCPOAuthTokensBackup string
+	MCPOAuthGuardLock    string
+	SessionsDir          string
+	ChainsDir            string
+	PoolWake             string
+	LoginInProgress      string
 }
 
 // DefaultPaths resolves user home and configuration file paths across platforms.
@@ -73,25 +83,143 @@ func DefaultPaths() (Paths, error) {
 	}
 	config := filepath.Join(home, ".gemini", "agy-swap")
 	return Paths{
-		Home:             home,
-		ConfigDir:        config,
-		Accounts:         filepath.Join(config, "accounts.json"),
-		AccountsBackup:   filepath.Join(config, "accounts.json.bak"),
-		AccountsLock:     filepath.Join(config, ".accounts.lock"),
-		QuotaCache:       filepath.Join(config, "quota-cache.json"),
-		QuotaCacheLock:   filepath.Join(config, ".quota-cache.lock"),
-		SessionLock:      filepath.Join(config, ".session.lock"),
-		LogCache:         filepath.Join(config, "log-cache-v1.json"),
-		Settings:         filepath.Join(config, "config.json"),
-		History:          filepath.Join(config, "history-v1.jsonl"),
-		RuntimeState:     filepath.Join(config, "runtime-state.json"),
-		JournalDir:       filepath.Join(config, "journals"),
-		OAuthToken:       filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-		IDEOAuthToken:    filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
-		OAuthCredentials: filepath.Join(home, ".gemini", "oauth_creds.json"),
-		GoogleAccounts:   filepath.Join(home, ".gemini", "google_accounts.json"),
-		JetskiToken:      filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+		Home:                 home,
+		ConfigDir:            config,
+		Accounts:             filepath.Join(config, "accounts.json"),
+		AccountsBackup:       filepath.Join(config, "accounts.json.bak"),
+		AccountsLock:         filepath.Join(config, ".accounts.lock"),
+		QuotaCache:           filepath.Join(config, "quota-cache.json"),
+		QuotaCacheLock:       filepath.Join(config, ".quota-cache.lock"),
+		SessionLock:          filepath.Join(config, ".session.lock"),
+		LogCache:             filepath.Join(config, "log-cache-v1.json"),
+		Settings:             filepath.Join(config, "config.json"),
+		History:              filepath.Join(config, "history-v1.jsonl"),
+		RuntimeState:         filepath.Join(config, "runtime-state.json"),
+		JournalDir:           filepath.Join(config, "journals"),
+		OAuthToken:           filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+		IDEOAuthToken:        filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
+		OAuthCredentials:     filepath.Join(home, ".gemini", "oauth_creds.json"),
+		GoogleAccounts:       filepath.Join(home, ".gemini", "google_accounts.json"),
+		JetskiToken:          filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+		BootGateLock:         filepath.Join(config, ".boot-gate.lock"),
+		BootGateState:        filepath.Join(config, "boot-gate.json"),
+		MCPOAuthTokens:       filepath.Join(home, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json"),
+		MCPOAuthTokensBackup: filepath.Join(config, "mcp-oauth-tokens.lkg.bak"),
+		MCPOAuthGuardLock:    filepath.Join(config, ".mcp-oauth-guard.lock"),
+		SessionsDir:          filepath.Join(config, "sessions"),
+		ChainsDir:            filepath.Join(config, "handoffs", "chains"),
+		PoolWake:             filepath.Join(config, ".pool-wake"),
+		LoginInProgress:      filepath.Join(config, ".login-in-progress"),
 	}, nil
+}
+
+// BootGateLockPath returns the configured boot gate lock path or derives it from ConfigDir.
+func (p Paths) BootGateLockPath() string {
+	if s := strings.TrimSpace(p.BootGateLock); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, ".boot-gate.lock")
+	}
+	return ""
+}
+
+// BootGateStatePath returns the configured boot gate state path or derives it from ConfigDir.
+func (p Paths) BootGateStatePath() string {
+	if s := strings.TrimSpace(p.BootGateState); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, "boot-gate.json")
+	}
+	return ""
+}
+
+// MCPOAuthTokensPath returns the configured MCP OAuth token file path or derives it from Home.
+func (p Paths) MCPOAuthTokensPath() string {
+	if s := strings.TrimSpace(p.MCPOAuthTokens); s != "" {
+		return s
+	}
+	if home := strings.TrimSpace(p.Home); home != "" {
+		return filepath.Join(home, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json")
+	}
+	return ""
+}
+
+// MCPOAuthTokensBackupPath returns the configured MCP OAuth LKG backup path or derives it from ConfigDir.
+func (p Paths) MCPOAuthTokensBackupPath() string {
+	if s := strings.TrimSpace(p.MCPOAuthTokensBackup); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, "mcp-oauth-tokens.lkg.bak")
+	}
+	return ""
+}
+
+// MCPOAuthGuardLockPath returns the configured MCP OAuth guard lock path or derives it from ConfigDir.
+func (p Paths) MCPOAuthGuardLockPath() string {
+	if s := strings.TrimSpace(p.MCPOAuthGuardLock); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, ".mcp-oauth-guard.lock")
+	}
+	return ""
+}
+
+// SessionsDirPath returns the configured per-PID sessions directory or derives it from ConfigDir.
+func (p Paths) SessionsDirPath() string {
+	if s := strings.TrimSpace(p.SessionsDir); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, "sessions")
+	}
+	return ""
+}
+
+// ChainsDirPath returns the configured handoff chains directory or derives it from ConfigDir.
+func (p Paths) ChainsDirPath() string {
+	if s := strings.TrimSpace(p.ChainsDir); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, "handoffs", "chains")
+	}
+	return ""
+}
+
+func (p Paths) fallbackConfigDir() string {
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return dir
+	}
+	if acc := strings.TrimSpace(p.Accounts); acc != "" {
+		return filepath.Dir(acc)
+	}
+	return ""
+}
+
+// PoolWakePath returns the configured pool wake stamp file path or derives it from ConfigDir.
+func (p Paths) PoolWakePath() string {
+	if s := strings.TrimSpace(p.PoolWake); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, ".pool-wake")
+	}
+	return ""
+}
+
+// LoginInProgressPath returns the configured interactive login sentinel path or derives it from ConfigDir.
+func (p Paths) LoginInProgressPath() string {
+	if s := strings.TrimSpace(p.LoginInProgress); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, ".login-in-progress")
+	}
+	return ""
 }
 
 // PrivateDirMode returns restrictive directory permissions (0700 on POSIX, 0777 on Windows).

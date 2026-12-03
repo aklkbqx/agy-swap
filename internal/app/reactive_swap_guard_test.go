@@ -633,3 +633,387 @@ func TestReactiveSwapGuardSerializesConcurrentRefreshes(t *testing.T) {
 		t.Fatalf("expected concurrent reactive probes to coalesce to 1 live quota refresh, got %d", got)
 	}
 }
+
+func TestReactiveBlockedNotifierRateLimitsAndFormatsRawTTY(t *testing.T) {
+	base := time.Date(2026, 12, 3, 13, 10, 0, 0, time.UTC)
+
+	var rawBuf bytes.Buffer
+	n := newReactiveBlockedNotifier(&rawBuf, false, true)
+	if !n.notify("model_mismatch", "no backup account can run Gemini 4 Neon (XHigh)", base) {
+		t.Fatal("first blocked notice must emit")
+	}
+	if !strings.HasPrefix(rawBuf.String(), "\r\n") || !strings.HasSuffix(rawBuf.String(), "\r\n") {
+		t.Fatalf("rawTTY notice must wrap with CRLF to avoid raw-mode staircase corruption: %q", rawBuf.String())
+	}
+	if !strings.Contains(rawBuf.String(), "model_mismatch") || !strings.Contains(rawBuf.String(), "Gemini 4 Neon") {
+		t.Fatalf("unexpected notice text: %q", rawBuf.String())
+	}
+
+	// Same status+reason within 60s must be rate-limited.
+	if n.notify("model_mismatch", "no backup account can run Gemini 4 Neon (XHigh)", base.Add(30*time.Second)) {
+		t.Fatal("duplicate blocked notice within 60s must be suppressed")
+	}
+
+	// Reason change emits immediately even within 60s.
+	if !n.notify("no_candidate", "no candidate meets switch_in_pct (>= 25%)", base.Add(35*time.Second)) {
+		t.Fatal("changed status/reason must emit immediately")
+	}
+
+	// Same status+reason after >= 60s emits again.
+	if !n.notify("no_candidate", "no candidate meets switch_in_pct (>= 25%)", base.Add(96*time.Second)) {
+		t.Fatal("repeated notice after >=60s should re-emit")
+	}
+
+	// Non-rawTTY uses plain LF without leading CRLF.
+	var plainBuf bytes.Buffer
+	plain := newReactiveBlockedNotifier(&plainBuf, false, false)
+	if !plain.notify("circuit_open", "safety halt", base) {
+		t.Fatal("plain notifier must emit")
+	}
+	if strings.Contains(plainBuf.String(), "\r\n") || !strings.HasSuffix(plainBuf.String(), "\n") {
+		t.Fatalf("non-rawTTY notice should use plain LF: %q", plainBuf.String())
+	}
+}
+
+func TestAdmitReactiveRecoveryWithNotifierSavesPayloadAndClearsOnFeasible(t *testing.T) {
+	base := time.Date(2026, 12, 3, 13, 10, 0, 0, time.UTC)
+	cache := newReactiveGuardCache()
+	var errBuf bytes.Buffer
+	notifier := newReactiveBlockedNotifier(&errBuf, false, false)
+	trig := &childTrigger{}
+
+	info := agyErrorInfo{
+		Class:   agyErrClassQuota,
+		Action:  agyErrActionSwitch,
+		Family:  "gemini",
+		ResetIn: 4*time.Hour + 44*time.Minute,
+	}
+	feasible := false
+	assess := func(_ context.Context, _ agyErrorInfo, _, _ string) reactiveSwapDecision {
+		if !feasible {
+			return reactiveSwapDecision{Feasible: false, Status: "model_mismatch", Reason: "no backup account can run Gemini 4 Neon (XHigh)"}
+		}
+		return reactiveSwapDecision{Feasible: true}
+	}
+
+	if admitReactiveRecoveryWithNotifier(context.Background(), cache, notifier, assess, trig, info, "Gemini 4 Neon (XHigh)", "gemini", base) {
+		t.Fatal("expected first call to be blocked")
+	}
+	if !trig.isBlocked() {
+		t.Fatal("expected trig.isBlocked() to be true")
+	}
+	blocked, ok := trig.blockedSnapshot()
+	if !ok || blocked.info.ResetIn != info.ResetIn || blocked.label != "Gemini 4 Neon (XHigh)" || blocked.family != "gemini" {
+		t.Fatalf("unexpected blocked snapshot: %+v, ok=%v", blocked, ok)
+	}
+	if !strings.Contains(errBuf.String(), "model_mismatch") {
+		t.Fatalf("expected live warning in stderr, got %q", errBuf.String())
+	}
+
+	// Clearing the negative cache entry (simulating disk change) lets the
+	// immediate re-evaluation pass once a backup becomes feasible.
+	feasible = true
+	cache.clear(reactiveGuardKey{class: info.Class, family: "gemini", model: "Gemini 4 Neon (XHigh)"})
+	if !admitReactiveRecoveryWithNotifier(context.Background(), cache, notifier, assess, trig, info, "Gemini 4 Neon (XHigh)", "gemini", base.Add(2*time.Second)) {
+		t.Fatal("expected re-evaluation after cache clear to admit recovery")
+	}
+	if trig.isBlocked() {
+		t.Fatal("expected admitted recovery to clear blocked state")
+	}
+}
+
+func TestEvaluateReactiveSwapFeasibilityAskAdmitsDiskActiveFallback(t *testing.T) {
+	now := time.Now().UTC()
+	neon := autoSwapNeed{Family: "gemini", Model: "Gemini 4 Neon (XHigh)"}
+
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	saveReactiveTestSettings(t, a, func(s *AppSettings) {
+		s.AutoSwap.MinDwellSeconds = 0
+		s.AutoSwap.ModelPolicy = "ask"
+	})
+	accs := NewAccounts()
+	accs.Set("a@example.invalid", withModelCatalog(seedDualFamilyAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, true, 0, now), []any{"gemini-4-neon"}, nil))
+	accs.Set("fb@example.invalid", withModelCatalog(seedDualFamilyAccount("fb@example.invalid", "g1-pro-tier", "Google AI Pro", 73, false, 0, now), []any{"gemini-4-hydrogen-high"}, []any{"gemini-4-neon"}))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	// Another terminal switched disk to the Pro fallback fb@.
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["fb@example.invalid"], "token_data"), "fb@example.invalid")
+	settings, _ := a.loadSettings()
+
+	dec := a.evaluateReactiveSwapFeasibilityWithTTY(context.Background(), settings, "a@example.invalid", "", neon, true, now)
+	if !dec.Feasible {
+		t.Fatalf("interactive ask policy must admit ready diskActive fallback, got %+v", dec)
+	}
+}
+
+func TestEvaluateReactiveSwapFeasibilityDoesNotRestoreStaleLastSwapOnManualSavedSession(t *testing.T) {
+	now := time.Now().UTC()
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	saveReactiveTestSettings(t, a, func(s *AppSettings) {
+		s.AutoSwap.MaxSwapsPerDay = 2
+		s.AutoSwap.MinDwellSeconds = 0
+		s.AutoSwap.MaxWaitSeconds = 300
+	})
+	accs := NewAccounts()
+	accs.Set("manual@example.invalid", seedDualFamilyAccount("manual@example.invalid", "g1-pro-tier", "Google AI Pro", 0, true, 0, now))
+	accs.Set("older@example.invalid", seedDualFamilyAccount("older@example.invalid", "g1-pro-tier", "Google AI Pro", 90, true, 90, now))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	// Disk and running session both agree on saved account manual@example.invalid,
+	// while runtime-state.json still points at older@example.invalid and daily budget is spent.
+	if !a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["manual@example.invalid"], "token_data"), "manual@example.invalid") {
+		t.Fatal("failed to activate manual@example.invalid")
+	}
+	a.saveAutoSwapState(AutoSwapState{
+		LastSwapAt:     isoTime(now.Add(-2 * time.Hour)),
+		LastSwapEmail:  "older@example.invalid",
+		SwapTimestamps: []string{isoTime(now.Add(-3 * time.Hour)), isoTime(now.Add(-2 * time.Hour))},
+	})
+	settings, _ := a.loadSettings()
+
+	dec := a.evaluateReactiveSwapFeasibility(context.Background(), settings, "manual@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
+	if dec.Feasible || dec.Status != "daily_budget_exceeded" {
+		t.Fatalf("expected manual saved session not to short-circuit Feasible via stale LastSwapEmail, got %+v", dec)
+	}
+}
+
+func TestReactiveGuardStaleSnapshotWithResetInAdmitsWaitScreen(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 8, 19, 0, time.UTC)
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	saveReactiveTestSettings(t, a, func(s *AppSettings) {
+		s.AutoSwap.MinDwellSeconds = 0
+		s.AutoSwap.MaxWaitSeconds = 7200 // 2h
+		s.AutoSwap.ModelPolicy = "same-model-only"
+		s.AutoSwap.SwitchInPct = 25
+	})
+	accs := NewAccounts()
+	// Active Ultra account has STALE non-zero snapshot (50%!) because accounts.json
+	// has not refreshed yet when the 429 "Resets in 1h33m45s" hits.
+	accs.Set("ultra@example.invalid", withModelCatalog(seedDualFamilyAccount("ultra@example.invalid", "g1-ultra-tier", "Google AI Ultra", 50, true, 0, now.Add(-2*time.Minute)), []any{"gemini-4-neon-xhigh"}, nil))
+	// Standby Pro has Neon disabled; standby Pro 2 is below SwitchInPct (12% < 25%).
+	accs.Set("pro-disabled@example.invalid", withModelCatalog(seedDualFamilyAccount("pro-disabled@example.invalid", "g1-pro-tier", "Google AI Pro", 73, false, 0, now), []any{"gemini-4-hydrogen-high"}, []any{"gemini-4-neon"}))
+	accs.Set("pro-low@example.invalid", withModelCatalog(seedDualFamilyAccount("pro-low@example.invalid", "g1-pro-tier", "Google AI Pro", 12, true, 90, now), []any{"gemini-4-neon-xhigh"}, nil))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["ultra@example.invalid"], "token_data"), "ultra@example.invalid")
+
+	settings, _ := a.loadSettings()
+	s := &runNowSession{settings: settings, interactiveTTY: true}
+	info := agyErrorInfo{
+		Class:   agyErrClassQuota,
+		Action:  agyErrActionSwitch,
+		Family:  "gemini",
+		ResetIn: 93*time.Minute + 45*time.Second,
+	}
+	dec := a.assessDrainForRecovery(context.Background(), s, recoveryHistory{}, "ultra@example.invalid", info, "Gemini 4 Neon (XHigh)", "gemini", now)
+	if !dec.Feasible {
+		t.Fatalf("expected stale-snapshot active account with ResetIn=1h33m45s <= 2h to admit wait screen, got %+v", dec)
+	}
+	// Disk accounts.json must NOT be mutated by feasibility check.
+	reloaded, err := a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if getMap(reloaded.ByEmail["ultra@example.invalid"]["quota_limits"]) != nil {
+		t.Fatalf("assessDrainForRecovery must not persist virtual 429 cooldown to disk")
+	}
+}
+
+func TestReactiveGuardDiskActiveDiffersFromSessionEmailUsesTriggerEmailForRecoveryAndTier(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 8, 19, 0, time.UTC)
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	saveReactiveTestSettings(t, a, func(s *AppSettings) {
+		s.AutoSwap.MinDwellSeconds = 0
+		s.AutoSwap.MaxWaitSeconds = 7200
+		s.AutoSwap.TierPolicy = "same-tier-only"
+		s.AutoSwap.ModelPolicy = "same-model-only"
+		s.AutoSwap.SwitchInPct = 25
+	})
+	accs := NewAccounts()
+	// Session runs on protected Ultra account resetting in 1h30m.
+	ultra := seedDualWindowPoolAccount("ultra@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, now.Add(90*time.Minute), 28, now.Add(6*24*time.Hour), now)
+	ultra["protected"] = true
+	accs.Set("ultra@example.invalid", withModelCatalog(ultra, []any{"gemini-4-neon-xhigh"}, nil))
+	// Another terminal left diskActive on low Pro account (9% < 25%, resets in 6d).
+	accs.Set("pro-disk@example.invalid", withModelCatalog(seedDualFamilyAccount("pro-disk@example.invalid", "g1-pro-tier", "Google AI Pro", 9, true, 90, now), []any{"gemini-4-neon-xhigh"}, nil))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["pro-disk@example.invalid"], "token_data"), "pro-disk@example.invalid")
+
+	settings, _ := a.loadSettings()
+	s := &runNowSession{settings: settings, interactiveTTY: true}
+	info := agyErrorInfo{Class: agyErrClassQuota, Action: agyErrActionSwitch, Family: "gemini", ResetIn: 90 * time.Minute}
+	dec := a.assessDrainForRecovery(context.Background(), s, recoveryHistory{}, "ultra@example.invalid", info, "Gemini 4 Neon (XHigh)", "gemini", now)
+	if !dec.Feasible {
+		t.Fatalf("expected protected Ultra sessionEmail to remain eligible for same-account reset wait when diskActive is Pro, got %+v", dec)
+	}
+}
+
+func TestReactiveGuardDwellLookaheadUsesCheckNowForPct(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	saveReactiveTestSettings(t, a, func(s *AppSettings) {
+		s.AutoSwap.MinDwellSeconds = 300
+		s.AutoSwap.MaxWaitSeconds = 7200
+		s.AutoSwap.SwitchInPct = 25
+	})
+	accs := NewAccounts()
+	accs.Set("a@example.invalid", seedDualFamilyAccount("a@example.invalid", "g1-pro-tier", "Google AI Pro", 0, true, 0, now))
+	// Backup b@ has 5h=0% resetting in 60s (before dwell ends in 240s!), weekly=80%.
+	// At now (t=0), b@ is 0%; at checkNow (t=+240s), b@ has rebounded to weekly=80%!
+	b := seedDualWindowPoolAccount("b@example.invalid", "g1-pro-tier", "Google AI Pro", 0, now.Add(60*time.Second), 80, now.Add(5*24*time.Hour), now)
+	accs.Set("b@example.invalid", b)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["a@example.invalid"], "token_data"), "a@example.invalid")
+	// Last swap was 60s ago -> 240s dwell remaining -> checkNow = now + 240s.
+	a.saveAutoSwapState(AutoSwapState{
+		LastSwapAt:    isoTime(now.Add(-60 * time.Second)),
+		LastSwapEmail: "other@example.invalid",
+	})
+	settings, _ := a.loadSettings()
+
+	dec := a.evaluateReactiveSwapFeasibility(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
+	if !dec.Feasible {
+		t.Fatalf("expected candidate whose 5h reset finishes during dwell to be feasible at checkNow, got %+v", dec)
+	}
+}
+
+func TestReactiveGuardPreChecksPingPongCascadeAndZeroProgressWithoutMutatingCircuit(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	t.Run("ping-pong loop blocked before drain without tripping persisted circuit", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		saveReactiveTestSettings(t, a, func(s *AppSettings) {
+			s.AutoSwap.MinDwellSeconds = 300
+			s.AutoSwap.MaxWaitSeconds = 300
+		})
+		accs := NewAccounts()
+		accs.Set("a@example.invalid", seedDualFamilyAccount("a@example.invalid", "g1-pro-tier", "Google AI Pro", 0, true, 0, now))
+		accs.Set("b@example.invalid", seedDualFamilyAccount("b@example.invalid", "g1-pro-tier", "Google AI Pro", 90, true, 90, now))
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["a@example.invalid"], "token_data"), "a@example.invalid")
+		// Previous transition b -> a occurred 400s ago (< 2*minDwell=600s, > minDwell=300s).
+		// Swapping a -> b now would immediately trip ping-pong!
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-400 * time.Second)),
+			LastSwapEmail: "a@example.invalid",
+			RecentTransitions: []AutoSwapTransition{
+				{From: "b@example.invalid", To: "a@example.invalid", At: isoTime(now.Add(-400 * time.Second)), Class: "quota"},
+			},
+		})
+		settings, _ := a.loadSettings()
+		dec := a.evaluateReactiveSwapFeasibility(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
+		if dec.Feasible || dec.Status != "circuit_open" || !strings.Contains(dec.Reason, "ping-pong") {
+			t.Fatalf("expected ping-pong pre-check block, got %+v", dec)
+		}
+		if a.loadAutoSwapState().CircuitOpen {
+			t.Fatal("reactive feasibility check must not mutate persisted CircuitOpen")
+		}
+	})
+
+	t.Run("cascade-3 distinct failures blocked before drain", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		saveReactiveTestSettings(t, a, func(s *AppSettings) {
+			s.AutoSwap.MinDwellSeconds = 300
+			s.AutoSwap.MaxWaitSeconds = 300
+		})
+		accs := NewAccounts()
+		accs.Set("c@example.invalid", seedDualFamilyAccount("c@example.invalid", "g1-pro-tier", "Google AI Pro", 0, true, 0, now))
+		accs.Set("d@example.invalid", seedDualFamilyAccount("d@example.invalid", "g1-pro-tier", "Google AI Pro", 90, true, 90, now))
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["c@example.invalid"], "token_data"), "c@example.invalid")
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-350 * time.Second)),
+			LastSwapEmail: "c@example.invalid",
+			RecentTransitions: []AutoSwapTransition{
+				{From: "a@example.invalid", To: "b@example.invalid", At: isoTime(now.Add(-500 * time.Second)), Class: "quota"},
+				{From: "b@example.invalid", To: "c@example.invalid", At: isoTime(now.Add(-350 * time.Second)), Class: "quota"},
+			},
+		})
+		settings, _ := a.loadSettings()
+		dec := a.evaluateReactiveSwapFeasibility(context.Background(), settings, "c@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
+		if dec.Feasible || dec.Status != "circuit_open" || !strings.Contains(dec.Reason, "distinct accounts failed") {
+			t.Fatalf("expected cascade-3 pre-check block, got %+v", dec)
+		}
+		if a.loadAutoSwapState().CircuitOpen {
+			t.Fatal("reactive feasibility check must not mutate persisted CircuitOpen")
+		}
+	})
+}
+
+func TestReactiveGuardAdoptionRespectsTierPolicyAndProfile(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 8, 19, 0, time.UTC)
+
+	t.Run("same-tier-only rejects mismatched-tier diskActive and LastSwapEmail adoption", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		saveReactiveTestSettings(t, a, func(s *AppSettings) {
+			s.AutoSwap.TierPolicy = "same-tier-only"
+			s.AutoSwap.ModelPolicy = "allow-fallback"
+			s.AutoSwap.MinDwellSeconds = 0
+			s.AutoSwap.MaxWaitSeconds = 300
+		})
+		accs := NewAccounts()
+		accs.Set("ultra@example.invalid", withModelCatalog(seedDualFamilyAccount("ultra@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, true, 0, now), []any{"gemini-4-neon-xhigh"}, nil))
+		accs.Set("pro-disk@example.invalid", withModelCatalog(seedDualFamilyAccount("pro-disk@example.invalid", "g1-pro-tier", "Google AI Pro", 85, true, 85, now), []any{"gemini-4-neon-xhigh"}, nil))
+		accs.Set("pro-last@example.invalid", withModelCatalog(seedDualFamilyAccount("pro-last@example.invalid", "g1-pro-tier", "Google AI Pro", 80, true, 80, now), []any{"gemini-4-hydrogen-high"}, []any{"gemini-4-neon"}))
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		// Peer terminal moved disk active to Pro while this session is Ultra.
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["pro-disk@example.invalid"], "token_data"), "pro-disk@example.invalid")
+		a.saveAutoSwapState(AutoSwapState{LastSwapAt: isoTime(now.Add(-10 * time.Second)), LastSwapEmail: "pro-last@example.invalid"})
+		settings, _ := a.loadSettings()
+
+		dec := a.evaluateReactiveSwapFeasibilityWithTTY(context.Background(), settings, "ultra@example.invalid", "", autoSwapNeed{Model: "Gemini 4 Neon (XHigh)", Family: "gemini"}, true, now)
+		if dec.Feasible {
+			t.Fatalf("same-tier-only must not adopt mismatched-tier Pro diskActive/LastSwapEmail, got %+v", dec)
+		}
+	})
+
+	t.Run("scoped profile rejects out-of-profile diskActive and LastSwapEmail adoption", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		saveReactiveTestSettings(t, a, func(s *AppSettings) {
+			s.AutoSwap.TierPolicy = "same-tier-first"
+			s.AutoSwap.ModelPolicy = "ask"
+			s.AutoSwap.MinDwellSeconds = 0
+			s.AutoSwap.MaxWaitSeconds = 300
+			s.Profiles = map[string]Profile{
+				"work": {Account: "work@example.invalid"},
+			}
+		})
+		accs := NewAccounts()
+		accs.Set("work@example.invalid", withModelCatalog(seedDualFamilyAccount("work@example.invalid", "g1-pro-tier", "Google AI Pro", 0, true, 0, now), []any{"gemini-4-neon-xhigh"}, nil))
+		accs.Set("personal-disk@example.invalid", withModelCatalog(seedDualFamilyAccount("personal-disk@example.invalid", "g1-pro-tier", "Google AI Pro", 90, true, 90, now), []any{"gemini-4-hydrogen-high"}, []any{"gemini-4-neon"}))
+		accs.Set("personal-last@example.invalid", withModelCatalog(seedDualFamilyAccount("personal-last@example.invalid", "g1-pro-tier", "Google AI Pro", 90, true, 90, now), []any{"gemini-4-neon-xhigh"}, nil))
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["personal-disk@example.invalid"], "token_data"), "personal-disk@example.invalid")
+		a.saveAutoSwapState(AutoSwapState{LastSwapAt: isoTime(now.Add(-10 * time.Second)), LastSwapEmail: "personal-last@example.invalid"})
+		settings, _ := a.loadSettings()
+
+		dec := a.evaluateReactiveSwapFeasibilityWithTTY(context.Background(), settings, "work@example.invalid", "work", autoSwapNeed{Model: "Gemini 4 Neon (XHigh)", Family: "gemini"}, true, now)
+		if dec.Feasible {
+			t.Fatalf("scoped profile 'work' must not adopt out-of-profile diskActive/LastSwapEmail, got %+v", dec)
+		}
+	})
+}

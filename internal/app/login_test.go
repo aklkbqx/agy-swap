@@ -162,7 +162,7 @@ func TestStopLoginCommandLetsWrapperAndChildCleanUp(t *testing.T) {
 	tempDir := t.TempDir()
 	readyPath := filepath.Join(tempDir, "child-ready")
 	wrapperPath := filepath.Join(tempDir, "agy")
-	wrapper := "#!/bin/sh\n\"$AGY_SWAP_TEST_BINARY\" -test.run=^TestLoginCommandHelper$\nstatus=$?\nprintf 'wrapper cleaned up\\n'\nexit \"$status\"\n"
+	wrapper := "#!/bin/sh\ntrap ':' INT\n\"$AGY_SWAP_TEST_BINARY\" -test.run=^TestLoginCommandHelper$\nstatus=$?\nprintf 'wrapper cleaned up\\n'\nexit \"$status\"\n"
 	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestAddLoginFlowSavesCredentialAndCleansUpWrapper(t *testing.T) {
 	tempDir := t.TempDir()
 	readyPath := filepath.Join(tempDir, "child-ready")
 	wrapperPath := filepath.Join(tempDir, "agy")
-	wrapper := "#!/bin/sh\n\"$AGY_SWAP_TEST_BINARY\" -test.run=^TestLoginCommandHelper$\nstatus=$?\nprintf 'wrapper cleaned up\\n'\nexit \"$status\"\n"
+	wrapper := "#!/bin/sh\ntrap ':' INT\n\"$AGY_SWAP_TEST_BINARY\" -test.run=^TestLoginCommandHelper$\nstatus=$?\nprintf 'wrapper cleaned up\\n'\nexit \"$status\"\n"
 	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
 		t.Fatal(err)
 	}

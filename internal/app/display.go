@@ -244,7 +244,7 @@ func quotaWait(account Account, now time.Time, family string) (time.Duration, bo
 		for _, rb := range getSlice(group["buckets"]) {
 			b := getMap(rb)
 			f, _ := getFloat(b["remaining_fraction"])
-			if f > 0 {
+			if !isPoolFractionUsedUp(f) {
 				continue
 			}
 			reset, e := parseUTC(getString(b, "reset_at"))
@@ -336,7 +336,7 @@ func bestAvailableQuotaGroup(groups []quotaGroupHealth) (quotaGroupHealth, bool)
 	var best quotaGroupHealth
 	found := false
 	for _, group := range groups {
-		if group.fraction <= 0 {
+		if isPoolFractionUsedUp(group.fraction) {
 			continue
 		}
 		if !found || group.fraction > best.fraction {
@@ -349,11 +349,52 @@ func bestAvailableQuotaGroup(groups []quotaGroupHealth) (quotaGroupHealth, bool)
 func limitedQuotaGroupLabels(groups []quotaGroupHealth) []string {
 	labels := make([]string, 0, len(groups))
 	for _, group := range groups {
-		if group.fraction <= 0 {
+		if isPoolFractionUsedUp(group.fraction) {
 			labels = append(labels, group.label)
 		}
 	}
 	return labels
+}
+
+func accountDisabledModelsNote(account Account, limit int) string {
+	catalog, _, ok := storedModelCatalog(account)
+	if !ok {
+		return ""
+	}
+	raw := getSlice(catalog["disabled"])
+	if len(raw) == 0 {
+		return ""
+	}
+	short := make([]string, 0, len(raw))
+	total := 0
+	for _, item := range raw {
+		id, ok := item.(string)
+		if !ok || id == "" {
+			continue
+		}
+		total++
+		if limit <= 0 || len(short) < limit {
+			short = append(short, shortCatalogModelName(id))
+		}
+	}
+	if len(short) == 0 {
+		return ""
+	}
+	text := "no " + strings.Join(short, ", ")
+	if extra := total - len(short); extra > 0 {
+		text += fmt.Sprintf(" +%d", extra)
+	}
+	return text
+}
+
+func shortCatalogModelName(id string) string {
+	id = strings.TrimSpace(strings.ToLower(id))
+	for _, prefix := range []string{"gemini-4-", "gemini-3-", "gemini-", "claude-"} {
+		if trimmed, ok := strings.CutPrefix(id, prefix); ok && trimmed != "" {
+			return trimmed
+		}
+	}
+	return id
 }
 
 func accountStatus(account Account, p palette, now time.Time) string {
@@ -361,6 +402,10 @@ func accountStatus(account Account, p palette, now time.Time) string {
 	protectedTag := ""
 	if accountIsProtected(account) {
 		protectedTag = " · " + p.Cyan + "Protected" + p.Reset
+	}
+	disabledTag := ""
+	if note := accountDisabledModelsNote(account, 4); note != "" {
+		disabledTag = " · " + p.Gray + note + p.Reset
 	}
 	if elig, ok := accountEligibility(account); ok {
 		if elig.Suspended {
@@ -380,7 +425,7 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		if limited := limitedQuotaGroupLabels(groups); len(limited) > 0 {
 			status += " · " + strings.Join(limited, "/") + " limited"
 		}
-		return status + protectedTag
+		return status + disabledTag + protectedTag
 	}
 	if len(groups) > 0 {
 		limited := groups[0]

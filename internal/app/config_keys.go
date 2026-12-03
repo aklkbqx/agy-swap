@@ -30,6 +30,17 @@ func boolSetting(field func(*AppSettings) *bool) configSetter {
 	}
 }
 
+func boolPtrSetting(field func(*AppSettings) **bool) configSetter {
+	return func(settings *AppSettings, value string) error {
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("value must be true or false")
+		}
+		*field(settings) = boolPtr(parsed)
+		return nil
+	}
+}
+
 func intSetting(min, max int, field func(*AppSettings) *int) configSetter {
 	return func(settings *AppSettings, value string) error {
 		parsed, err := strconv.Atoi(value)
@@ -130,12 +141,16 @@ var configSetters = map[string]configSetter{
 	"auto_swap.min_dwell_seconds":            intSetting(300, 86400, func(s *AppSettings) *int { return &s.AutoSwap.MinDwellSeconds }),
 	"auto_swap.max_swaps_per_hour":           intSetting(1, 4, func(s *AppSettings) *int { return &s.AutoSwap.MaxSwapsPerHour }),
 	"auto_swap.max_swaps_per_day":            intSetting(1, 12, func(s *AppSettings) *int { return &s.AutoSwap.MaxSwapsPerDay }),
-	"auto_swap.pace_jitter_min_ms":           intSetting(0, 30000, func(s *AppSettings) *int { return &s.AutoSwap.PaceJitterMinMs }),
-	"auto_swap.pace_jitter_max_ms":           intSetting(0, 60000, func(s *AppSettings) *int { return &s.AutoSwap.PaceJitterMaxMs }),
+	"auto_swap.pace_jitter_min_ms":           intSetting(minPaceJitterMinMs, maxPaceJitterMinMs, func(s *AppSettings) *int { return &s.AutoSwap.PaceJitterMinMs }),
+	"auto_swap.pace_jitter_max_ms":           intSetting(minPaceJitterMinMs, maxPaceJitterMaxMs, func(s *AppSettings) *int { return &s.AutoSwap.PaceJitterMaxMs }),
 	"auto_swap.prefer_paid_tiers":            boolSetting(func(s *AppSettings) *bool { return &s.AutoSwap.PreferPaidTiers }),
 	"auto_swap.exclude_free_tier":            boolSetting(func(s *AppSettings) *bool { return &s.AutoSwap.ExcludeFreeTier }),
 	"auto_swap.handoff_max_bytes":            intSetting(4096, 65536, func(s *AppSettings) *int { return &s.AutoSwap.HandoffMaxBytes }),
-	"auto_swap.max_wait_seconds":             intSetting(300, 28800, func(s *AppSettings) *int { return &s.AutoSwap.MaxWaitSeconds }),
+	"auto_swap.max_wait_seconds":             intSetting(minMaxWaitSeconds, maxMaxWaitSeconds, func(s *AppSettings) *int { return &s.AutoSwap.MaxWaitSeconds }),
 	"auto_swap.model_policy":                 enumSetting("auto_swap.model_policy must be ask, same-model-only, or allow-fallback", false, []string{"ask", "same-model-only", "allow-fallback"}, func(s *AppSettings) *string { return &s.AutoSwap.ModelPolicy }),
 	"auto_swap.model_prompt_timeout_seconds": intSetting(10, 600, func(s *AppSettings) *int { return &s.AutoSwap.ModelPromptTimeoutSeconds }),
+	"auto_swap.boot_gate_enabled":            boolPtrSetting(func(s *AppSettings) **bool { return &s.AutoSwap.BootGateEnabled }),
+	"auto_swap.boot_gate_min_gap_ms":         intSetting(minBootGateMinGapMs, maxBootGateMinGapMs, func(s *AppSettings) *int { return &s.AutoSwap.BootGateMinGapMs }),
+	"auto_swap.boot_gate_hold_cap_ms":        intSetting(minBootGateHoldCapMs, maxBootGateHoldCapMs, func(s *AppSettings) *int { return &s.AutoSwap.BootGateHoldCapMs }),
+	"auto_swap.swarm_drain_deadline_seconds": intSetting(minSwarmDrainDeadlineSec, maxSwarmDrainDeadlineSec, func(s *AppSettings) *int { return &s.AutoSwap.SwarmDrainDeadlineSeconds }),
 }

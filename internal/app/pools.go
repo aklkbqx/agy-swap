@@ -3,6 +3,7 @@ package app
 import (
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Quota pools are the groups Google reports per account. Gemini and Claude/GPT
@@ -82,4 +83,43 @@ func familiesOverlap(account Account, limitFamily, family string) bool {
 		}
 	}
 	return false
+}
+
+// bestSharedPoolRemainingPctAt returns the remaining quota percentage for
+// family at now. When family is empty (family-agnostic lookup), it returns the
+// highest remaining percentage across the shared pools (gemini, third_party)
+// so an exhausted third_party pool (0%) does not mask healthy Gemini quota.
+// When family is specified, it returns the tightest matching pool percentage.
+func bestSharedPoolRemainingPctAt(account Account, family string, now time.Time) (float64, bool) {
+	groups := quotaGroupHealthsAt(account, now)
+	if strings.TrimSpace(family) == "" {
+		var best *quotaGroupHealth
+		for i := range groups {
+			g := &groups[i]
+			if !poolInFamily(account, g.id, "") {
+				continue
+			}
+			if best == nil || g.fraction > best.fraction {
+				best = g
+			}
+		}
+		if best == nil {
+			return 0, false
+		}
+		return best.fraction * 100, true
+	}
+	var tightest *quotaGroupHealth
+	for i := range groups {
+		g := &groups[i]
+		if !poolInFamily(account, g.id, family) {
+			continue
+		}
+		if tightest == nil || g.fraction < tightest.fraction {
+			tightest = g
+		}
+	}
+	if tightest == nil {
+		return 0, false
+	}
+	return tightest.fraction * 100, true
 }

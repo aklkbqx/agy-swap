@@ -175,29 +175,39 @@ func TestVerifyBuildsReadsGoStamping(t *testing.T) {
 	scriptGit(t, repo, "tag", "-a", "v2.0.0", "-m", "v2.0.0")
 
 	env := append(os.Environ(), "GOFLAGS=", "GOWORK=off", "GOTOOLCHAIN=local", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
-	goCommand := func(args ...string) string {
+	goCommandEnv := func(extraEnv []string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(goBin, args...)
 		cmd.Dir = repo
-		cmd.Env = env
+		cmd.Env = append(append([]string(nil), env...), extraEnv...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("go %v: %v\n%s", args, err, out)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	goVersion := goCommand("env", "GOVERSION")
+	goVersion := goCommandEnv(nil, "env", "GOVERSION")
 	buildDist := func() string {
 		t.Helper()
 		dist := t.TempDir()
-		binary := filepath.Join(dist, "built")
-		goCommand("build", "-trimpath", "-o", binary, ".")
-		data, err := os.ReadFile(binary)
+		hostBin := filepath.Join(dist, "built-host")
+		goCommandEnv(nil, "build", "-trimpath", "-o", hostBin, ".")
+		hostData, err := os.ReadFile(hostBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		darwinBin := filepath.Join(dist, "built-darwin")
+		goCommandEnv([]string{"CGO_ENABLED=0", "GOOS=darwin", "GOARCH=arm64"}, "build", "-trimpath", "-o", darwinBin, ".")
+		darwinData, err := os.ReadFile(darwinBin)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, target := range releaseTargets {
-			writeTestFile(t, filepath.Join(dist, "agy-swap_v2.0.0_"+target), string(data))
+			payload := hostData
+			if strings.HasPrefix(target, "darwin_") {
+				payload = darwinData
+			}
+			writeTestFile(t, filepath.Join(dist, "agy-swap_v2.0.0_"+target), string(payload))
 		}
 		return dist
 	}

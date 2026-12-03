@@ -34,7 +34,11 @@ type modelMismatchChoice struct {
 }
 
 func modelMismatchCandidateFor(email string, acc Account, family string, match modelMatch, wait time.Duration) modelMismatchCandidate {
-	pct, known := accountFamilyRemainingPct(acc, family)
+	return modelMismatchCandidateForAt(email, acc, family, match, wait, autoSwapNow())
+}
+
+func modelMismatchCandidateForAt(email string, acc Account, family string, match modelMatch, wait time.Duration, now time.Time) modelMismatchCandidate {
+	pct, known := accountFamilyRemainingPctAt(acc, family, now)
 	return modelMismatchCandidate{
 		Email:      email,
 		Name:       firstString(tuiText(getString(acc, "name")), email),
@@ -172,7 +176,13 @@ func parseModelMismatchInput(raw string, summary modelMismatchSummary, hasWait b
 	return modelMismatchChoice{}, false
 }
 
+var promptWakePollInterval = time.Second
+
 func (a *Application) promptModelMismatch(ctx context.Context, s *runNowSession, summary modelMismatchSummary, hasWait bool) (modelMismatchChoice, error) {
+	return a.promptModelMismatchWithWake(ctx, s, summary, hasWait, nil)
+}
+
+func (a *Application) promptModelMismatchWithWake(ctx context.Context, s *runNowSession, summary modelMismatchSummary, hasWait bool, wakeCheck func() bool) (modelMismatchChoice, error) {
 	timeoutSec := s.settings.AutoSwap.ModelPromptTimeoutSeconds
 	if timeoutSec <= 0 {
 		timeoutSec = 60
@@ -191,9 +201,13 @@ func (a *Application) promptModelMismatch(ctx context.Context, s *runNowSession,
 			return defaultModelMismatchChoice(hasWait), nil
 		}
 		_, _ = fmt.Fprint(a.Err, renderModelMismatchPrompt(summary, rem, hasWait, a.color))
-		line, timedOut, err := readPromptLineWithTimeout(ctx, a.In, rem)
+		line, timedOut, woken, err := readPromptLineWithWake(ctx, a.In, rem, wakeCheck)
 		if err != nil {
 			return modelMismatchChoice{}, err
+		}
+		if woken {
+			_, _ = fmt.Fprintln(a.Err, "\nagy-swap: compatible account detected; switching...")
+			return modelMismatchChoice{Action: "wake"}, nil
 		}
 		if timedOut {
 			choice := defaultModelMismatchChoice(hasWait)
@@ -299,10 +313,59 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 	if accountIsProtected(acc) || accountIsSuspended(acc) {
 		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is protected or suspended: " + targetEmail}
 	}
+	if accountTokenReauthRequired(acc) {
+		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account requires re-authentication: " + targetEmail}
+	}
 	if _, ineligible := accountEligibility(acc); ineligible {
 		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account requires verification: " + targetEmail}
 	}
-	return a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, targetEmail, need, now, wallStart, true)
+	if cfg.ExcludeFreeTier && accountIsFreeTier(acc) {
+		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is Free-tier (exclude_free_tier is enabled): " + targetEmail}
+	}
+	staleWindow := candidateStaleWindow(settings)
+	age, hasSnap := quotaAge(acc, now)
+	if (!hasSnap || age > staleWindow) && a.quota != nil {
+		refreshed, failure := a.refreshReactiveCandidateLocked(ctx, accounts, targetEmail, false, staleWindow, now)
+		checkedAcc := refreshed
+		if checkedAcc == nil {
+			checkedAcc, _ = accounts.Get(targetEmail)
+		}
+		if checkedAcc != nil && accountIsSuspended(checkedAcc) {
+			reason := "suspended account detected: " + targetEmail
+			if cfg.HaltOnTosViolation {
+				a.tripAutoSwapCircuit(&state, now, reason)
+				return autoSwapOutcome{Status: "circuit_open", Reason: reason}
+			}
+			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is suspended: " + targetEmail}
+		}
+		if failure != "" || refreshed == nil {
+			return autoSwapOutcome{Status: "no_candidate", Reason: fmt.Sprintf("could not verify quota for fallback account %s: %s", targetEmail, firstString(failure, "unavailable"))}
+		}
+		acc = refreshed
+		if accountTokenReauthRequired(acc) {
+			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account requires re-authentication: " + targetEmail}
+		}
+		if _, ineligible := accountEligibility(acc); ineligible {
+			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account requires verification: " + targetEmail}
+		}
+		if cfg.ExcludeFreeTier && accountIsFreeTier(acc) {
+			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is Free-tier (exclude_free_tier is enabled): " + targetEmail}
+		}
+	}
+	if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
+		return autoSwapOutcome{
+			Status:      "no_candidate",
+			Reason:      fmt.Sprintf("selected fallback account %s is in cooldown (%s remaining)", targetEmail, formatDuration(wait.Seconds())),
+			WaitSeconds: cooldownWaitSecondsForMax(wait, cfg.MaxWaitSeconds),
+		}
+	}
+	if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); !known || pct < float64(cfg.SwitchInPct) {
+		return autoSwapOutcome{
+			Status: "no_candidate",
+			Reason: fmt.Sprintf("selected fallback account %s does not meet switch_in_pct (>= %d%%)", targetEmail, cfg.SwitchInPct),
+		}
+	}
+	return a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, activeEmail, targetEmail, need, now, wallStart, true)
 }
 
 func (a *Application) resolveModelMismatchInteractive(
@@ -316,10 +379,21 @@ func (a *Application) resolveModelMismatchInteractive(
 	if outcome.Mismatch == nil {
 		return outcome, false, false
 	}
+	poolWatch := a.newPoolChangeWatch()
+	probedNoSnap := map[string]bool{}
+	wakeCheck := func() bool {
+		if poolWatch == nil || !poolWatch.Changed() {
+			return false
+		}
+		if a.loadAutoSwapState().CircuitOpen {
+			return true
+		}
+		return a.poolChangeRevealedViableCandidate(ctx, s.settings, sessionEmail, s.opts.Profile, need, true, false, autoSwapNow(), probedNoSnap)
+	}
 	for {
 		hasWait := outcome.WaitSeconds > 0 && outcome.WaitSeconds <= maxWait
 		s.ui.ClearWait()
-		choice, err := a.promptModelMismatch(ctx, s, *outcome.Mismatch, hasWait)
+		choice, err := a.promptModelMismatchWithWake(ctx, s, *outcome.Mismatch, hasWait, wakeCheck)
 		if err != nil {
 			return outcome, false, true
 		}
@@ -332,13 +406,29 @@ func (a *Application) resolveModelMismatchInteractive(
 		case "fallback":
 			fb := a.attemptExplicitFallbackSwap(ctx, sessionEmail, choice.FallbackEmail, need, autoSwapNow())
 			return fb, false, fb.Status == "cancelled"
+		case "wake":
+			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
+			if next.Swapped || next.Status == "circuit_open" {
+				return next, false, false
+			}
+			if next.Status != "model_mismatch" || next.Mismatch == nil {
+				canWait := next.WaitSeconds > 0 && next.WaitSeconds <= maxWait &&
+					oneOf(next.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded", "no_candidate", "all_exhausted_wait")
+				return next, canWait, false
+			}
+			outcome = next
 		case "refresh":
 			if a.refreshModelCatalogsForMismatchFor(ctx, sessionEmail, need.Model) == 0 {
 				_, _ = fmt.Fprintln(a.Err, "agy-swap: all backup model catalogs were already checked within the last 5m.")
 			}
 			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
-			if next.Swapped || next.Status != "model_mismatch" || next.Mismatch == nil {
+			if next.Swapped || next.Status == "circuit_open" {
 				return next, false, false
+			}
+			if next.Status != "model_mismatch" || next.Mismatch == nil {
+				canWait := next.WaitSeconds > 0 && next.WaitSeconds <= maxWait &&
+					oneOf(next.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded", "no_candidate", "all_exhausted_wait")
+				return next, canWait, false
 			}
 			outcome = next
 		default:

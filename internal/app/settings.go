@@ -83,6 +83,44 @@ type AutoSwapConfig struct {
 	// ModelPromptTimeoutSeconds bounds how long interactive model-mismatch prompts
 	// wait for a choice before falling back to the safe default (wait or stop).
 	ModelPromptTimeoutSeconds int `json:"model_prompt_timeout_seconds,omitempty"`
+	// BootGateEnabled gates adaptive multi-terminal launch staggering (default true).
+	BootGateEnabled *bool `json:"boot_gate_enabled,omitempty"`
+	// BootGateMinGapMs sets the minimum spacing between staggered terminal boots.
+	BootGateMinGapMs int `json:"boot_gate_min_gap_ms"`
+	// BootGateHoldCapMs caps how long one booting terminal holds the boot gate.
+	BootGateHoldCapMs int `json:"boot_gate_hold_cap_ms,omitempty"`
+	// SwarmDrainDeadlineSeconds bounds Stage-2 swarm quiescence before proactive compact/swap.
+	SwarmDrainDeadlineSeconds int `json:"swarm_drain_deadline_seconds,omitempty"`
+}
+
+const (
+	minAutoSwapDwellSeconds   = 300
+	minPaceJitterMinMs        = 3000
+	maxPaceJitterMinMs        = 30000
+	maxPaceJitterMaxMs        = 60000
+	defaultMaxWaitSeconds     = 21600
+	minMaxWaitSeconds         = 300
+	maxMaxWaitSeconds         = 28800
+	minBootGateMinGapMs       = 0
+	maxBootGateMinGapMs       = 15000
+	defaultBootGateMinGapMs   = 2000
+	minBootGateHoldCapMs      = 2000
+	maxBootGateHoldCapMs      = 30000
+	defaultBootGateHoldCapMs  = 8000
+	minSwarmDrainDeadlineSec  = 15
+	maxSwarmDrainDeadlineSec  = 600
+	defaultSwarmDrainDeadline = 120
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+// BootGateEnabledOrDefault reports whether the adaptive multi-terminal boot
+// gate is enabled, defaulting to true when unset.
+func (c AutoSwapConfig) BootGateEnabledOrDefault() bool {
+	if c.BootGateEnabled == nil {
+		return true
+	}
+	return *c.BootGateEnabled
 }
 
 type Profile struct {
@@ -187,7 +225,7 @@ func defaultSettings() AppSettings {
 			PreferPaidTiers:    true,
 			ExcludeFreeTier:    false,
 			HandoffMaxBytes:    defaultHandoffMaxBytes,
-			MaxWaitSeconds:     7200,
+			MaxWaitSeconds:     defaultMaxWaitSeconds,
 
 			PreCompactPct:                  12,
 			PreCompactMinContextTokens:     50000,
@@ -196,6 +234,10 @@ func defaultSettings() AppSettings {
 			AccountCooldownAfter429Seconds: 900,
 			ModelPolicy:                    "ask",
 			ModelPromptTimeoutSeconds:      60,
+			BootGateEnabled:                boolPtr(true),
+			BootGateMinGapMs:               defaultBootGateMinGapMs,
+			BootGateHoldCapMs:              defaultBootGateHoldCapMs,
+			SwarmDrainDeadlineSeconds:      defaultSwarmDrainDeadline,
 		},
 	}
 }
@@ -381,8 +423,8 @@ func normalizeAutoSwapConfig(c *AutoSwapConfig, defaults AutoSwapConfig) error {
 	if c.MinDwellSeconds <= 0 {
 		c.MinDwellSeconds = defaults.MinDwellSeconds
 	}
-	if c.MinDwellSeconds < 300 {
-		c.MinDwellSeconds = 300
+	if c.MinDwellSeconds < minAutoSwapDwellSeconds {
+		c.MinDwellSeconds = minAutoSwapDwellSeconds
 	}
 	if c.MaxSwapsPerHour <= 0 {
 		c.MaxSwapsPerHour = defaults.MaxSwapsPerHour
@@ -396,17 +438,18 @@ func normalizeAutoSwapConfig(c *AutoSwapConfig, defaults AutoSwapConfig) error {
 	if c.MaxSwapsPerDay > 12 {
 		c.MaxSwapsPerDay = 12
 	}
-	if c.PaceJitterMinMs < 0 {
-		c.PaceJitterMinMs = 0
+	// Non-bypassable human pacing floor (>= 3000ms); unit tests keep instant runs via autoSwapPaceSleep.
+	if c.PaceJitterMinMs < minPaceJitterMinMs {
+		c.PaceJitterMinMs = minPaceJitterMinMs
 	}
-	if c.PaceJitterMinMs > 30000 {
-		c.PaceJitterMinMs = 30000
+	if c.PaceJitterMinMs > maxPaceJitterMinMs {
+		c.PaceJitterMinMs = maxPaceJitterMinMs
 	}
 	if c.PaceJitterMaxMs < c.PaceJitterMinMs {
 		c.PaceJitterMaxMs = c.PaceJitterMinMs
 	}
-	if c.PaceJitterMaxMs > 60000 {
-		c.PaceJitterMaxMs = 60000
+	if c.PaceJitterMaxMs > maxPaceJitterMaxMs {
+		c.PaceJitterMaxMs = maxPaceJitterMaxMs
 	}
 	// Non-bypassable safety invariant: always halt auto-swap on TOS violations.
 	c.HaltOnTosViolation = true
@@ -426,7 +469,18 @@ func normalizeAutoSwapLimits(c *AutoSwapConfig, defaults AutoSwapConfig) {
 	if c.MaxWaitSeconds <= 0 {
 		c.MaxWaitSeconds = defaults.MaxWaitSeconds
 	}
-	c.MaxWaitSeconds = minInt(28800, maxInt(300, c.MaxWaitSeconds))
+	c.MaxWaitSeconds = minInt(maxMaxWaitSeconds, maxInt(minMaxWaitSeconds, c.MaxWaitSeconds))
+	if c.BootGateEnabled == nil {
+		c.BootGateEnabled = boolPtr(defaults.BootGateEnabledOrDefault())
+	}
+	if c.BootGateMinGapMs < minBootGateMinGapMs {
+		c.BootGateMinGapMs = minBootGateMinGapMs
+	}
+	if c.BootGateMinGapMs > maxBootGateMinGapMs {
+		c.BootGateMinGapMs = maxBootGateMinGapMs
+	}
+	c.BootGateHoldCapMs = clampOrDefault(c.BootGateHoldCapMs, defaults.BootGateHoldCapMs, minBootGateHoldCapMs, maxBootGateHoldCapMs)
+	c.SwarmDrainDeadlineSeconds = clampOrDefault(c.SwarmDrainDeadlineSeconds, defaults.SwarmDrainDeadlineSeconds, minSwarmDrainDeadlineSec, maxSwarmDrainDeadlineSec)
 }
 
 func normalizeAutoSwapModelPolicy(c *AutoSwapConfig, defaults AutoSwapConfig) error {

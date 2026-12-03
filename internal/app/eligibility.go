@@ -252,17 +252,33 @@ func markEligibilityPassed(err error) error {
 	return eligibilityPassedError{err: err}
 }
 
-// shouldClearEligibility clears a stored verify_required record only when
-// Google positively confirmed eligibility or when credentials failed
-// permanently (so sign-in errors replace VERIFY, while OAuth 5xx/429 and
-// captive portals preserve the saved verification link).
-func shouldClearEligibility(err error) bool {
+// eligibilityPositivelyCleared reports whether err indicates Google positively
+// confirmed the account is eligible (either refresh succeeded or failed only
+// after loadCodeAssist confirmed a valid Code Assist project).
+func eligibilityPositivelyCleared(err error) bool {
 	if err == nil {
 		return true
 	}
 	var passed eligibilityPassedError
-	if errors.As(err, &passed) {
+	return errors.As(err, &passed)
+}
+
+// shouldClearEligibility clears a stored verify_required record when Google
+// positively confirmed eligibility or when credentials failed permanently (so
+// sign-in errors replace VERIFY, while OAuth 5xx/429 and captive portals
+// preserve the saved verification link).
+//
+// Fail-closed safety: a stored "suspended" record (TOS_VIOLATION / appeal
+// block) is NEVER cleared on authInvalidationError (e.g. HTTP 400
+// invalid_grant, which Google routinely returns after suspending an account).
+// Suspended accounts clear only on positive confirmation (err == nil or
+// eligibilityPassedError).
+func shouldClearEligibility(account Account, err error) bool {
+	if eligibilityPositivelyCleared(err) {
 		return true
+	}
+	if accountIsSuspended(account) {
+		return false
 	}
 	return authInvalidationError(err)
 }
