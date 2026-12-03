@@ -8,7 +8,7 @@
 
 브라우저에서 로그아웃하지 않고 터미널에서 Google Antigravity 계정을 전환합니다.
 
-Gemini, Claude/GPT, Gemini 4 Argon의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로 `agy` CLI와 Antigravity IDE를 함께 전환하고(macOS 및 Linux 지원, Windows는 CLI만 전환), 긴 작업 중에는 감독형 `auto-swap`으로 할당량 소진 전에 다음 계정으로 안전하게 이어갈 수 있습니다.
+Gemini와 Claude/GPT의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로 `agy` CLI와 Antigravity IDE를 함께 전환하고(macOS 및 Linux 지원, Windows는 CLI만 전환), 긴 작업 중에는 감독형 `auto-swap`으로 할당량 소진 전에 다음 계정으로 안전하게 이어갈 수 있습니다.
 
 [![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
@@ -24,7 +24,7 @@ Gemini, Claude/GPT, Gemini 4 Argon의 5시간 및 주간 할당량을 확인한 
 | 필요한 작업 | agy-swap 동작 |
 | :--- | :--- |
 | CLI와 IDE를 한 번에 전환 | macOS와 Linux에서 `agy` CLI, Antigravity IDE, Jetski를 제자리에서 함께 갱신합니다(Windows는 CLI만 지원). 파일 잠금, 롤백 보호, 비동기 IDE 허브 리로드를 제공합니다 |
-| 긴 작업 전 할당량 확인 | `Gemini`, `Claude/GPT`의 5시간·주간 풀과 Pro 주간 `Gemini 4 Argon` 잔량, 로컬 리셋 카운트다운, `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 상태를 보여줍니다 |
+| 긴 작업 전 할당량 확인 | `Gemini`, `Claude/GPT`의 5시간·주간 풀 잔량, 로컬 리셋 카운트다운, `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 상태를 보여줍니다 |
 | 긴 CLI 세션을 0%에서 끊지 않고 유지 | `agy-swap run --auto-swap`이 유휴 턴 경계에서 사전 압축 후 개인정보가 가려진 인수인계 요약을 만들고 다음 여유 계정으로 이어갑니다 |
 | 프로젝트별·다중 터미널 운영 | `profile` / `bind`로 저장소별 정책을 묶고, `--sync-session`으로 백그라운드 갱신 덮어쓰기를 막으며, 다른 터미널의 전환도 자동으로 동기화합니다 |
 | 기본 계정 및 토큰 보호 | `account protect`로 주 계정을 자동 순환에서 제외하고 계정별 HTTP 전송과 로컬 ID를 분리하며, `VERIFY`나 약관 중단 시 서킷 브레이커로 즉시 멈춥니다 |
@@ -96,7 +96,7 @@ agy-swap recommend                     # 가장 안전한 다음 계정 추천 �
 agy-swap switch 2                      # 이메일, 별칭 또는 번호로 계정 전환
 agy-swap next --family claude          # 할당량 갱신 후 여유 있는 다음 계정으로 전환
 agy-swap profile list                  # 워크스페이스 프로필 목록 확인
-agy-swap limits --refresh              # 5시간, 주간 및 Argon 할당량 세부 창 확인
+agy-swap limits --refresh              # 5시간 및 주간 할당량 세부 창 확인
 agy-swap limit set 1 6h --group claude # 수동 대기 시간 설정 또는 해제
 agy-swap statusline install            # Starship, tmux, zsh 프롬프트에 상태줄 추가
 agy-swap doctor                        # 로컬 저장소, 래퍼, IDE 동기화 및 안전 상태 점검

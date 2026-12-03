@@ -68,7 +68,7 @@ One switch moves the `agy` CLI, the Antigravity IDE (on macOS and Linux), and Je
 
 ### Account status and quota pools
 
-Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/G` (Claude and GPT), each displaying the tighter of its weekly and 5-hour windows. Accounts on Pro plans with a separate weekly Gemini 4 Argon pool show an additional Argon panel in the detail pane.
+Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/G` (Claude and GPT), each displaying the tighter of its weekly and 5-hour windows. Any additional custom pool returned by Google appears automatically in the detail pane.
 
 | Status badge | Meaning |
 | :--- | :--- |
@@ -297,7 +297,7 @@ agy-swap donate --open
 
 ### Eligibility rules
 
-`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 10 minutes (`quota.candidate_stale_seconds`, default `600`), its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; in the terminal UI, accounts with quota remaining in only one pool show `gem only` or `3p only` alongside active cooldowns, and accounts with both pools exhausted show `limited`. `--family argon` checks the Argon pool (falling back to the Gemini pool on Ultra plans). `recommend --apply`, `next`, and bound runs lazily verify top candidates in ranked order and stop once a ready account is confirmed instead of refreshing every saved account.
+`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 10 minutes (`quota.candidate_stale_seconds`, default `600`), its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; in the terminal UI, accounts with quota remaining in only one pool show `gem only` or `3p only` alongside active cooldowns, and accounts with both pools exhausted show `limited`. `recommend --apply`, `next`, and bound runs lazily verify top candidates in ranked order and stop once a ready account is confirmed instead of refreshing every saved account.
 
 ### Ranking policies
 

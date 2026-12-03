@@ -8,7 +8,7 @@
 
 ブラウザーでサインアウトせずに、ターミナルから Google Antigravity のアカウントを切り替えます。
 
-Gemini・Claude/GPT・Gemini 4 Argon の 5 時間枠と週間クォータを確認し、`Enter` で `agy` CLI と Antigravity IDE（macOS と Linux、Windows は CLI のみ）を切り替えられます。長時間の作業では監視付き `auto-swap` によりクォータ切れ前に安全に引き継ぐこともできます。
+Gemini・Claude/GPT の 5 時間枠と週間クォータを確認し、`Enter` で `agy` CLI と Antigravity IDE（macOS と Linux、Windows は CLI のみ）を切り替えられます。長時間の作業では監視付き `auto-swap` によりクォータ切れ前に安全に引き継ぐこともできます。
 
 [![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
@@ -24,7 +24,7 @@ Gemini・Claude/GPT・Gemini 4 Argon の 5 時間枠と週間クォータを確�
 | やりたいこと | agy-swap の動作 |
 | :--- | :--- |
 | CLI と IDE を同時に切り替える | macOS と Linux で `agy` CLI・Antigravity IDE・Jetski を一括更新（Windows は CLI のみ）。ファイルロック・ロールバック・非同期 IDE ハブリロードに対応します |
-| 作業前にクォータ残量を確認する | 5 時間枠および週間の `Gemini`・`Claude/GPT`・Pro 週間 `Gemini 4 Argon` 残量とローカルリセット時刻、`READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 状態を表示します |
+| 作業前にクォータ残量を確認する | 5 時間枠および週間の `Gemini`・`Claude/GPT` 残量とローカルリセット時刻、`READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 状態を表示します |
 | 長時間の CLI 作業を 0% で止めない | `agy-swap run --auto-swap` がクォータ枯渇前にアイドル時の事前コンパクトとマスク済み引き継ぎメモを作成し、次の利用可能アカウントで継続します |
 | リポジトリ別・複数ターミナルで運用する | `profile` / `bind` でディレクトリ別にポリシーを紐付け、`--sync-session` でバックグラウンド更新の上書きを防ぎ、他ターミナルの切り替えも自動で取り込みます |
 | メインアカウントとトークンを保護する | `account protect` で自動ローテーションから保護し、アカウント単位の HTTP トランスポートとローカル ID を分離。`VERIFY` や規約停止時はサーキットブレーカーで即時停止します |
@@ -96,7 +96,7 @@ agy-swap recommend                     # 最適な切り替え候補の理由を
 agy-swap switch 2                      # メール・別名・番号で切り替え
 agy-swap next --family claude          # クォータを更新して次の利用可能アカウントへ切り替え
 agy-swap profile list                  # ワークスペース別プロファイル一覧
-agy-swap limits --refresh              # 5 時間枠・週間枠・Argon 詳細を表示
+agy-swap limits --refresh              # 5 時間枠・週間枠の詳細を表示
 agy-swap limit set 1 6h --group claude # 手動クールダウンの設定・解除
 agy-swap statusline install            # Starship / tmux / zsh 用ステータスラインを設定
 agy-swap doctor                        # ローカル設定・認証状態・安全設定を診断

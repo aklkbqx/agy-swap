@@ -79,6 +79,9 @@ func TestDemoExecutesCLICommands(t *testing.T) {
 	if !strings.Contains(out.String(), "alpha@example.invalid") || !strings.Contains(out.String(), "beta@example.invalid") {
 		t.Fatalf("expected list output to include demo accounts, got:\n%s", out.String())
 	}
+	if strings.Contains(strings.ToLower(out.String()), "argon") {
+		t.Fatalf("expected demo list output to omit retired argon pool, got:\n%s", out.String())
+	}
 
 	// 2. agy-swap status
 	out.Reset()

@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 176" width="960" height="176" role="img" aria-labelledby="title desc">
-  <title id="title">agy/swap v3.0.0 · Local Account Switcher and Quota Console</title>
-  <desc id="desc">Switch Google Antigravity CLI and IDE accounts from your terminal with live Gemini, Claude/GPT, and Argon quota tracking and supervised auto-swap.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 192" width="960" height="192" role="img" aria-labelledby="title desc">
+  <title id="title">agy/swap v3.0.1 · Local Account Switcher and Quota Console</title>
+  <desc id="desc">Switch Google Antigravity CLI and IDE accounts from your terminal with live 5-hour and weekly Gemini and Claude/GPT quota tracking and supervised auto-swap.</desc>
   <style>
     .bg { fill: #080A0F; }
     .frame { fill: #080A0F; stroke: #1C2230; stroke-width: 1; }
-    .panel { fill: #0D1017; stroke: #1C2230; stroke-width: 1; }
-    .well { fill: #121620; }
+    .rule { stroke: #1C2230; stroke-width: 1; }
+    .rule-strong { stroke: #2A3347; stroke-width: 1; }
     .sel { fill: #141F33; }
     .ink { fill: #F3F6FC; }
     .muted { fill: #9AA6BF; }
@@ -14,109 +14,144 @@
     .cobalt-text { fill: #8AB8FF; }
     .sage { fill: #779C89; }
     .amber { fill: #BFA373; }
-    .coral { fill: #BD7E7A; }
-    .track-dim { stroke: #F3F6FC; stroke-opacity: 0.28; stroke-width: 2.6; stroke-linecap: round; fill: none; }
-    .track-active { stroke: #5B9BFF; stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; fill: none; stroke-dasharray: 76; stroke-dashoffset: 0; animation: switch-trace 6.5s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
-    .node-pulse { fill: #5B9BFF; animation: node-beat 6.5s ease-in-out infinite; }
     .meter-track { fill: #1C2230; }
-    .meter-g { fill: #779C89; }
-    .meter-c { fill: #5B9BFF; }
-    .meter-a { fill: #BFA373; transform-box: fill-box; transform-origin: left center; animation: argon-breathe 6.5s ease-in-out infinite; }
-    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
-    .mono { font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; }
-    @keyframes switch-trace {
-      0%, 56% { stroke-dashoffset: 0; }
-      62% { stroke-dashoffset: 76; }
-      84%, 100% { stroke-dashoffset: 0; }
-    }
-    @keyframes node-beat {
-      0%, 56% { opacity: 1; }
-      64% { opacity: 0.45; }
-      84%, 100% { opacity: 1; }
-    }
-    @keyframes argon-breathe {
-      0%, 56% { transform: scaleX(1); }
-      72% { transform: scaleX(0.76); }
-      88%, 100% { transform: scaleX(1); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .track-active, .node-pulse, .meter-a { animation: none !important; stroke-dashoffset: 0 !important; opacity: 1 !important; transform: none !important; }
-    }
+    .track-dim { stroke: #F3F6FC; stroke-opacity: 0.28; stroke-width: 2.4; stroke-linecap: round; fill: none; }
+    .track-active { stroke: #5B9BFF; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+    .sans { font-family: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace; }
   </style>
 
-  <rect class="frame" x="0.5" y="0.5" width="959" height="175" rx="12" />
+  <!-- Full-bleed Obsidian Console Canvas (zero nested SaaS cards) -->
+  <rect class="frame" x="0.5" y="0.5" width="959" height="191" rx="10" />
+  <line class="rule" x1="408" y1="0" x2="408" y2="192" />
 
-  <!-- Left: Switchtrack Brand Lockup -->
-  <g transform="translate(36, 36)">
-    <!-- Canonical Switchtrack mark (scaled 1.55x from M2 11H14V25H25) -->
-    <g transform="translate(0, 2) scale(1.55)">
+  <!-- LEFT PANE: Brand Identity + TUI Keybar -->
+  <g transform="translate(32, 34)">
+    <!-- Canonical Switchtrack mark (M2 11H14V25H25) -->
+    <g transform="translate(0, 0) scale(1.38)">
       <line class="track-dim" x1="2" y1="11" x2="25" y2="11" />
-      <circle cx="30" cy="11" r="1.8" fill="#F3F6FC" fill-opacity="0.36" />
+      <circle cx="30" cy="11" r="1.75" fill="#F3F6FC" fill-opacity="0.38" />
       <path class="track-active" d="M2 11H14V25H25" />
-      <circle class="node-pulse" cx="30" cy="25" r="3.1" />
+      <circle class="cobalt" cx="30" cy="25" r="3" />
     </g>
 
-    <!-- Wordmark + Version -->
-    <text class="sans ink" x="64" y="38" font-size="34" font-weight="600" letter-spacing="-0.9">agy<tspan class="cobalt" dx="2">/</tspan><tspan dx="2">swap</tspan></text>
-    <rect class="well" x="220" y="16" width="58" height="22" rx="4" stroke="#1C2230" stroke-width="1" />
-    <text class="mono cobalt-text" x="249" y="31" font-size="11.5" font-weight="500" text-anchor="middle">v3.0.0</text>
+    <!-- Wordmark -->
+    <text class="sans ink" x="56" y="34" font-size="31" font-weight="600" letter-spacing="-0.9">agy<tspan class="cobalt" dx="2">/</tspan><tspan dx="2">swap</tspan></text>
 
-    <!-- Plain subtitle -->
-    <text class="sans muted" x="0" y="74" font-size="14.5" font-weight="400">Local account switcher and quota console for Google Antigravity.</text>
+    <!-- Calm mono metadata line (matches homepage ● MIT · v3.0.1) -->
+    <circle class="cobalt" cx="3.5" cy="59" r="2.8" />
+    <text class="mono quiet" x="14" y="63" font-size="11">MIT · v3.0.1 · 0fps idle</text>
 
-    <!-- Capability ticks (flat, restrained) -->
-    <g transform="translate(0, 100)">
-      <circle class="cobalt" cx="4" cy="0" r="3" />
-      <text class="mono quiet" x="14" y="4" font-size="11.5">CLI + IDE switch</text>
+    <!-- Concise subtitle -->
+    <text class="sans muted" x="0" y="92" font-size="13.5" font-weight="400">Local account switcher and quota console</text>
+    <text class="sans muted" x="0" y="111" font-size="13.5" font-weight="400">for Google Antigravity CLI and IDE.</text>
 
-      <circle class="sage" cx="154" cy="0" r="3" />
-      <text class="mono quiet" x="164" y="4" font-size="11.5">5h / Weekly / Argon</text>
-
-      <circle class="amber" cx="322" cy="0" r="3" />
-      <text class="mono quiet" x="332" y="4" font-size="11.5">Supervised auto-swap</text>
+    <!-- TUI footer keystrip -->
+    <line class="rule" x1="0" y1="128" x2="344" y2="128" />
+    <g transform="translate(0, 145)">
+      <text class="mono ink" x="0" y="0" font-size="10.5">↑↓</text>
+      <text class="mono quiet" x="18" y="0" font-size="10.5">Move</text>
+      <text class="mono ink" x="62" y="0" font-size="10.5">Enter</text>
+      <text class="mono quiet" x="102" y="0" font-size="10.5">Swap</text>
+      <text class="mono ink" x="148" y="0" font-size="10.5">L</text>
+      <text class="mono quiet" x="160" y="0" font-size="10.5">5 langs</text>
+      <text class="mono ink" x="224" y="0" font-size="10.5">^K</text>
+      <text class="mono quiet" x="244" y="0" font-size="10.5">Palette</text>
     </g>
   </g>
 
-  <!-- Right: Terminal Console Mini Preview -->
-  <g transform="translate(556, 20)">
-    <rect class="panel" x="0" y="0" width="372" height="136" rx="8" />
+  <!-- RIGHT PANE: Authentic 2-Pool TUI Telemetry Bay + Account Ledger -->
+  <g transform="translate(432, 0)">
+    <!-- Active session relay strip -->
+    <text class="mono quiet" x="0" y="29" font-size="10.5">02 / 03 · Active session · Pro</text>
+    <circle class="sage" cx="412" cy="25.5" r="2.8" />
+    <text class="mono sage" x="504" y="29" font-size="10.5" text-anchor="end">Live · synced</text>
+    <line class="rule" x1="0" y1="40" x2="504" y2="40" />
 
-    <!-- Top strip -->
-    <text class="mono quiet" x="16" y="23" font-size="10.5" letter-spacing="0.4">TERMINAL CONSOLE</text>
-    <circle class="sage" cx="302" cy="19.5" r="3" />
-    <text class="mono sage" x="310" y="23" font-size="10.5">synced</text>
-    <line x1="16" y1="33" x2="356" y2="33" stroke="#1C2230" stroke-width="1" />
+    <!-- 2-Column Telemetry Bay (GEMINI | CLAUDE / GPT) -->
+    <!-- Column 1: GEMINI -->
+    <g transform="translate(0, 58)">
+      <text class="mono quiet" x="0" y="0" font-size="10" letter-spacing="0.7">GEMINI</text>
+      <text class="mono ink" x="0" y="36" font-size="25" font-weight="500" letter-spacing="-0.8">86<tspan class="quiet" font-size="13" dx="2">%</tspan></text>
 
-    <!-- Pool rows -->
-    <g transform="translate(16, 48)">
-      <text class="mono muted" x="0" y="4" font-size="11">GEMINI</text>
-      <rect class="meter-track" x="104" y="-3" width="194" height="5" rx="2.5" />
-      <rect class="meter-g" x="104" y="-3" width="167" height="5" rx="2.5" />
-      <text class="mono ink" x="340" y="4" font-size="11" text-anchor="end">86%</text>
+      <!-- Dual hairline meters (wk + 5h) -->
+      <g transform="translate(76, 11)">
+        <text class="mono quiet" x="0" y="4" font-size="10">wk</text>
+        <rect class="meter-track" x="22" y="0" width="94" height="2" />
+        <rect class="sage" x="22" y="0" width="81" height="2" />
+        <text class="mono ink" x="150" y="4" font-size="10" text-anchor="end">86%</text>
+
+        <text class="mono quiet" x="0" y="20" font-size="10">5h</text>
+        <rect class="meter-track" x="22" y="16" width="94" height="2" />
+        <rect class="sage" x="22" y="16" width="91" height="2" />
+        <text class="mono ink" x="150" y="20" font-size="10" text-anchor="end">97%</text>
+
+        <text class="mono quiet" x="22" y="34" font-size="9.5">resets in 4h 12m</text>
+      </g>
     </g>
 
-    <g transform="translate(16, 69)">
-      <text class="mono muted" x="0" y="4" font-size="11">CLAUDE / GPT</text>
-      <rect class="meter-track" x="104" y="-3" width="194" height="5" rx="2.5" />
-      <rect class="meter-c" x="104" y="-3" width="182" height="5" rx="2.5" />
-      <text class="mono ink" x="340" y="4" font-size="11" text-anchor="end">94%</text>
+    <!-- Vertical TUI column divider -->
+    <line class="rule" x1="248" y1="48" x2="248" y2="108" />
+
+    <!-- Column 2: CLAUDE / GPT -->
+    <g transform="translate(268, 58)">
+      <text class="mono quiet" x="0" y="0" font-size="10" letter-spacing="0.7">CLAUDE / GPT-OSS</text>
+      <text class="mono ink" x="0" y="36" font-size="25" font-weight="500" letter-spacing="-0.8">94<tspan class="quiet" font-size="13" dx="2">%</tspan></text>
+
+      <!-- Dual hairline meters (wk + 5h) -->
+      <g transform="translate(76, 11)">
+        <text class="mono quiet" x="0" y="4" font-size="10">wk</text>
+        <rect class="meter-track" x="22" y="0" width="98" height="2" />
+        <rect class="sage" x="22" y="0" width="92" height="2" />
+        <text class="mono ink" x="160" y="4" font-size="10" text-anchor="end">94%</text>
+
+        <text class="mono quiet" x="0" y="20" font-size="10">5h</text>
+        <rect class="meter-track" x="22" y="16" width="98" height="2" />
+        <rect class="sage" x="22" y="16" width="98" height="2" />
+        <text class="mono ink" x="160" y="20" font-size="10" text-anchor="end">100%</text>
+
+        <text class="mono quiet" x="22" y="34" font-size="9.5">resets in 5d 3h</text>
+      </g>
     </g>
 
-    <g transform="translate(16, 90)">
-      <text class="mono muted" x="0" y="4" font-size="11">ARGON</text>
-      <rect class="meter-track" x="104" y="-3" width="194" height="5" rx="2.5" />
-      <rect class="meter-a" x="104" y="-3" width="54" height="5" rx="2.5" />
-      <text class="mono amber" x="340" y="4" font-size="11" text-anchor="end">28%</text>
+    <!-- Ledger divider -->
+    <line class="rule" x1="0" y1="116" x2="504" y2="116" />
+
+    <!-- Active account row (exact TUI cobalt selection bar + ▎ rail) -->
+    <g transform="translate(0, 125)">
+      <rect class="sel" x="0" y="0" width="504" height="24" rx="3" />
+      <rect class="cobalt" x="0" y="2" width="2.5" height="20" rx="1" />
+      <circle class="cobalt" cx="14" cy="12" r="2.8" />
+      <text class="mono ink" x="26" y="15.5" font-size="11">Alpha</text>
+      <text class="mono quiet" x="108" y="15.5" font-size="10.5">Pro</text>
+
+      <text class="mono ink" x="172" y="15.5" font-size="10.5">86%</text>
+      <rect class="meter-track" x="202" y="11" width="66" height="2" />
+      <rect class="sage" x="202" y="11" width="57" height="2" />
+
+      <text class="mono ink" x="292" y="15.5" font-size="10.5">94%</text>
+      <rect class="meter-track" x="322" y="11" width="66" height="2" />
+      <rect class="sage" x="322" y="11" width="62" height="2" />
+
+      <circle class="cobalt" cx="445" cy="12" r="2.5" />
+      <text class="mono cobalt-text" x="494" y="15.5" font-size="10.5" text-anchor="end">active</text>
     </g>
 
-    <!-- Active row bar -->
-    <g transform="translate(12, 105)">
-      <rect class="sel" x="0" y="0" width="348" height="22" rx="4" />
-      <rect class="cobalt" x="0" y="3" width="2.5" height="16" rx="1" />
-      <circle class="cobalt" cx="14" cy="11" r="2.8" />
-      <text class="mono ink" x="24" y="14.5" font-size="11">alpha@pro</text>
-      <text class="mono cobalt-text" x="104" y="14.5" font-size="10.5">active</text>
-      <text class="mono quiet" x="338" y="14.5" font-size="10.5" text-anchor="end">Enter swap · L lang · ^K</text>
+    <!-- Standby account row -->
+    <g transform="translate(0, 154)">
+      <path d="M14 8.5 L17.5 12 L14 15.5 L10.5 12 Z" fill="none" stroke="#7B88A3" stroke-width="1.2" />
+      <text class="mono muted" x="26" y="15.5" font-size="11">Beta</text>
+      <text class="mono quiet" x="108" y="15.5" font-size="10.5">Ultra</text>
+
+      <text class="mono muted" x="172" y="15.5" font-size="10.5">43%</text>
+      <rect class="meter-track" x="202" y="11" width="66" height="2" />
+      <rect class="sage" x="202" y="11" width="28" height="2" />
+
+      <text class="mono amber" x="292" y="15.5" font-size="10.5">18%</text>
+      <rect class="meter-track" x="322" y="11" width="66" height="2" />
+      <rect class="amber" x="322" y="11" width="12" height="2" />
+
+      <text class="mono quiet" x="494" y="15.5" font-size="10.5" text-anchor="end">standby</text>
     </g>
   </g>
 </svg>

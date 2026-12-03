@@ -8,7 +8,7 @@
 
 Switch Google Antigravity accounts from your terminal without signing out in a browser.
 
-Check live 5-hour and weekly quota for Gemini, Claude/GPT, and Gemini 4 Argon, press `Enter` to switch both the `agy` CLI and the Antigravity IDE (macOS and Linux; CLI only on Windows), or run supervised `auto-swap` to hand off long sessions before quota hits zero.
+Check live 5-hour and weekly quota for Gemini and Claude/GPT, press `Enter` to switch both the `agy` CLI and the Antigravity IDE (macOS and Linux; CLI only on Windows), or run supervised `auto-swap` to hand off long sessions before quota hits zero.
 
 [![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](LICENSE)
@@ -24,7 +24,7 @@ Check live 5-hour and weekly quota for Gemini, Claude/GPT, and Gemini 4 Argon, p
 | When you need to | What agy-swap does |
 | :--- | :--- |
 | Switch CLI and IDE together | Updates `agy` CLI, Antigravity IDE, and Jetski in place on macOS and Linux (CLI on Windows) with file locking, rollback protection, and non-blocking IDE hub reloads |
-| Check quota before a long task | Shows 5-hour and weekly `Gemini`, `Claude/GPT`, and Pro weekly `Gemini 4 Argon` capacity with local reset countdowns and `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, and `VERIFY` states |
+| Check quota before a long task | Shows 5-hour and weekly `Gemini` and `Claude/GPT` capacity with local reset countdowns and `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, and `VERIFY` states |
 | Keep a long CLI run going past 0% | `agy-swap run --auto-swap` compacts idle sessions before quota runs out, writes a redacted handoff brief, and continues on the next ready account |
 | Work across repos or multiple terminals | Binds project directories to account policies (`profile` / `bind`), stops background token refreshes from overwriting your active session (`--sync-session`), and adopts already-switched accounts across terminals |
 | Protect your primary account | Keeps chosen accounts out of auto-rotation (`account protect`), isolates per-account HTTP transports and local IDs, and halts on `VERIFY` or terms-of-service challenges |
@@ -129,13 +129,13 @@ agy-swap sessions                      # inspect active local agy sessions and m
 
 ### Project profiles and quota windows
 
-Bind individual repositories to preferred accounts or model families, inspect exact 5-hour, weekly, and Argon reset windows, or apply manual cooldowns.
+Bind individual repositories to preferred accounts or model families, inspect exact 5-hour and weekly reset windows, or apply manual cooldowns.
 
 ```bash
 agy-swap profile list                  # list workspace account profiles
 agy-swap profile show work             # inspect rules and ranking policy for a profile
 agy-swap bind work                     # bind the current directory to a profile
-agy-swap limits --refresh              # inspect 5-hour, weekly, and Argon windows
+agy-swap limits --refresh              # inspect 5-hour and weekly quota windows
 agy-swap limit set 1 6h --group claude # set or clear manual cooldowns (limit clear to remove)
 ```
 
@@ -167,7 +167,7 @@ Full security details, network endpoints, and vulnerability reporting live in [S
 
 ## Guides and documentation
 
-- [Quota limits, 5-hour windows, and Gemini 4 Argon](https://agy-swap.aklkbqx.com/guides/antigravity-quota-limits/)
+- [Quota limits, 5-hour windows, and HTTP 429 recovery](https://agy-swap.aklkbqx.com/guides/antigravity-quota-limits/)
 - [Switch both the agy CLI and Antigravity IDE](https://agy-swap.aklkbqx.com/guides/switch-accounts-cli-ide/)
 - [Directory bindings and parallel CLI sessions](https://agy-swap.aklkbqx.com/guides/parallel-sessions/)
 - [Troubleshooting HTTP 429, Keychain, VERIFY, and corporate proxies](https://agy-swap.aklkbqx.com/guides/troubleshooting/)

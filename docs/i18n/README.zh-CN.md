@@ -8,7 +8,7 @@
 
 在终端直接切换 Google Antigravity 账号，无需打开浏览器退出再登录。
 
-实时查看 Gemini、Claude/GPT 与 Gemini 4 Argon 的 5 小时和每周配额，按 `Enter` 同步切换 `agy` CLI 与 Antigravity IDE（支持 macOS 和 Linux；Windows 仅切换 CLI），或启用受监管的 `auto-swap` 在配额耗尽前自动整理上下文并衔接下一个账号。
+实时查看 Gemini 与 Claude/GPT 的 5 小时和每周配额，按 `Enter` 同步切换 `agy` CLI 与 Antigravity IDE（支持 macOS 和 Linux；Windows 仅切换 CLI），或启用受监管的 `auto-swap` 在配额耗尽前自动整理上下文并衔接下一个账号。
 
 [![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
@@ -24,7 +24,7 @@
 | 常见场景 | agy-swap 的处理方式 |
 | :--- | :--- |
 | 同步切换 CLI 与 IDE | 在 macOS 和 Linux 上原地更新 `agy` CLI、Antigravity IDE 及 Jetski（Windows 仅切换 CLI），具备文件锁、回滚保护与异步 IDE 重载 |
-| 开始长任务前检查配额 | 显示 `Gemini`、`Claude/GPT` 的 5 小时与每周额度及 Pro 每周 `Gemini 4 Argon` 池，附带本地重置倒计时与 `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 状态 |
+| 开始长任务前检查配额 | 显示 `Gemini` 与 `Claude/GPT` 的 5 小时和每周额度，附带本地重置倒计时与 `READY` / `LOW` / `GEMINI ONLY` / `CLAUDE/GPT ONLY` / `LIMITED` / `VERIFY` 状态 |
 | 长会话触顶时自动续跑 | `agy-swap run --auto-swap` 在配额归零前对空闲会话做回合边界压缩，生成脱敏交接摘要并切到下一个可用账号继续任务 |
 | 多仓库与多终端并行 | 用 `profile` / `bind` 按目录绑定策略，用 `--sync-session` 防止后台刷新覆盖当前账号，并跨终端同步已切换的活跃账号 |
 | 保护主账号与本地凭证 | 通过 `account protect` 将主账号移出自动轮换，按账号隔离 HTTP 传输与本地 ID，遇到 `VERIFY` 或条款限制立即触发熔断停止 |
@@ -96,7 +96,7 @@ agy-swap recommend                     # 解释最安全的下一个推荐账号
 agy-swap switch 2                      # 按邮箱、别名或序号切换账号
 agy-swap next --family claude          # 刷新配额并轮换到下一个可用账号
 agy-swap profile list                  # 查看工作区账号配置
-agy-swap limits --refresh              # 查看 5 小时、每周与 Argon 配额窗口
+agy-swap limits --refresh              # 查看 5 小时与每周配额窗口
 agy-swap limit set 1 6h --group claude # 设置或清除手动冷却时间
 agy-swap statusline install            # 为 Starship、tmux 或 zsh 配置状态栏
 agy-swap doctor                        # 检查本地存储、封装脚本、IDE 同步与安全状态

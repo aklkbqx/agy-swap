@@ -8,7 +8,7 @@
 
 สลับบัญชี Google Antigravity จากเทอร์มินัลโดยไม่ต้องออกจากระบบในเบราว์เซอร์
 
-เช็กโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ Gemini, Claude/GPT และ Gemini 4 Argon แล้วกด `Enter` เพื่อสลับทั้ง `agy` CLI และ Antigravity IDE (บน macOS และ Linux ส่วน Windows สลับเฉพาะ CLI) หรือใช้โหมด `auto-swap` เพื่อให้สลับและส่งต่องานต่อให้อัตโนมัติก่อนโควตาหมด
+เช็กโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ Gemini และ Claude/GPT แล้วกด `Enter` เพื่อสลับทั้ง `agy` CLI และ Antigravity IDE (บน macOS และ Linux ส่วน Windows สลับเฉพาะ CLI) หรือใช้โหมด `auto-swap` เพื่อให้สลับและส่งต่องานต่อให้อัตโนมัติก่อนโควตาหมด
 
 [![Release](https://img.shields.io/github/v/release/aklkbqx/agy-swap?color=2457C5&label=Release&labelColor=0D1017&style=flat-square)](https://github.com/aklkbqx/agy-swap/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1C2230?labelColor=0D1017&style=flat-square)](../../LICENSE)
@@ -24,7 +24,7 @@
 | สิ่งที่คุณต้องการทำ | สิ่งที่ agy-swap จัดการให้ |
 | :--- | :--- |
 | สลับทั้ง CLI และ IDE พร้อมกัน | อัปเดต `agy` CLI, Antigravity IDE และ Jetski ในเครื่องทันทีบน macOS และ Linux (Windows เฉพาะ CLI) พร้อมล็อกไฟล์ ระบบย้อนกลับ และรีโหลด IDE hub แบบไม่บล็อกการทำงาน |
-| เช็กโควตาก่อนเริ่มงานยาว | แสดงโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ `Gemini`, `Claude/GPT` และ `Gemini 4 Argon` พร้อมเวลารีเซ็ตตามเครื่องและสถานะ `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, `VERIFY` |
+| เช็กโควตาก่อนเริ่มงานยาว | แสดงโควตารอบ 5 ชั่วโมงและรายสัปดาห์ของ `Gemini` และ `Claude/GPT` พร้อมเวลารีเซ็ตตามเครื่องและสถานะ `READY`, `LOW`, `GEMINI ONLY`, `CLAUDE/GPT ONLY`, `LIMITED`, `VERIFY` |
 | รันงาน CLI ต่อเนื่องแม้โควตาใกล้หมด | `agy-swap run --auto-swap` บีบอัดบริบทตอนว่างก่อนโควตาเหลือ 0% สร้างสรุปส่งต่อแบบปิดบังข้อมูลส่วนตัว และทำงานต่อบนบัญชีถัดไปที่พร้อมใช้ |
 | แยกโปรเจกต์หรือเปิดหลายเทอร์มินัล | ผูกโฟลเดอร์โปรเจกต์ด้วย `profile` / `bind` กันโทเคนจากหน้าต่างอื่นมาทับ (`--sync-session`) และซิงก์บัญชีที่สลับแล้วข้ามเทอร์มินัล |
 | ปกป้องบัญชีหลักและข้อมูลส่วนตัว | ล็อกบัญชีหลักไม่ให้ถูกหมุนอัตโนมัติด้วย `account protect` แยก HTTP transport และ ID ต่อบัญชี และหยุดอัตโนมัติเมื่อเจอ `VERIFY` หรือข้อจำกัดการใช้งาน |
@@ -121,7 +121,7 @@ agy-swap sessions                      # ตรวจเซสชัน agy ใ�
 ```bash
 agy-swap profile list                  # ดูโปรไฟล์บัญชีที่ตั้งไว้สำหรับแต่ละงาน
 agy-swap bind work                     # ผูกโฟลเดอร์ปัจจุบันเข้ากับโปรไฟล์
-agy-swap limits --refresh              # ดูหน้าต่างโควตา 5 ชั่วโมง รายสัปดาห์ และ Argon
+agy-swap limits --refresh              # ดูหน้าต่างโควตา 5 ชั่วโมงและรายสัปดาห์
 agy-swap limit set 1 6h --group claude # ตั้งหรือล้างเวลาพักบัญชีด้วยตนเอง
 ```
 
