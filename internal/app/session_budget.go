@@ -70,16 +70,19 @@ type SessionStateRecord struct {
 	PID        int    `json:"pid"`
 	ChildPID   int    `json:"child_pid,omitempty"`
 	Account    string `json:"account,omitempty"`
-	State      string `json:"state"` // active, waiting_reset, draining, swapping, boot_gate, idle
+	State      string `json:"state"` // active, waiting_reset, draining, swapping, boot_gate, idle, blocked
 	CWD        string `json:"cwd,omitempty"`
 	Project    string `json:"project,omitempty"`
 	ChainID    string `json:"chain_id,omitempty"`
 	SwapCount  int    `json:"swap_count,omitempty"`
 	WaitReason string `json:"wait_reason,omitempty"`
-	ResumeAt   string `json:"resume_at,omitempty"`
-	RSSMB      int64  `json:"rss_mb,omitempty"`
-	StartedAt  string `json:"started_at,omitempty"`
-	UpdatedAt  string `json:"updated_at"`
+	// BlockedReason explains why auto-swap is paused while the child keeps
+	// running (State == "blocked", WaitReason holds the status).
+	BlockedReason string `json:"blocked_reason,omitempty"`
+	ResumeAt      string `json:"resume_at,omitempty"`
+	RSSMB         int64  `json:"rss_mb,omitempty"`
+	StartedAt     string `json:"started_at,omitempty"`
+	UpdatedAt     string `json:"updated_at"`
 }
 
 var (

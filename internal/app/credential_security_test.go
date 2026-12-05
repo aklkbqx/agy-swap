@@ -13,17 +13,21 @@ import (
 )
 
 func TestGeminiSecurityArgsUpdateInPlace(t *testing.T) {
-	set := geminiSecurityArgs("set", "stub-token")
-	if strings.Join(set, " ") != "add-generic-password -U -a antigravity -s gemini -w stub-token" {
-		t.Fatalf("set args = %q (an update must keep the item's access list: -A replaces it and macOS asks for the keychain password)", set)
+	setLine := geminiSecurityInteractiveLine("set", "stub-token")
+	if !strings.HasPrefix(setLine, "add-generic-password -U -a antigravity -s gemini -X ") || strings.Contains(setLine, "-A") || strings.Contains(setLine, "stub-token") {
+		t.Fatalf("set line = %q (must use -U -X <hex> without -A or plaintext token)", setLine)
 	}
-	if got := strings.Join(geminiSecurityArgs("create", "stub-token"), " "); got != "add-generic-password -a antigravity -s gemini -w stub-token -A" {
-		t.Fatalf("create args = %q", got)
+	createLine := geminiSecurityInteractiveLine("create", "stub-token")
+	if !strings.HasPrefix(createLine, "add-generic-password -a antigravity -s gemini -X ") || !strings.HasSuffix(strings.TrimSpace(createLine), "-A") || strings.Contains(createLine, "stub-token") {
+		t.Fatalf("create line = %q", createLine)
+	}
+	if got := strings.Join(geminiSecurityArgs("set", "stub-token"), " "); got != "-i" {
+		t.Fatalf("set args = %q, want -i", got)
 	}
 	if got := strings.Join(geminiSecurityArgs("exists", ""), " "); got != "find-generic-password -a antigravity -s gemini" {
 		t.Fatalf("exists args = %q (it must not read the secret)", got)
 	}
-	if strings.Contains(strings.Join(set, " "), "delete-generic-password") {
+	if strings.Contains(setLine, "delete-generic-password") {
 		t.Fatal("set rewrites the item by deleting it first")
 	}
 	if got := strings.Join(geminiSecurityArgs("get", ""), " "); got != "find-generic-password -a antigravity -s gemini -w" {

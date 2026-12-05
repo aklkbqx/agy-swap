@@ -115,6 +115,7 @@ func (t *childTrigger) set(info agyErrorInfo, label, family string) bool {
 		t.outcome.Class = info.Class
 		t.outcome.Trigger = string(info.Class)
 		t.outcome.Family = family
+		t.outcome.ActiveModelFamily = firstString(info.ActiveModelFamily, t.outcome.ActiveModelFamily)
 		t.outcome.Model = info.Model
 		t.outcome.Label = label
 		t.outcome.ResetIn = info.ResetIn
@@ -125,6 +126,9 @@ func (t *childTrigger) set(info agyErrorInfo, label, family string) bool {
 	}
 	if t.outcome.Family == "" && family != "" {
 		t.outcome.Family = family
+	}
+	if t.outcome.ActiveModelFamily == "" && info.ActiveModelFamily != "" {
+		t.outcome.ActiveModelFamily = info.ActiveModelFamily
 	}
 	if t.outcome.ResetIn <= 0 && info.ResetIn > 0 {
 		t.outcome.ResetIn = info.ResetIn
@@ -414,13 +418,22 @@ func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retr
 			}
 		} else if trig.resumeFallbackArmed() && isResumeFirstTurnCompletedLine(line) && !sawTurnError {
 			trig.markFirstTurnCompleted()
-		} else if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || retried.admit(time.Now())) {
+		} else if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || (info.Class == agyErrClassRateLimit && retried.admitRateLimit(time.Now())) || (info.Class != agyErrClassRateLimit && retried.admit(time.Now()))) {
+			if info.Class == agyErrClassRateLimit {
+				info.Class = agyErrClassQuota
+				info.Action = agyErrorActions[agyErrClassQuota]
+			}
 			sawTurnError = true
 			if trig.set(info, "", info.Family) {
 				trig.notifyTrigger()
 			}
-		} else if dur := parseResetsInDuration(line); dur > 0 {
-			trig.setResetIn(dur)
+		} else {
+			if isRealAgyTurnErrorOutput(line) {
+				sawTurnError = true
+			}
+			if dur := parseResetsInDuration(line); dur > 0 {
+				trig.setResetIn(dur)
+			}
 		}
 		_, _ = io.WriteString(dst, line+"\n")
 	}
@@ -429,7 +442,7 @@ func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retr
 // pollAntigravityQuotaLogs scans the Antigravity logs for the session's
 // account when the child has no dedicated log file, and drains the child on
 // the first fresh quota exhaustion.
-func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan struct{}, cmd *exec.Cmd, handle *managedChildHandle, sessionEmail string, launchTime time.Time, trig *childTrigger, errOut io.Writer, assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision) {
+func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan struct{}, cmd *exec.Cmd, handle *managedChildHandle, sessionEmail string, launchTime time.Time, trig *childTrigger, notifier *reactiveBlockedNotifier, assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	watchCtx, cancelWatch := context.WithCancel(ctx)
@@ -442,10 +455,9 @@ func (a *Application) pollAntigravityQuotaLogs(ctx context.Context, stop <-chan 
 		}
 	}()
 	guardCache := newReactiveGuardCache()
-	if errOut == nil {
-		errOut = a.Err
+	if notifier == nil {
+		notifier = newLiveBlockedNotifier(nil)
 	}
-	notifier := newReactiveBlockedNotifier(errOut, a.color, false)
 	stateWatch := a.newReactiveStateWatch()
 	scanner := NewLogScanner(a.paths)
 	for {

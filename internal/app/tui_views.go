@@ -705,8 +705,12 @@ func (a *Application) beginTUIView(state *tuiState, view tuiView) {
 	state.paletteQuery = ""
 	switch view {
 	case tuiViewProfiles:
-		state.settings, _ = a.loadSettings()
-		state.settingsLoaded = true
+		if settings, err := a.loadSettings(); err != nil {
+			state.settingsLoaded = false
+			state.message, state.messageType = err.Error(), "error"
+		} else {
+			state.settings, state.settingsLoaded = settings, true
+		}
 		state.profileNames = state.profileNames[:0]
 		for name := range state.settings.Profiles {
 			state.profileNames = append(state.profileNames, name)
@@ -744,7 +748,12 @@ func (a *Application) beginTUIView(state *tuiState, view tuiView) {
 func (a *Application) beginTUIForm(state *tuiState, kind string) {
 	settings := state.settings
 	if !state.settingsLoaded {
-		settings, _ = a.loadSettings()
+		loaded, err := a.loadSettings()
+		if err != nil {
+			state.message, state.messageType = err.Error(), "error"
+			return
+		}
+		settings = loaded
 		state.settings = settings
 		state.settingsLoaded = true
 	}

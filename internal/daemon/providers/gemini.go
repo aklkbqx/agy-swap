@@ -103,7 +103,9 @@ func (g *GeminiAdapter) Snapshot(ctx context.Context) (ProviderSnapshot, error) 
 			if agySnap, err := g.agy.Snapshot(ctx); err == nil && len(agySnap.Accounts) > 0 {
 				for _, acc := range agySnap.Accounts {
 					gAcc := filterGeminiPools(acc)
-					if gAcc.Active && !apiKeyMode {
+					if apiKeyMode {
+						gAcc.Active = false
+					} else if gAcc.Active {
 						snap.ActiveAccount = gAcc.ID
 						snap.ActiveLabel = gAcc.Label
 						snap.RemainingPct = gAcc.RemainingPct
@@ -184,12 +186,17 @@ func (g *GeminiAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 		if err != nil {
 			return SwapResult{}, err
 		}
+		switched := !req.DryRun
+		reason := "isolated_api_key_mode"
+		if req.DryRun {
+			reason = "dry_run"
+		}
 		return SwapResult{
 			Provider:     "gemini",
-			Switched:     true,
+			Switched:     switched,
 			Mode:         "isolated",
 			To:           req.Account,
-			Reason:       "isolated_api_key_mode",
+			Reason:       reason,
 			LaunchArgv:   argv,
 			LaunchEnv:    env,
 			BoundaryNote: "isolated pane uses GEMINI_API_KEY env var without mutating shared ~/.gemini OAuth",

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -296,8 +297,27 @@ func rescueWorktreeCandidates(
 	var stagedPatches []string
 	resolvedStagingDir := strings.TrimSpace(stagingDir)
 
+	type worktreeResult struct {
+		wt        RescuedWorktree
+		patchBody string
+	}
+	results := make([]worktreeResult, len(candidates))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for i, cand := range candidates {
-		wt, patchBody := inspectSingleWorktree(gitBin, cand, mainHead, set, i+1)
+		wg.Add(1)
+		go func(idx int, c worktreeCandidate) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			wt, patchBody := inspectSingleWorktree(gitBin, c, mainHead, set, idx+1)
+			results[idx] = worktreeResult{wt: wt, patchBody: patchBody}
+		}(i, cand)
+	}
+	wg.Wait()
+
+	for _, res := range results {
+		wt, patchBody := res.wt, res.patchBody
 		if !wt.Dirty && len(wt.OmittedNotes) == 0 && len(wt.CommitsAhead) == 0 {
 			continue
 		}
@@ -320,6 +340,29 @@ func rescueWorktreeCandidates(
 		rescued = append(rescued, wt)
 	}
 	return rescued, stagedPatches
+}
+
+func chunkGitPathArgs(paths []string, maxCount, maxBytes int) [][]string {
+	if len(paths) == 0 {
+		return nil
+	}
+	var chunks [][]string
+	var cur []string
+	curBytes := 0
+	for _, p := range paths {
+		pBytes := len(p) + 1
+		if len(cur) > 0 && (len(cur) >= maxCount || curBytes+pBytes > maxBytes) {
+			chunks = append(chunks, cur)
+			cur = nil
+			curBytes = 0
+		}
+		cur = append(cur, p)
+		curBytes += pBytes
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	return chunks
 }
 
 func safeWorktreeAlias(raw string, idx int, set HandoffRedactionSet) string {
@@ -404,10 +447,10 @@ func inspectSingleWorktree(
 	}
 
 	var survivingHunks []string
-	if len(safeTracked) > 0 {
-		diffArgs := make([]string, 0, len(safeTracked)+6)
+	for _, chunk := range chunkGitPathArgs(safeTracked, 100, 32*1024) {
+		diffArgs := make([]string, 0, len(chunk)+6)
 		diffArgs = append(diffArgs, "diff", "--no-ext-diff", "--no-color", "--no-renames", baseRef, "--")
-		diffArgs = append(diffArgs, safeTracked...)
+		diffArgs = append(diffArgs, chunk...)
 		if diffOut, err := runGitReadOnly(gitBin, cand.Path, diffArgs...); err == nil && diffOut != "" {
 			for _, fileDiff := range splitUnifiedDiffByFile(diffOut) {
 				rel := fileDiff.RelPath

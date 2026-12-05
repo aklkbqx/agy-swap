@@ -131,13 +131,11 @@ func (a *Application) tuiScreen(state *tuiState, width, height int) []string {
 	margin := strings.Repeat(" ", left)
 	screen := make([]string, height)
 	for i := range screen {
-		line := ""
 		if i < len(lines) {
-			line = lines[i]
+			screen[i] = margin + lines[i]
+		} else {
+			screen[i] = margin + fitVisible("", frameWidth, a.p)
 		}
-		// tuiLines already guarantees this width. Keep the final clamp as a
-		// terminal-safety net for unexpected data, never as layout logic.
-		screen[i] = margin + fitVisible(line, frameWidth, a.p)
 	}
 	return screen
 }
@@ -358,6 +356,7 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 		// A modal sits on a backdrop; its status line and key hints stay lit.
 		lines = a.tuiBackdrop(lines, footerStart, lerpColor(a.p.Gray, a.p.Backdrop, open))
 	}
+	overlayDrawn := false
 	if state != nil {
 		for _, h := range headerChips {
 			state.addHit(h)
@@ -372,12 +371,14 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 			}
 			content := a.tuiDialogLinesAt(state.dialog, chosen)
 			lines = a.tuiOverlayOpening(lines, content, g.innerWidth, g.frameHeight, open)
+			overlayDrawn = true
 			if open >= 1 {
 				a.tuiDialogHits(state, g, len(content))
 			}
 		case tuiPalette:
 			content := a.tuiPaletteLines(state, g.innerWidth)
 			lines = a.tuiOverlayOpening(lines, content, g.innerWidth, g.frameHeight, open)
+			overlayDrawn = true
 			if open >= 1 {
 				top, left, contentWidth := tuiOverlayBox(g, len(content))
 				for k, index := range state.paletteRows {
@@ -389,6 +390,7 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 		case tuiLangPicker:
 			content := a.tuiLangPickerLines(state, g.innerWidth)
 			lines = a.tuiOverlayOpening(lines, content, g.innerWidth, g.frameHeight, open)
+			overlayDrawn = true
 			if open >= 1 {
 				top, left, contentWidth := tuiOverlayBox(g, len(content))
 				for k, index := range state.langPickerRows() {
@@ -399,12 +401,17 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 			}
 		case tuiForm:
 			lines = a.tuiOverlayOpening(lines, a.tuiFormLines(state, g.innerWidth), g.innerWidth, g.frameHeight, open)
+			overlayDrawn = true
 		}
 		if state.toastActive(a.renderTime()) {
 			lines = a.tuiToastOverlay(lines, state, g.innerWidth, g.frameHeight)
+			overlayDrawn = true
 		}
 	}
-	return fitFrameLines(lines, g, a.p), footerStart
+	if overlayDrawn {
+		return fitFrameLines(lines, g, a.p), footerStart
+	}
+	return lines, footerStart
 }
 
 func tuiActiveTabIndex(view tuiView) int {

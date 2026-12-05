@@ -38,6 +38,7 @@ type tuiJobEvent struct {
 	doctorHealthy bool
 }
 type tuiCredentialEvent struct{ token string }
+type tuiVaultCacheEvent struct{ cache map[string]bool }
 type tuiActivityPollEvent struct {
 	busy            bool
 	now             time.Time
@@ -74,6 +75,7 @@ func (tuiActiveEvent) tuiEvent()       {}
 func (tuiResizeEvent) tuiEvent()       {}
 func (tuiJobEvent) tuiEvent()          {}
 func (tuiCredentialEvent) tuiEvent()   {}
+func (tuiVaultCacheEvent) tuiEvent()   {}
 func (tuiActivityPollEvent) tuiEvent() {}
 func (tuiSwitchEvent) tuiEvent()       {}
 func (tuiUpdateEvent) tuiEvent()       {}
@@ -96,7 +98,10 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	if err != nil {
 		return a.storeError(err)
 	}
-	current := a.credentials.Current(ctx)
+	var current string
+	if a.credentials != nil && a.credentials.useFileSessionStore() {
+		current = a.credentials.Current(ctx)
+	}
 	origTerm := captureTerminalState(inFile, outFile)
 	if _, err := term.MakeRaw(int(inFile.Fd())); err != nil {
 		return a.storeError(err)
@@ -152,7 +157,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		state.startedAt = time.Now() // the screen wipes in once
 	}
 	state.vault = a.vault
-	state.vaultCache = a.warmVaultCache(ctx, accounts)
+	state.vaultCache = make(map[string]bool)
+	if a.vault != nil {
+		state.vaultCacheWarming = true
+	}
+	if a.store != nil {
+		state.circuitOpen = a.loadAutoSwapState().CircuitOpen
+		state.circuitOpenCheckedAt = time.Now()
+	}
 	var initialSplitOffset, initialStackOffset int
 	if initialSettings, err := a.loadSettings(); err == nil {
 		state.settings = initialSettings
@@ -186,9 +198,22 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	events := make(chan tuiEvent, 256)
 	done := make(chan struct{})
 	workerCtx, cancelWorkers := context.WithCancel(tuiCtx)
+	var refreshCoord *tuiRefreshCoordinator
 	var stopRecreatedTUI func()
+	var prevActiveHint func() string
+	hasPrevActiveHint := false
+	if a.quota != nil {
+		prevActiveHint = a.quota.activeHint
+		hasPrevActiveHint = true
+	}
 	defer func() {
 		cancelWorkers()
+		if refreshCoord != nil {
+			refreshCoord.wait()
+		}
+		if hasPrevActiveHint && a.quota != nil {
+			a.quota.activeHint = prevActiveHint
+		}
 		if stopRecreatedTUI != nil {
 			stopRecreatedTUI()
 		}
@@ -288,7 +313,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		credWatch = NewMultiFileWatch(a.credentials.oauthTokenPaths()...)
 		credWatch.Changed()
 	}
-	refreshCoord := newTUIRefreshCoordinator(
+	refreshCoord = newTUIRefreshCoordinator(
 		workerCtx,
 		a,
 		state,
@@ -337,8 +362,12 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	defer stopResize()
 	resizeTicker := time.NewTicker(time.Second)
 	defer resizeTicker.Stop()
-	credentialTicker := time.NewTicker(1500 * time.Millisecond)
-	defer credentialTicker.Stop()
+	var credentialC <-chan time.Time
+	if credWatch != nil {
+		credentialTicker := time.NewTicker(1500 * time.Millisecond)
+		defer credentialTicker.Stop()
+		credentialC = credentialTicker.C
+	}
 	// Every second the sync timer reads the accounts that are due (see
 	// quotaDueAt), repaints when the minute turns so countdowns move, and
 	// notices Antigravity's activity and other agy-swap processes.
@@ -355,9 +384,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	if state.settings.Quota.ActiveMinGapSeconds >= 10 {
 		activity.minGap = time.Duration(state.settings.Quota.ActiveMinGapSeconds) * time.Second
 	}
+	var activeHintAtom atomic.Value
+	activeHintAtom.Store(state.active)
 	if a.quota != nil {
 		a.applyQuotaSettings(state.settings)
-		a.quota.activeHint = func() string { return state.active }
+		a.quota.activeHint = func() string {
+			v, _ := activeHintAtom.Load().(string)
+			return v
+		}
 	}
 	tried := map[string]time.Time{}
 	var activityPolled time.Time
@@ -376,6 +410,36 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	var lastClickTime time.Time
 	var lastClickCol, lastClickRow int
 	startActiveResolve()
+	scheduleVaultWarm := func(targetAccounts *Accounts) {
+		if a.vault == nil || targetAccounts == nil {
+			return
+		}
+		go func() {
+			cache := a.warmVaultCache(workerCtx, targetAccounts)
+			select {
+			case events <- tuiVaultCacheEvent{cache: cache}:
+			case <-workerCtx.Done():
+			}
+		}()
+	}
+	var credentialPolling bool
+	scheduleCredentialPoll := func() {
+		if a.credentials == nil || credentialPolling {
+			return
+		}
+		credentialPolling = true
+		go func() {
+			tok := a.credentials.Current(workerCtx)
+			select {
+			case events <- tuiCredentialEvent{token: tok}:
+			case <-workerCtx.Done():
+			}
+		}()
+	}
+	if a.credentials != nil && !a.credentials.useFileSessionStore() {
+		scheduleCredentialPoll()
+	}
+	scheduleVaultWarm(accounts)
 	startRefreshFor(state.startupRefreshEmails(time.Now().UTC(), pollMode), false, true, false)
 	var pointerShapeFn func(string)
 	if caps.pointerShapes {
@@ -397,7 +461,6 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	}
 
 	var switching bool
-	var credentialPolling bool
 	var activityPolling bool
 	var terminatedBySignal bool
 
@@ -505,16 +568,25 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		state.repaintWhole() // the screen was left, so the next frame is painted whole
 		fresh, loadErr := a.store.Load(false)
 		if loadErr == nil {
-			state.setAccountsWithVaultCache(fresh, a.warmVaultCache(ctx, fresh))
+			state.setAccounts(fresh)
+			if a.vault != nil {
+				state.vaultCacheWarming = true
+				scheduleVaultWarm(fresh)
+			}
 		}
-		current = a.credentials.Current(ctx)
-		if credWatch != nil {
-			credWatch.Changed()
+		if a.credentials != nil && a.credentials.useFileSessionStore() {
+			current = a.credentials.Current(ctx)
+			if credWatch != nil {
+				credWatch.Changed()
+			}
+			state.current = current
+			resolvedToken, resolvedEmail = "", ""
+			state.active = localActiveEmail(state.accounts, current)
+			activeHintAtom.Store(state.active)
+			startActiveResolve()
+		} else {
+			scheduleCredentialPoll()
 		}
-		state.current = current
-		resolvedToken, resolvedEmail = "", ""
-		state.active = localActiveEmail(state.accounts, current)
-		startActiveResolve()
 		a.renderTUI(state, outFile)
 		return code
 	}
@@ -633,25 +705,29 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 					a.renderTUI(state, outFile)
 				}
 				continue
-			case <-credentialTicker.C:
+			case <-credentialC:
 				if credentialPolling || switching {
 					continue
 				}
 				if credWatch != nil && !credWatch.Changed() {
 					continue
 				}
-				credentialPolling = true
-				go func() {
-					tok := a.credentials.Current(workerCtx)
-					select {
-					case events <- tuiCredentialEvent{token: tok}:
-					case <-workerCtx.Done():
-					}
-				}()
+				scheduleCredentialPoll()
 				continue
 			case now := <-syncTicker.C:
+				needsRender := false
 				if now.Minute() != lastMinute {
 					lastMinute = now.Minute()
+					needsRender = true
+				}
+				if a.store != nil {
+					state.circuitOpenCheckedAt = now
+					if circuitOpen := a.loadAutoSwapState().CircuitOpen; circuitOpen != state.circuitOpen {
+						state.circuitOpen = circuitOpen
+						needsRender = true
+					}
+				}
+				if needsRender {
 					a.renderTUI(state, outFile)
 				}
 				if refreshCoord.busy() || switching || a.demo || a.quota == nil {
@@ -697,9 +773,21 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				state.current = current
 				resolvedToken, resolvedEmail = "", ""
 				state.active = localActiveEmail(state.accounts, current)
+				activeHintAtom.Store(state.active)
 				startActiveResolve()
 				a.renderTUI(state, outFile)
 			}
+		case tuiVaultCacheEvent:
+			state.vaultCacheWarming = false
+			if state.vaultCache == nil {
+				state.vaultCache = value.cache
+			} else {
+				for k, v := range value.cache {
+					state.vaultCache[k] = v
+				}
+			}
+			state.clampSelection()
+			a.renderTUI(state, outFile)
 		case tuiActivityPollEvent:
 			activityPolling = false
 			if value.passiveLimitHit && value.passiveAccounts != nil {
@@ -751,6 +839,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				resolvedToken, resolvedEmail = current, value.email
 				state.active = value.email
 			}
+			activeHintAtom.Store(state.active)
 			startActiveResolve()
 			state.message, state.messageType = "", "info"
 			state.showToast(value.message, value.kind)
@@ -813,12 +902,20 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				}
 				fresh, loadErr := a.store.Load(false)
 				if loadErr == nil {
-					state.setAccountsWithVaultCache(fresh, a.warmVaultCache(ctx, fresh))
+					state.setAccounts(fresh)
+					if a.vault != nil {
+						state.vaultCacheWarming = true
+						scheduleVaultWarm(fresh)
+					}
 				}
-				current = a.credentials.Current(ctx)
-				state.current = current
-				resolvedToken, resolvedEmail = "", ""
-				startActiveResolve()
+				if a.credentials != nil && a.credentials.useFileSessionStore() {
+					current = a.credentials.Current(ctx)
+					state.current = current
+					resolvedToken, resolvedEmail = "", ""
+					startActiveResolve()
+				} else {
+					scheduleCredentialPoll()
+				}
 			}
 			a.renderTUI(state, outFile)
 			armFrame()

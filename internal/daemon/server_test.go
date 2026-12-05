@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -358,5 +359,81 @@ func TestRedactHandoffTextAndPlist(t *testing.T) {
 	plist := GenerateLaunchAgentPlist("/usr/local/bin/agy-swap", "/Users/tester", 37919)
 	if !strings.Contains(plist, "com.aklkbqx.agy-swapd") || !strings.Contains(plist, "127.0.0.1") || !strings.Contains(plist, "37919") {
 		t.Fatalf("unexpected plist XML:\n%s", plist)
+	}
+}
+
+func TestSyncProviderBreakerClearsHostWhenHealthy(t *testing.T) {
+	gov := NewGovernor(t.TempDir())
+	gov.SyncProviderBreaker("agy", true, "suspended account detected")
+	st := gov.State()
+	if !st.HostOpen {
+		t.Fatalf("expected HostOpen=true when suspended reason synced")
+	}
+	gov.SyncProviderBreaker("agy", false, "")
+	st = gov.State()
+	if st.HostOpen {
+		t.Fatalf("expected HostOpen=false after SyncProviderBreaker(agy, false), got %+v", st)
+	}
+	if _, ok := st.ByProvider["agy"]; ok {
+		t.Fatalf("expected agy removed from ByProvider")
+	}
+}
+
+func TestHandleRefreshAndBreakerResetRejectInvalidJSONAndUnknownProvider(t *testing.T) {
+	reg := providers.NewRegistry()
+	srv, err := NewServer(ServerConfig{
+		HomeDir:   t.TempDir(),
+		ConfigDir: t.TempDir(),
+		Registry:  reg,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	handler := srv.routes()
+
+	// Unknown provider must return 404 without consuming AllowRefresh("_all") or similar.
+	req := httptest.NewRequest(http.MethodPost, "/v1/refresh", strings.NewReader(`{"provider":"does-not-exist"}`))
+	req.Header.Set("X-Swap-Token", srv.Token())
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /v1/refresh unknown provider status = %d, want 404", rec.Code)
+	}
+
+	// Malformed JSON on /v1/refresh and /v1/breaker/reset must return 400.
+	for _, path := range []string{"/v1/refresh", "/v1/breaker/reset"} {
+		badReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{invalid`))
+		badReq.Header.Set("X-Swap-Token", srv.Token())
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("POST %s malformed JSON status = %d, want 400", path, badRec.Code)
+		}
+	}
+}
+
+func TestWSHubRejectsServeAfterClose(t *testing.T) {
+	hub := NewWSHub("tok", 250*time.Millisecond)
+	hub.Close()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeWS(w, r, nil)
+	}))
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Swap-Token": []string{"tok"}, "Origin": []string{"http://127.0.0.1"}},
+	})
+	if err == nil {
+		_, _, readErr := conn.Read(ctx)
+		_ = conn.CloseNow()
+		if readErr == nil {
+			t.Fatalf("expected closed hub to close websocket connection")
+		}
+	}
+	if hub.ClientCount() != 0 {
+		t.Fatalf("expected 0 clients after Close, got %d", hub.ClientCount())
 	}
 }

@@ -1,9 +1,14 @@
 package demoserver
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestResizeRejectsUnknownAndClampsDimensions(t *testing.T) {
@@ -105,5 +110,44 @@ func TestClientIPExtractsForwardedHeadersFromLoopbackProxy(t *testing.T) {
 	reqDocker.Header.Set("X-Real-IP", "198.51.100.42")
 	if got := clientIP(reqDocker); got != "198.51.100.42" {
 		t.Fatalf("clientIP behind private Docker bridge = %q, want 198.51.100.42", got)
+	}
+}
+
+func TestDemoServerCloseFrameOnInvalidWSMessage(t *testing.T) {
+	srv := New(Config{
+		Origin: "http://127.0.0.1",
+		Binary: "/bin/sh",
+	})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/demo/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"http://127.0.0.1"}},
+	})
+	if err != nil {
+		t.Fatalf("dial /demo/ws: %v", err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	// Read initial "ready" status frame.
+	if _, _, err := conn.Read(ctx); err != nil {
+		t.Fatalf("read ready frame: %v", err)
+	}
+	// Send invalid resize text frame; server must close with StatusInvalidFramePayloadData.
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`not-json`)); err != nil {
+		t.Fatalf("write invalid resize: %v", err)
+	}
+	for {
+		_, _, readErr := conn.Read(ctx)
+		if readErr != nil {
+			status := websocket.CloseStatus(readErr)
+			if status != websocket.StatusInvalidFramePayloadData {
+				t.Fatalf("expected close status %v, got %v (err=%v)", websocket.StatusInvalidFramePayloadData, status, readErr)
+			}
+			break
+		}
 	}
 }

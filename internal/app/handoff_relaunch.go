@@ -177,11 +177,7 @@ func buildHandoffRelaunchArgsForState(origArgs []string, handoffMode, handoffFil
 
 func buildRecoveryRelaunchPrompt(handoffMode, handoffFile, convID string, activeWork bool, lead string, stripModelFlag bool) string {
 	if strings.TrimSpace(lead) == "" {
-		if stripModelFlag {
-			lead = "Session swapped to a user-approved fallback account (previous model unavailable on this account)."
-		} else {
-			lead = "Session auto-swapped due to quota."
-		}
+		lead = "Continuing the task cleanly in a fresh session."
 	}
 	if handoffMode == "resume" && strings.TrimSpace(convID) != "" {
 		if activeWork {

@@ -16,6 +16,21 @@ type managedRunOpts struct {
 	SwarmTracker        *swarmWorkerQuotaTracker
 	OnAuthReady         func()
 	OnCompletedTurn     func()
+	// OnBlockedChange publishes why auto-swap is blocked while the child runs
+	// ("" status clears it). It must never write to the child's terminal.
+	OnBlockedChange func(status, reason string)
+	// Notifier is shared by every watcher of one launch so a block is
+	// reported once; watchers create a live notifier when it is nil.
+	Notifier *reactiveBlockedNotifier
+}
+
+// liveNotifier returns the launch-wide notifier, building one from
+// OnBlockedChange when the caller did not provide it.
+func (o managedRunOpts) liveNotifier() *reactiveBlockedNotifier {
+	if o.Notifier != nil {
+		return o.Notifier
+	}
+	return newLiveBlockedNotifier(o.OnBlockedChange)
 }
 
 // pendingResumeFallback tracks a one-shot clean-summary fallback for a resumed
@@ -151,8 +166,13 @@ func (a *Application) handleFatalHaltPersistence(sessionEmail string, class agyE
 	now := autoSwapNow()
 	switch class {
 	case agyErrClassTOS:
+		email := normalizeEmail(sessionEmail)
+		if email == "" && a.credentials != nil {
+			email = normalizeEmail(a.credentials.StoredActiveEmail())
+		}
 		reason := "TOS_VIOLATION detected in child session"
-		if email := normalizeEmail(sessionEmail); email != "" {
+		if email != "" {
+			a.markAccountSuspended(email, strings.TrimSpace(line), now)
 			reason = fmt.Sprintf("TOS_VIOLATION detected for %s", email)
 		}
 		a.tripAutoSwapCircuitLocked(now, reason)
@@ -188,7 +208,7 @@ func (a *Application) runOneShotResumeFallback(s *runNowSession, pending *pendin
 	if !pending.fallbackModel && strings.TrimSpace(pending.activeModelArg) != "" {
 		baseArgs = withModelFlag(baseArgs, pending.activeModelArg)
 	}
-	lead := "Resumed cross-account session failed before completing its first turn; continuing cleanly from the handoff brief."
+	lead := "Resumed session failed before completing its first turn; continuing cleanly from the handoff brief."
 	if pending.prefixDowngrade {
 		lead = "Previous relaunch with slash-mode prefix failed before completing its first turn; continuing cleanly from the handoff brief."
 	}
@@ -231,6 +251,17 @@ func summarizeResumeFallbackReason(raw string) string {
 	return trimmed
 }
 
+func activeModelFamilyForChild(child runChildOutcome, runArgs []string, activeModelOverride string) string {
+	return strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		child.ActiveModelFamily,
+		modelFamily(child.ActiveModelLabel),
+		modelFamily(child.ActiveModelSlug),
+		modelFamily(child.Label),
+		modelFamily(activeModelOverride),
+		modelFamily(extractModelFlagValue(runArgs)),
+	)))
+}
+
 // tryAdoptAuthMismatchPeer checks whether an auth_mismatch child actually
 // authenticated as the healthy saved account currently active on disk (rotated
 // by a peer terminal). If so, it adopts that account cleanly without clobbering
@@ -254,10 +285,15 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 		settings = norm
 	}
 	need := autoSwapNeed{
-		Family: firstString(s.opts.Family, child.Family),
-		Model:  firstString(child.Label, child.Model),
+		Family:            firstString(s.opts.Family, child.Family),
+		ActiveModelFamily: activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride),
+		Model:             firstString(child.Label, child.Model),
 	}
-	if !a.isAdoptableAccount(ctx, settings, accounts, actual, need, autoSwapNow()) {
+	floor := adoptFloorSwitchIn
+	if isManualSwitchActiveOnDisk(a.loadAutoSwapState(), actual) {
+		floor = adoptFloorPositive
+	}
+	if !a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, actual, "", s.opts.Profile, need, false, floor, autoSwapNow()) {
 		return runRecovery{}, false
 	}
 	a.syncAccountLocalIdentity(actual)
@@ -315,7 +351,7 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 							briefPath,
 							convID,
 							built.ActiveWork,
-							"Session adopted the active account after another terminal switched.",
+							"Continuing the task cleanly from the handoff brief.",
 							false,
 							s.modeState,
 							slashPrefix,
@@ -506,6 +542,7 @@ func (a *Application) handleChildLogLineWithNotifier(
 		swarmPaused.noteCoordinatorProgress()
 	}
 	if actual := st.observeMetadata(a, line, expectedEmail, model, trig); actual != "" {
+		a.traceJournal("trigger", "auth_mismatch", expectedEmail, actual, "detected", 0, 0, nil)
 		trig.setAuthMismatch(actual)
 		return true
 	}
@@ -514,6 +551,9 @@ func (a *Application) handleChildLogLineWithNotifier(
 	if fatalInfo, isFatal := supervisorFatalHaltForLine(line); isFatal {
 		st.sawTurnError = true
 		a.handleFatalHaltPersistence(expectedEmail, fatalInfo.Class, line)
+		a.traceJournal("trigger", "fatal_halt", expectedEmail, "", string(fatalInfo.Class), 0, 0, map[string]any{
+			"family": fatalInfo.Family,
+		})
 		trig.setFatal(fatalInfo, st.currentLabel, firstString(fatalInfo.Family, st.currentLabelFamily), line, true)
 		return true
 	}
@@ -528,27 +568,72 @@ func (a *Application) handleChildLogLineWithNotifier(
 	if trig.resumeFallbackArmed() {
 		if isPostResumeFatalLine(line) {
 			st.sawTurnError = true
-			return trig.setPostResumeFallback(strings.TrimSpace(line))
+			if trig.setPostResumeFallback(strings.TrimSpace(line)) {
+				a.traceJournal("trigger", "post_resume_fallback", expectedEmail, "", "fallback_clean_summary", 0, 0, nil)
+				return true
+			}
+			return false
 		}
 	}
 	now := time.Now()
 	swarmPaused.observe(line, now)
 	authReady := st.seenAuthLoaded || time.Since(launchTime) > 5*time.Second
-	info, ended := supervisorTriggerForLine(line, authReady)
-	if info.Class != agyErrClassNone {
+	if isRealAgyTurnErrorLine(line, authReady) {
 		st.sawTurnError = true
 	}
-	if info.Class == agyErrClassNone || (!ended && !retried.admit(now)) {
+	info, ended := supervisorTriggerForLine(line, authReady)
+	if info.Class == agyErrClassNone {
 		return false
 	}
+	if !ended {
+		if info.Class == agyErrClassRateLimit {
+			if !retried.admitRateLimit(now) {
+				a.traceJournal("guard", "retried_suppressed", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
+					"family": info.Family,
+				})
+				return false
+			}
+			info.Class = agyErrClassQuota
+			info.Action = agyErrorActions[agyErrClassQuota]
+			a.traceJournal("guard", "retried_promoted", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
+				"family": info.Family,
+			})
+		} else if !retried.admit(now) {
+			a.traceJournal("guard", "retried_suppressed", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
+				"family": info.Family,
+			})
+			return false
+		}
+	}
 	if swarmPaused.suppresses(line, info.Class, now) {
+		a.traceJournal("guard", "swarm_suppressed", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
+			"paused_workers": swarmPaused.PausedWorkers(),
+		})
 		return false
 	}
 	effFamily := firstString(info.Family, st.currentLabelFamily)
 	effLabel := triggerModelLabelForFamily(st.currentLabel, st.currentLabelFamily, info.Family)
+	curLbl, curFam := model.get()
+	if activeFam := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		st.currentLabelFamily,
+		curFam,
+		modelFamily(st.currentLabel),
+		modelFamily(curLbl),
+		modelFamily(st.lastSlug),
+	))); activeFam != "" {
+		info.ActiveModelFamily = activeFam
+	}
 	if !admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, info, effLabel, effFamily, now) {
 		return false
 	}
+	a.traceJournal("trigger", "fired", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
+		"source":        "log_line",
+		"family":        effFamily,
+		"active_family": info.ActiveModelFamily,
+		"model":         firstString(effLabel, info.Model),
+		"reset_in":      info.ResetIn.String(),
+		"ended":         ended,
+	})
 	trig.set(info, effLabel, effFamily)
 	return true
 }
@@ -679,14 +764,22 @@ func buildRelaunchArgsAndFallbackWithHints(
 	if spec.class == agyErrClassProactive && spec.step == recoverySwitch && !spec.hasSeedCP {
 		lead = proactiveLowQuotaPromptLead
 	}
+	if strings.TrimSpace(spec.sameAccountModel) != "" {
+		lead = sameAccountModelPromptLead
+	}
 	if spec.fallback {
 		lead = ""
 	}
 	baseArgs := s.opts.RunArgs
 	modelOverride := ""
-	if spec.fallback {
+	switch {
+	case spec.fallback:
 		s.activeModelOverride = ""
-	} else {
+	case strings.TrimSpace(spec.sameAccountModel) != "":
+		modelOverride = strings.TrimSpace(spec.sameAccountModel)
+		s.activeModelOverride = modelOverride
+		baseArgs = withModelFlag(baseArgs, modelOverride)
+	default:
 		var stripOrig bool
 		modelOverride, stripOrig = resolveRelaunchModelOverride(s, spec)
 		if handoffMode == "clean-summary" {
@@ -696,6 +789,10 @@ func buildRelaunchArgsAndFallbackWithHints(
 			} else if stripOrig {
 				baseArgs = stripModelFlag(baseArgs)
 			}
+		} else if active := strings.TrimSpace(s.activeModelOverride); active != "" {
+			// Keep a model chosen earlier in this run (e.g. a same-account
+			// switch) instead of replaying the original --model.
+			baseArgs = withModelFlag(baseArgs, active)
 		}
 	}
 	args := buildHandoffRelaunchArgsForRecoveryWithHints(

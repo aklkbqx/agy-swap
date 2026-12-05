@@ -487,7 +487,9 @@ func (c *Credentials) applyUnlockedWithIdentity(ctx context.Context, tokenData, 
 		}
 		c.syncIdentityUnlocked(email, installID, installUUID)
 		if c.shouldMirrorOSKeyring() {
-			_ = c.Set(ctx, tokenData)
+			if !c.Set(ctx, tokenData) {
+				_ = c.Delete(ctx)
+			}
 		}
 		if autoReload && (!strings.EqualFold(prevEmail, email) || (prevRefresh != "" && prevRefresh != tokenRefreshToken(tokenData))) {
 			c.reloadRunningIDEHubsTargeted(c.paths.Home)
@@ -505,6 +507,7 @@ func (c *Credentials) applyUnlockedWithIdentity(ctx context.Context, tokenData, 
 			// backend, fall back cleanly to file-based session storage with keyring
 			// bypass markers while keeping explicit preparedSessionBackend rejections intact.
 			if _, isOS := c.backend.(osCredentialBackend); isOS && errors.Is(err, errWindowsCredentialTooLarge) {
+				_ = c.Delete(ctx)
 				c.writeKeyringBypassMarker()
 				if !c.writeOAuthFiles(tokenData, email) {
 					return false

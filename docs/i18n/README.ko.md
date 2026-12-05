@@ -17,6 +17,9 @@ Gemini와 Claude/GPT의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로
 
 [English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · **한국어** · [한국어 웹사이트](https://agy-swap.aklkbqx.com/ko/) · [가이드 (영어)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
+> [!WARNING]
+> **계정 정지 위험:** 여러 Google 계정을 순환하거나 자동 전환하면 Google 다중 계정 정책에 따라 `VERIFY` 요구나 계정 정지가 발생할 수 있습니다. 본인 책임하에 사용하세요.
+
 ![agy-swap 계정 전환 데모](../assets/switch.gif)
 
 ## 한눈에 보기
@@ -64,7 +67,7 @@ agy-swap run --auto-swap      # 선택: 감독형 자동 계정 전환으로 agy
 ## v3.0 주요 변경 사항
 
 - 터미널 대시보드를 112열 Obsidian 콘솔로 전면 재설계하여 다중 풀 계기판, 단일 행 계정 표, 좁은 창/ASCII 폴백, `L` 키 5개 언어 실시간 전환(EN/TH/JA/KO/ZH), 유휴 `0fps` 및 `M` 모션 제어를 제공합니다.
-- 감독형 `auto-swap`이 macOS와 Linux 대화형 세션에서 턴 경계(`turn-boundary`) 사전 압축을 지원하며(입력을 시작하면 즉시 중단), 시간 초과나 Windows에서는 반응형 전환으로 폴백하고 `~/.gemini/agy-swap/handoffs/`에 `0600` 권한의 48 KB 요약과 최대 192 KB 상세 컨텍스트를 생성합니다.
+- 감독형 `auto-swap`이 macOS와 Linux 대화형 세션에서 턴 경계(`turn-boundary`) 사전 압축을 지원하며(입력을 시작하면 즉시 중단), 시간 초과나 Windows에서는 반응형 전환으로 폴백하고 `~/.gemini/handoffs/`에 `0600` 권한의 48 KB 요약과 최대 192 KB 상세 컨텍스트를 생성합니다.
 - 동일 계정 일시 오류 복구 시 `--resume`으로 기존 대화를 이어가고, Pro/Ultra 요금제에서는 옵트인 교차 계정 `--resume`과 첫 턴 실패 시 클린 요약 폴백을 지원합니다.
 - `account protect`, `VERIFY`/약관 중단 시 페일클로즈 서킷 브레이커, 계정별 HTTP 격리, 비동기 IDE 허브 리로드, `agy-swap sessions` / `auto-swap sessions`를 추가했습니다.
 

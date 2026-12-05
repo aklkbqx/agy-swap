@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ const (
 	defaultSwitchOutThresholdPct = 5.0
 	defaultShellWaitTimeout      = 4 * time.Second
 	defaultShellPollInterval     = 150 * time.Millisecond
+	defaultExitGraceDelay        = 300 * time.Millisecond
 )
 
 // Supervisor orchestrates turn-boundary auto-swap and opt-in cross-provider
@@ -30,6 +32,7 @@ type Supervisor struct {
 	onEvent           func(Event)
 	shellWaitTimeout  time.Duration
 	shellPollInterval time.Duration
+	exitGraceDelay    time.Duration
 
 	mu            sync.Mutex
 	thresholdPct  float64
@@ -48,6 +51,7 @@ func NewSupervisor(hc HCClient, registry *providers.Registry, gov *Governor, han
 		now:               time.Now,
 		shellWaitTimeout:  defaultShellWaitTimeout,
 		shellPollInterval: defaultShellPollInterval,
+		exitGraceDelay:    defaultExitGraceDelay,
 		thresholdPct:      defaultSwitchOutThresholdPct,
 		activeActions:     map[string]bool{},
 	}
@@ -99,12 +103,19 @@ func (s *Supervisor) Summary(globalAgyEnabled bool, fleet []FleetSession) AutoSw
 // MergeFleet combines live herdr-core terminals (with labels + OSC 7501 state)
 // with local process telemetry (RSS MB, CPU%, swap counts).
 func (s *Supervisor) MergeFleet(ctx context.Context, local []FleetSession) []FleetSession {
+	fleet, _ := s.MergeFleetWithTerms(ctx, local)
+	return fleet
+}
+
+// MergeFleetWithTerms is like MergeFleet but also returns the fetched
+// HCTerminal slice so a poll tick can reuse it in EvaluateOnceWithTerminals.
+func (s *Supervisor) MergeFleetWithTerms(ctx context.Context, local []FleetSession) ([]FleetSession, []HCTerminal) {
 	if s.hc == nil || !s.hc.Available() {
-		return local
+		return local, nil
 	}
 	terms, err := s.hc.ListTerminals(ctx)
 	if err != nil {
-		return local
+		return local, nil
 	}
 	localByPID := make(map[int]FleetSession, len(local))
 	usedPID := make(map[int]bool, len(local))
@@ -159,7 +170,7 @@ func (s *Supervisor) MergeFleet(ctx context.Context, local []FleetSession) []Fle
 		}
 		out = append(out, ls)
 	}
-	return out
+	return out, terms
 }
 
 // TogglePaneAutoSwap stamps `herdr.auto_swap` (and optional `herdr.failover_chain`)
@@ -196,6 +207,16 @@ func (s *Supervisor) TogglePaneAutoSwap(ctx context.Context, req AutoSwapRequest
 // ExecuteHandoff generates/uses a redacted `task-brain.handoff.v5` brief and
 // performs in-place, split, or new-tab handoff across accounts or providers.
 func (s *Supervisor) ExecuteHandoff(ctx context.Context, req HandoffRequest) (HandoffResult, error) {
+	if tid := strings.TrimSpace(req.TerminalID); tid != "" && !req.DryRun && !s.dryRun {
+		if !s.beginPaneAction(tid) {
+			return HandoffResult{}, fmt.Errorf("handoff already in progress for terminal %s", tid)
+		}
+		defer s.endPaneAction(tid)
+	}
+	return s.executeHandoffLocked(ctx, req)
+}
+
+func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffRequest) (HandoffResult, error) {
 	targetProvider := strings.ToLower(strings.TrimSpace(req.TargetProvider))
 	if targetProvider == "" {
 		return HandoffResult{}, errors.New("target_provider is required")
@@ -249,9 +270,11 @@ func (s *Supervisor) ExecuteHandoff(ctx context.Context, req HandoffRequest) (Ha
 			Account:      targetAccount,
 			Mode:         "global",
 			NoRestartIDE: true,
+			Automated:    true,
 		})
 		if swapErr != nil {
-			res.Warnings = append(res.Warnings, "global swap warning: "+swapErr.Error())
+			res.Warnings = append(res.Warnings, "global swap failed: "+swapErr.Error())
+			return res, swapErr
 		} else if len(swapRes.Warnings) > 0 {
 			res.Warnings = append(res.Warnings, swapRes.Warnings...)
 		}
@@ -314,7 +337,8 @@ func isGlobalProviderAccount(provider, account string) bool {
 	case "agy":
 		return true
 	case "gemini":
-		return !strings.HasPrefix(strings.ToLower(strings.TrimSpace(account)), "env:")
+		acc := strings.ToLower(strings.TrimSpace(account))
+		return !strings.HasPrefix(acc, "env:") && !strings.HasPrefix(acc, "profile:")
 	default:
 		return false
 	}
@@ -342,8 +366,9 @@ func (s *Supervisor) dispatchHandoff(
 		"herdr.handoff_from":  fmt.Sprintf("%s->%s", handoffFrom, res.TargetProvider),
 	}
 
+	launchArgv := withLaunchEnv(res.LaunchArgv, res.LaunchEnv)
 	if res.Placement == "in-place" && req.TerminalID != "" {
-		if err := s.executeInPlaceHandoff(ctx, req.TerminalID, res.LaunchArgv, labels); err != nil {
+		if err := s.executeInPlaceHandoff(ctx, req.TerminalID, launchArgv, labels); err != nil {
 			return res, err
 		}
 		res.Executed = true
@@ -353,7 +378,7 @@ func (s *Supervisor) dispatchHandoff(
 		return res, nil
 	}
 
-	termID, err := s.hc.RunBackground(ctx, cwd, res.LaunchArgv, labels)
+	termID, err := s.hc.RunBackground(ctx, cwd, launchArgv, labels)
 	if err != nil {
 		return res, err
 	}
@@ -370,7 +395,19 @@ func (s *Supervisor) executeInPlaceHandoff(ctx context.Context, terminalID strin
 	if term, err := s.hc.GetTerminal(ctx, terminalID); err == nil && !term.IsIdleShell() {
 		// hc send submits Enter automatically; omit trailing "\n" to avoid double-submit.
 		_ = s.hc.Send(ctx, terminalID, "/exit")
-		_ = s.hc.Interrupt(ctx, terminalID)
+		delay := s.exitGraceDelay
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if termAfter, err := s.hc.GetTerminal(ctx, terminalID); err != nil || !termAfter.IsIdleShell() {
+			_ = s.hc.Interrupt(ctx, terminalID)
+		}
 		if err := s.waitForIdleShell(ctx, terminalID); err != nil {
 			return err
 		}
@@ -416,6 +453,12 @@ func (s *Supervisor) waitForIdleShell(ctx context.Context, terminalID string) er
 // triggers either Sticky+Fill-First same-provider swap OR opt-in cross-provider
 // failover (via herdr.failover_chain) when the current provider is exhausted.
 func (s *Supervisor) EvaluateOnce(ctx context.Context, snap Snapshot) []HandoffResult {
+	return s.EvaluateOnceWithTerminals(ctx, snap, nil)
+}
+
+// EvaluateOnceWithTerminals runs EvaluateOnce reusing pre-fetched terminals
+// when provided (avoiding duplicate hc ls / hc get subprocesses per poll tick).
+func (s *Supervisor) EvaluateOnceWithTerminals(ctx context.Context, snap Snapshot, terms []HCTerminal) []HandoffResult {
 	if s.hc == nil || !s.hc.Available() {
 		return nil
 	}
@@ -427,9 +470,12 @@ func (s *Supervisor) EvaluateOnce(ctx context.Context, snap Snapshot) []HandoffR
 		byProvider[strings.ToLower(p.ID)] = p
 	}
 
-	terms, err := s.hc.ListTerminals(ctx)
-	if err != nil {
-		return nil
+	if terms == nil {
+		var err error
+		terms, err = s.hc.ListTerminals(ctx)
+		if err != nil {
+			return nil
+		}
 	}
 
 	var results []HandoffResult
@@ -448,6 +494,13 @@ func (s *Supervisor) EvaluateOnce(ctx context.Context, snap Snapshot) []HandoffR
 		s.endPaneAction(tid)
 		if acted {
 			results = append(results, res)
+			if isGlobalProviderAccount(res.TargetProvider, res.TargetAccount) {
+				if adapter, ok := s.registry.Get(res.TargetProvider); ok {
+					if updated, err := adapter.Snapshot(ctx); err == nil {
+						byProvider[strings.ToLower(res.TargetProvider)] = updated
+					}
+				}
+			}
 		}
 	}
 	return results
@@ -475,11 +528,39 @@ func (s *Supervisor) evaluatePane(
 	}
 
 	needsSwap, exhaustedProvider := paneNeedsSwap(ps, curAcct, provBreaker.Open, s.thresholdPct)
+	if ps.BreakerOpen && s.gov != nil {
+		reason := ps.BreakerReason
+		if reason == "" {
+			reason = "provider breaker open"
+		}
+		if isGlobalProviderAccount(curProvider, curAcct) {
+			s.gov.TripHost(reason)
+		} else {
+			s.gov.TripProvider(curProvider, reason)
+		}
+		return HandoffResult{}, false
+	}
 	if !needsSwap {
+		if curAcct != "" {
+			for _, acc := range ps.Accounts {
+				if (strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct)) &&
+					(acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify) {
+					if s.gov != nil {
+						reason := fmt.Sprintf("%s active account %s requires halt (%s)", curProvider, curAcct, acc.Health)
+						if isGlobalProviderAccount(curProvider, curAcct) {
+							s.gov.TripHost(reason)
+						} else {
+							s.gov.TripProvider(curProvider, reason)
+						}
+					}
+					break
+				}
+			}
+		}
 		return HandoffResult{}, false
 	}
 	if s.gov != nil {
-		if err := s.gov.CheckBootBudget(memBudget); err != nil {
+		if err := s.gov.CheckMemoryAndWaveBudget(memBudget); err != nil {
 			return HandoffResult{}, false
 		}
 	}
@@ -488,7 +569,7 @@ func (s *Supervisor) evaluatePane(
 	if !exhaustedProvider && !provBreaker.Open {
 		nextAcct := bestAlternativeAccount(ps, curAcct, s.thresholdPct)
 		if nextAcct != "" {
-			res, err := s.ExecuteHandoff(ctx, HandoffRequest{
+			res, err := s.executeHandoffLocked(ctx, HandoffRequest{
 				TerminalID:     term.EffectiveID(),
 				CWD:            term.EffectiveCWD(),
 				SourceProvider: curProvider,
@@ -516,7 +597,7 @@ func (s *Supervisor) evaluatePane(
 		if !hasHealthyAccountAbove(cand, s.thresholdPct) {
 			continue
 		}
-		res, err := s.ExecuteHandoff(ctx, HandoffRequest{
+		res, err := s.executeHandoffLocked(ctx, HandoffRequest{
 			TerminalID:     term.EffectiveID(),
 			CWD:            term.EffectiveCWD(),
 			SourceProvider: curProvider,
@@ -547,17 +628,25 @@ func (s *Supervisor) endPaneAction(tid string) {
 
 func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bool, thresholdPct float64) (needsSwap, providerExhausted bool) {
 	if breakerOpen || ps.BreakerOpen {
-		return true, true
+		return false, true
 	}
-	curRem := ps.RemainingPct
+	var curRem *float64
+	matched := false
 	for _, acc := range ps.Accounts {
 		if strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct) {
+			matched = true
+			if acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify {
+				return false, true
+			}
 			curRem = acc.RemainingPct
 			if !acc.Eligible || acc.Health == providers.HealthLimited || acc.Health == providers.HealthReauth {
 				needsSwap = true
 			}
 			break
 		}
+	}
+	if !matched && curAcct == "" {
+		curRem = ps.RemainingPct
 	}
 	if curRem != nil && *curRem <= thresholdPct {
 		needsSwap = true
@@ -570,7 +659,8 @@ func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bo
 
 func hasHealthyAccountAbove(ps providers.ProviderSnapshot, floor float64) bool {
 	for _, acc := range ps.Accounts {
-		if !acc.Eligible || acc.Protected || acc.Disabled {
+		if !acc.Eligible || acc.Protected || acc.Disabled ||
+			acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify || acc.Health == providers.HealthReauth {
 			continue
 		}
 		if acc.RemainingPct == nil || *acc.RemainingPct > floor {
@@ -584,6 +674,9 @@ func bestAlternativeAccount(ps providers.ProviderSnapshot, curAcct string, floor
 	filtered := make([]providers.AccountSnapshot, 0, len(ps.Accounts))
 	for _, acc := range ps.Accounts {
 		if strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct) {
+			continue
+		}
+		if !acc.Eligible || acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify || acc.Health == providers.HealthReauth {
 			continue
 		}
 		if acc.RemainingPct != nil && *acc.RemainingPct <= floor {
@@ -602,18 +695,18 @@ func buildProviderHandoffArgv(adapter providers.ProviderAdapter, providerID, acc
 		return adapter.BuildIsolatedLaunch(account, []string{"-i", prompt})
 	case "claude":
 		if account != "" {
-			return adapter.BuildIsolatedLaunch(account, []string{prompt})
+			return adapter.BuildIsolatedLaunch(account, []string{"--", prompt})
 		}
-		return []string{"claude", prompt}, nil, nil
+		return []string{"claude", "--", prompt}, nil, nil
 	case "codex":
 		if account != "" {
-			return adapter.BuildIsolatedLaunch(account, []string{prompt})
+			return adapter.BuildIsolatedLaunch(account, []string{"--", prompt})
 		}
-		return []string{"codex", prompt}, nil, nil
+		return []string{"codex", "--", prompt}, nil, nil
 	case "gemini":
 		return adapter.BuildIsolatedLaunch(account, []string{"-i", prompt})
 	default:
-		return adapter.BuildIsolatedLaunch(account, []string{prompt})
+		return adapter.BuildIsolatedLaunch(account, []string{"--", prompt})
 	}
 }
 
@@ -699,6 +792,29 @@ func parseFailoverChain(raw string) []string {
 			out = append(out, norm)
 		}
 	}
+	return out
+}
+
+func withLaunchEnv(argv []string, env map[string]string) []string {
+	if len(env) == 0 {
+		return argv
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		if strings.TrimSpace(k) != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return argv
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, 1+len(keys)+len(argv))
+	out = append(out, "env")
+	for _, k := range keys {
+		out = append(out, k+"="+env[k])
+	}
+	out = append(out, argv...)
 	return out
 }
 

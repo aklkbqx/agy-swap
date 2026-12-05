@@ -51,6 +51,7 @@ type runChildOutcome struct {
 	Trigger              string        // string(Class); "" when the child exited on its own
 	Class                agyErrorClass // why the session was stopped for recovery
 	Family               string        // quota family of the error or of the running model
+	ActiveModelFamily    string        // active session model family observed before trigger/exit
 	Model                string        // model key named by the error, if any
 	Label                string        // session model label when the error hit
 	ActiveModelLabel     string        // last observed session model label before exit
@@ -104,6 +105,10 @@ func resolveRunTarget(settings AppSettings, name string) (string, error) {
 }
 
 func (a *Application) prepareRunAccount(ctx context.Context, target string, settings AppSettings) error {
+	return a.prepareRunAccountWithManual(ctx, target, settings, true)
+}
+
+func (a *Application) prepareRunAccountWithManual(ctx context.Context, target string, settings AppSettings, recordManual bool) error {
 	if strings.TrimSpace(target) == "" {
 		return nil
 	}
@@ -123,7 +128,7 @@ func (a *Application) prepareRunAccount(ctx context.Context, target string, sett
 	if err != nil {
 		return fmt.Errorf("read account credential: %w", err)
 	}
-	if !a.applyAccount(ctx, token, email) {
+	if !a.applyAccountWithModeManual(ctx, token, email, "", recordManual) {
 		return fmt.Errorf("failed to switch to %s", email)
 	}
 	fmt.Fprintf(a.Out, "✓ Switched to %s before running.\n", email)
@@ -375,6 +380,9 @@ func (a *Application) finishRunExit(ctx context.Context, command string, opts ex
 	if waitErr == nil {
 		return 0
 	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return a.cancelledRunExit(opts, ctx.Err())
+	}
 	if ctx.Err() != nil {
 		return a.extendedError("run now", opts, ctx.Err())
 	}
@@ -383,6 +391,14 @@ func (a *Application) finishRunExit(ctx context.Context, command string, opts ex
 		return exitErr.ExitCode()
 	}
 	return a.extendedError("run now", opts, fmt.Errorf("%s exited: %w", command, waitErr))
+}
+
+func (a *Application) cancelledRunExit(opts extendedOptions, cause error) int {
+	if opts.JSON {
+		return a.extendedError("run now", opts, cause)
+	}
+	fmt.Fprintln(a.Out, "Cancelled.")
+	return 1
 }
 
 func (a *Application) runManagedChild(ctx context.Context, execPath string, args []string, watchQuota bool, launchTime time.Time, sessionEmail, sessionLogPath string) runChildOutcome {
@@ -460,9 +476,7 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	execPath, args, watchQuota := l.ExecPath, l.Args, l.WatchQuota
 	build := func() *exec.Cmd {
 		cmd := exec.Command(execPath, args...)
-		if watchQuota {
-			cmd.Env = buildSupervisedAgyEnv(os.Environ(), runtime.GOOS)
-		}
+		cmd.Env = childEnvForLaunch(watchQuota, os.Environ(), runtime.GOOS, os.Getpid())
 		return cmd
 	}
 	interactiveTTY := a.stdinTTY && a.stdoutTTY
@@ -541,8 +555,20 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 		outcome.ResetIn = bridge.lastResetIn()
 	}
 	bridge.close()
-	if outcome.ActiveModelLabel == "" {
-		outcome.ActiveModelLabel, _ = model.get()
+	var modelFam string
+	if outcome.ActiveModelLabel == "" || outcome.ActiveModelFamily == "" {
+		var lbl string
+		lbl, modelFam = model.get()
+		if outcome.ActiveModelLabel == "" {
+			outcome.ActiveModelLabel = lbl
+		}
+	}
+	if outcome.ActiveModelFamily == "" {
+		outcome.ActiveModelFamily = strings.ToLower(strings.TrimSpace(firstNonEmpty(
+			modelFam,
+			modelFamily(outcome.ActiveModelLabel),
+			modelFamily(outcome.ActiveModelSlug),
+		)))
 	}
 	outcome.WaitErr = waitErr
 	return outcome
@@ -644,19 +670,24 @@ func (a *Application) escalateChildDrainWithCap(
 		}
 	}()
 
+	drainStart := time.Now()
 	var tailBuf strings.Builder
 	for {
 		select {
 		case <-stopCh:
+			a.traceJournal("drain", "completed", "", "", "exited", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
 		case <-ctx.Done():
 			handle.forceKill(cmd)
+			a.traceJournal("drain", "completed", "", "", "cancelled_force_kill", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
 		case <-hardTimer.C:
 			handle.forceKill(cmd)
+			a.traceJournal("drain", "completed", "", "", "hard_cap_force_kill", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
 		case <-graceCh:
 			handle.forceKill(cmd)
+			a.traceJournal("drain", "completed", "", "", "flush_grace_force_kill", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
 		case <-pollTicker.C:
 			if graceTimer != nil || logPath == "" {
@@ -720,10 +751,7 @@ func (a *Application) watchChildLogFileWithOpts(
 		swarmPaused = newSwarmWorkerQuotaTracker()
 	}
 	guardCache := newReactiveGuardCache()
-	if errOut == nil {
-		errOut = a.Err
-	}
-	notifier := newReactiveBlockedNotifier(errOut, a.color, opts.RawTTY)
+	notifier := opts.liveNotifier()
 	stateWatch := a.newReactiveStateWatch()
 
 	drainChild := func() {
@@ -765,7 +793,9 @@ func (a *Application) watchChildLogFileWithOpts(
 					if !a.handleChildLogLineWithNotifier(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, notifier, assessRecover) {
 						continue
 					}
-					drainChild()
+					if snap := trig.snapshot(); !snap.FatalPersisted && !snap.ResumeFallback {
+						drainChild()
+					}
 					return
 				}
 			}
@@ -782,14 +812,21 @@ func (a *Application) watchChildLogFileWithOpts(
 					}
 					if filesChanged || now.Sub(blocked.at) >= interval {
 						key := reactiveGuardKey{
-							class:  blocked.info.Class,
-							family: blocked.family,
-							model:  firstString(blocked.label, blocked.info.Model),
+							class:        blocked.info.Class,
+							family:       blocked.family,
+							activeFamily: strings.ToLower(strings.TrimSpace(blocked.info.ActiveModelFamily)),
+							model:        firstString(blocked.label, blocked.info.Model),
 						}
 						guardCache.clear(key)
 						if admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, blocked.info, blocked.label, blocked.family, now) {
+							a.traceJournal("guard", "reeval_fired", expectedEmail, "", string(blocked.info.Class), 0, 0, map[string]any{
+								"files_changed": filesChanged,
+								"family":        blocked.family,
+							})
 							trig.set(blocked.info, blocked.label, blocked.family)
-							drainChild()
+							if snap := trig.snapshot(); !snap.FatalPersisted && !snap.ResumeFallback {
+								drainChild()
+							}
 							return
 						}
 					}
@@ -813,10 +850,12 @@ func detectFreshQuotaExhaustion(scanner *LogScanner, sessionEmail string, since 
 			continue
 		}
 		for _, rec := range byFamily {
-			if rec.State != "limited" {
+			if rec.State != "limited" || rec.Limit == nil {
 				continue
 			}
-			if obs, err := parseUTC(rec.ObservedAt); err == nil && !obs.Before(since) {
+			obs, errObs := parseUTC(rec.ObservedAt)
+			resetAt, errReset := parseUTC(rec.Limit.ResetAt)
+			if errObs == nil && errReset == nil && !obs.Before(since) && resetAt.Sub(obs) > longQuotaResetThreshold {
 				return true, rec.Family
 			}
 		}
@@ -898,5 +937,5 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 			return nil
 		}
 	}
-	return a.prepareRunAccount(ctx, email, settings)
+	return a.prepareRunAccountWithManual(ctx, email, settings, binding.Mode != "auto")
 }

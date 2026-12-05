@@ -1434,6 +1434,22 @@ func TestRunNowCtrlCAtSwitchPromptPrintsCancelled(t *testing.T) {
 	}
 }
 
+func TestFinishRunExitContextCancellationPrintsCancelled(t *testing.T) {
+	f := newCLIFixture(t, "personal@example.com", "work@example.com")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if code := f.a.finishRunExit(ctx, "agy", extendedOptions{}, ctx.Err()); code != 1 {
+		t.Fatalf("finishRunExit code = %d, want 1; out=%q err=%q", code, f.out.String(), f.errOut.String())
+	}
+	if !strings.Contains(f.out.String(), "Cancelled.") {
+		t.Fatalf("stdout missing 'Cancelled.': out=%q err=%q", f.out.String(), f.errOut.String())
+	}
+	if strings.Contains(f.errOut.String(), "context canceled") {
+		t.Fatalf("stderr leaked 'context canceled': %q", f.errOut.String())
+	}
+}
+
 func TestHistoryRetentionAndSecretVaultFallback(t *testing.T) {
 	paths := testPaths(t)
 	store := NewStore(paths)

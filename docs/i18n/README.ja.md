@@ -17,6 +17,9 @@ Gemini・Claude/GPT の 5 時間枠と週間クォータを確認し、`Enter` �
 
 [English](../../README.md) · [ไทย](README.th.md) · **日本語** · [简体中文](README.zh-CN.md) · [한국어](README.ko.md) · [日本語サイト](https://agy-swap.aklkbqx.com/ja/) · [ガイド (英語)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
+> [!WARNING]
+> **アカウント停止リスク:** 複数の Google アカウントの切り替えや自動ローテーションは Google の複数アカウント規約に抵触し、`VERIFY` 要求やアカウント停止につながる場合があります。自己責任でご利用ください。
+
 ![agy-swap でのアカウント切り替え](../assets/switch.gif)
 
 ## 主なワークフロー
@@ -64,7 +67,7 @@ agy-swap run --auto-swap      # 任意: 監視付き自動切り替えで agy �
 ## v3.0 の主な更新
 
 - TUI ダッシュボードを 112 列の Obsidian コンソールへ全面刷新し、マルチプール表示・一覧テーブル・狭幅/ASCII フォールバック・`L` キーでの 5 言語ライブ切替（EN/TH/JA/KO/ZH）・アイドル時 `0fps` と `M` モーション切替を追加しました。
-- 監視付き `auto-swap` は macOS/Linux の対話セッションでターン境界の事前コンパクト（`turn-boundary`、入力開始時は中断）に対応し、タイムアウト時や Windows ではリアクティブ切替へフォールバック。マスク済みの 48 KB 引き継ぎメモと最大 192 KB のプライベート詳細コンテキスト（`0600`）を `~/.gemini/agy-swap/handoffs/` に保存します。
+- 監視付き `auto-swap` は macOS/Linux の対話セッションでターン境界の事前コンパクト（`turn-boundary`、入力開始時は中断）に対応し、タイムアウト時や Windows ではリアクティブ切替へフォールバック。マスク済みの 48 KB 引き継ぎメモと最大 192 KB のプライベート詳細コンテキスト（`0600`）を `~/.gemini/handoffs/` に保存します。
 - 同一アカウントでの一時エラー復旧時は `--resume` で自動再開し、Pro/Ultra プランではオプトインでの別アカウント `--resume` と初回ターン失敗時のクリーン引き継ぎフォールバックに対応します。
 - `account protect`、`VERIFY`/規約停止時のフェイルクローズド・サーキットブレーカー、アカウント単位の HTTP 分離、非同期 IDE リロード、`agy-swap sessions` / `auto-swap sessions` を導入しました。
 

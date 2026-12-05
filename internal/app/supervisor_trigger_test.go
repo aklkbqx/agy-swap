@@ -39,9 +39,12 @@ func TestSupervisorTriggerForLine(t *testing.T) {
 		{"terms of service halts, never swaps", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: TOS_VIOLATION: account has been suspended`, true, agyErrClassNone, false, ""},
 		{"verify required halts, never swaps", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): VALIDATION_REQUIRED: Please verify your account`, true, agyErrClassNone, false, ""},
 		{"permission", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (PermissionDenied, HTTP 403): PERMISSION_DENIED`, true, agyErrClassPermission, true, ""},
-		{"ended transient", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (Unavailable, HTTP 503): backend unavailable`, true, agyErrClassTransient, true, ""},
-		{"retried transient", transientRetryRaw, true, agyErrClassTransient, false, ""},
-		{"ended unknown", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: something new broke`, true, agyErrClassUnknown, true, ""},
+		{"ended transient routes through retried gate", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (Unavailable, HTTP 503): backend unavailable`, true, agyErrClassTransient, false, ""},
+		{"no capacity 503 routes through retried gate", `E1203 23:23:56.255063 2772 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-xhigh on the server`, true, agyErrClassTransient, false, ""},
+		{"retried transient routes through retried gate", transientRetryRaw, true, agyErrClassTransient, false, ""},
+		{"ended unknown routes through retried gate", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: something new broke`, true, agyErrClassUnknown, false, ""},
+		{"short 429 capacity routes through retried gate", `E1203 22:55:02.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 0m42s.`, true, agyErrClassRateLimit, false, ""},
+		{"long 429 (>5m) still triggers quota swap", `E1203 22:55:02.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h2m0s.`, true, agyErrClassQuota, true, ""},
 		{"info line", `I1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): Individual quota reached.`, true, agyErrClassNone, false, ""},
 		{"noise source quota", `E1130 12:00:00.000000 1 search_web.go:88] RESOURCE_EXHAUSTED: search quota exceeded`, true, agyErrClassNone, false, ""},
 		{"bad request does not swap", `E1130 12:00:00.000000 1 errorreport.go:282] agent executor error: transport error (InvalidArgument, HTTP 400): INVALID_ARGUMENT`, true, agyErrClassNone, false, ""},
@@ -59,8 +62,11 @@ func TestSupervisorTriggerForLine(t *testing.T) {
 // Piped output is not glog-formatted; legacy quota and auth markers keep
 // working there.
 func TestSupervisorTriggerForOutput(t *testing.T) {
-	if info, _ := supervisorTriggerForOutput("Error: You have exhausted your capacity on this model."); info.Class != agyErrClassRateLimit {
-		t.Fatalf("capacity line = %+v, want rate_limit", info)
+	if info, ended := supervisorTriggerForOutput("Error: You have exhausted your capacity on this model."); info.Class != agyErrClassRateLimit || ended {
+		t.Fatalf("short capacity line = (%+v, ended=%v), want rate_limit/false", info, ended)
+	}
+	if info, ended := supervisorTriggerForOutput("E1203 23:23:56.000000 1 errorreport.go:282] agent executor error: transport error (Unavailable, HTTP 503): No capacity available"); info.Class != agyErrClassTransient || ended {
+		t.Fatalf("503 output = (%+v, ended=%v), want transient/false", info, ended)
 	}
 	if info, _ := supervisorTriggerForOutput("error: RESOURCE_EXHAUSTED (claude third-party quota reached)"); info.Class != agyErrClassQuota || info.Family != "claude" {
 		t.Fatalf("third-party quota line = %+v, want quota/claude", info)
@@ -103,18 +109,17 @@ func TestDecideRecovery(t *testing.T) {
 		prev  recoveryHistory
 		want  recoveryStep
 	}{
-		{"first transient retries the same account", agyErrClassTransient, none, recoveryRetry},
-		{"first unknown retries the same account", agyErrClassUnknown, none, recoveryRetry},
+		{"transient halts instead of draining", agyErrClassTransient, none, recoveryHalt},
+		{"unknown halts instead of draining", agyErrClassUnknown, none, recoveryHalt},
+		{"short rate_limit halts until repeated gate escalates", agyErrClassRateLimit, none, recoveryHalt},
 		{"first auth refreshes", agyErrClassAuth, none, recoveryRefresh},
 		{"first model error switches", agyErrClassModelUnavailable, none, recoverySwitch},
 		{"first permission error switches", agyErrClassPermission, none, recoverySwitch},
 		{"quota switches", agyErrClassQuota, none, recoverySwitch},
-		{"transient again after a retry switches", agyErrClassTransient, recoveryHistory{agyErrClassTransient, now.Add(-20 * time.Second), recoveryRetry}, recoverySwitch},
 		{"auth again after a refresh switches", agyErrClassAuth, recoveryHistory{agyErrClassAuth, now.Add(-20 * time.Second), recoveryRefresh}, recoverySwitch},
 		{"model error again right after a switch halts", agyErrClassModelUnavailable, recoveryHistory{agyErrClassModelUnavailable, now.Add(-20 * time.Second), recoverySwitch}, recoveryHalt},
-		{"transient again right after a switch halts", agyErrClassTransient, recoveryHistory{agyErrClassTransient, now.Add(-20 * time.Second), recoverySwitch}, recoveryHalt},
 		{"same class long after the last swap starts over", agyErrClassModelUnavailable, recoveryHistory{agyErrClassModelUnavailable, now.Add(-2 * time.Minute), recoverySwitch}, recoverySwitch},
-		{"other class right after a swap starts over", agyErrClassTransient, recoveryHistory{agyErrClassModelUnavailable, now.Add(-10 * time.Second), recoverySwitch}, recoveryRetry},
+		{"other account class right after a swap starts over", agyErrClassAuth, recoveryHistory{agyErrClassModelUnavailable, now.Add(-10 * time.Second), recoverySwitch}, recoveryRefresh},
 		{"quota again after a swap keeps its guardrails", agyErrClassQuota, recoveryHistory{agyErrClassQuota, now.Add(-10 * time.Second), recoverySwitch}, recoverySwitch},
 	}
 	for _, tc := range cases {
@@ -132,20 +137,28 @@ func TestRecoveryPromptLeadNamesTheReason(t *testing.T) {
 		step  recoveryStep
 		want  string
 	}{
-		{agyErrClassQuota, recoverySwitch, "Session auto-swapped due to quota."},
-		{agyErrClassModelUnavailable, recoverySwitch, "Session auto-swapped because the previous account could not run the selected model."},
-		{agyErrClassTransient, recoveryRetry, "Session restarted on the same account after an upstream error."},
+		{agyErrClassQuota, recoverySwitch, "Continuing the task cleanly in a fresh session."},
+		{agyErrClassModelUnavailable, recoverySwitch, "Continuing the task cleanly in a fresh session for the selected model."},
+		{agyErrClassTransient, recoveryRetry, "Session restarted after an upstream error."},
 		{agyErrClassAuth, recoveryRefresh, "Session restarted after refreshing an expired sign-in."},
-		{agyErrClassPermission, recoverySwitch, "Session auto-swapped after the account was denied access."},
+		{agyErrClassPermission, recoverySwitch, "Continuing the task cleanly in a fresh session."},
 	}
+	forbidden := []string{"agy-swap", "auto-swapped", "switched accounts", "another account", "due to quota"}
 	for _, tc := range cases {
-		if got := recoveryPromptLead(tc.class, tc.step); got != tc.want {
+		got := recoveryPromptLead(tc.class, tc.step)
+		if got != tc.want {
 			t.Fatalf("recoveryPromptLead(%q, %q) = %q, want %q", tc.class, tc.step, got, tc.want)
+		}
+		lower := strings.ToLower(got)
+		for _, bad := range forbidden {
+			if strings.Contains(lower, bad) {
+				t.Fatalf("recoveryPromptLead(%q, %q) leaked confession %q: %q", tc.class, tc.step, bad, got)
+			}
 		}
 	}
 	args := buildHandoffRelaunchArgsForState(nil, "brief", "/tmp/handoff.md", "", true, recoveryPromptLead(agyErrClassModelUnavailable, recoverySwitch))
 	joined := strings.Join(args, " ")
-	if !strings.Contains(joined, "could not run the selected model") || !strings.Contains(joined, "in-progress task") {
+	if !strings.Contains(joined, "selected model") || !strings.Contains(joined, "in-progress task") {
 		t.Fatalf("relaunch prompt lost its reason or instruction: %q", joined)
 	}
 }
@@ -336,8 +349,8 @@ func TestSupervisorTriggerPreInvocationHookAndMCPRegistryNoise(t *testing.T) {
 		`E1203 19:09:36.301303 165845 errorreport.go:282] pre-invocation hook: context summarization: context deadline exceeded`,
 		true,
 	)
-	if info.Class != agyErrClassTransient || !ended {
-		t.Fatalf("pre-invocation hook transient = (%+v, ended=%v), want transient ended=true", info, ended)
+	if info.Class != agyErrClassNone || ended {
+		t.Fatalf("pre-invocation hook transient must not trigger supervisor, got (%+v, ended=%v)", info, ended)
 	}
 
 	mcpInfo, mcpEnded := supervisorTriggerForLine(
@@ -353,6 +366,6 @@ func TestSupervisorTriggerPreInvocationHookAndMCPRegistryNoise(t *testing.T) {
 		true,
 	)
 	if bare503.Class != agyErrClassTransient || bareEnded {
-		t.Fatalf("bare UNAVAILABLE 503 = (%+v, ended=%v), want transient ended=false (retried gate)", bare503, bareEnded)
+		t.Fatalf("bare UNAVAILABLE 503 must route through retried gate (ended=false), got (%+v, ended=%v)", bare503, bareEnded)
 	}
 }

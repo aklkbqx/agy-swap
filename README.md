@@ -17,6 +17,9 @@ Check live 5-hour and weekly quota for Gemini and Claude/GPT, press `Enter` to s
 
 [Website](https://agy-swap.aklkbqx.com) · [Guides](https://agy-swap.aklkbqx.com/guides/) · [Reference](docs/reference.md) · [Changelog](CHANGELOG.md) · [ไทย](docs/i18n/README.th.md) · [日本語](docs/i18n/README.ja.md) · [简体中文](docs/i18n/README.zh-CN.md) · [한국어](docs/i18n/README.ko.md)
 
+> [!WARNING]
+> **Account ban risk:** Rotating or auto-swapping multiple Google accounts can trigger `VERIFY` checks or account bans under Google's multi-account and Terms of Service rules. Use at your own risk.
+
 ![Switching accounts in agy-swap](docs/assets/switch.gif)
 
 ## At a glance
@@ -64,7 +67,7 @@ agy-swap run --auto-swap      # optional: run agy with supervised quota handoffs
 ## What is new in v3.0
 
 - The terminal dashboard is redesigned from scratch into a 112-column Obsidian console with a multi-pool telemetry bay, tabular account ledger, narrow-pane and ASCII fallbacks, a live five-language switcher (`L` for English, Thai, Japanese, Korean, and Simplified Chinese), and `0fps` idle rendering with `M` motion control.
-- Supervised auto-swap now compacts idle interactive macOS and Linux sessions at turn boundaries (`turn-boundary`) before quota reaches zero without erasing typed input, falls back cleanly to reactive switching on timeouts or Windows, and pairs a redacted 48 KB handoff brief with up to 192 KB of private on-demand context in `~/.gemini/agy-swap/handoffs/`.
+- Supervised auto-swap now compacts idle interactive macOS and Linux sessions at turn boundaries (`turn-boundary`) before quota reaches zero without erasing typed input, falls back cleanly to reactive switching on timeouts or Windows, and pairs a redacted 48 KB handoff brief with up to 192 KB of private on-demand context in `~/.gemini/handoffs/`.
 - Same-account recoveries after transient errors automatically reopen the conversation (`--resume`), and paid Pro/Ultra plans support opt-in cross-account `--resume` with automatic one-shot fallback to the clean brief if the resumed turn fails.
 - Account safety and multi-terminal handling are hardened end to end: `account protect` shields primary accounts from rotation, `VERIFY` or terms-of-service halts open a fail-closed circuit breaker, each account uses isolated HTTP transports and local IDs, IDE hub reloads run asynchronously, and concurrent terminals adopt active switches without token ping-pong.
 

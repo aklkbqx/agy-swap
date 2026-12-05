@@ -242,8 +242,8 @@ func TestReactiveSwapFeasibleGatesAndNonMutation(t *testing.T) {
 			LastSwapEmail: "other@example.invalid",
 		})
 		settings, _ := a.loadSettings()
-		if !a.reactiveSwapFeasible(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "gemini"}, now) {
-			t.Fatal("expected dwell_wait with healthy gemini backup to be feasible")
+		if dec := a.evaluateReactiveSwapFeasibilityWithHint(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "gemini"}, false, reactiveFeasibilityHint{class: agyErrClassQuota}, now); dec.Feasible || dec.Status != "dwell_wait" {
+			t.Fatalf("expected dwell_wait to not kill child prematurely, got %+v", dec)
 		}
 		if a.reactiveSwapFeasible(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "claude"}, now) {
 			t.Fatal("expected dwell_wait with zero healthy claude backups to be infeasible")
@@ -346,9 +346,12 @@ func TestCanDrainForRecovery(t *testing.T) {
 		t.Fatalf("unexpected recoveryHalt decision: %+v", haltDec)
 	}
 
-	// recoveryRetry always relaunches on the same account.
-	if !a.canDrainForRecovery(context.Background(), s, recoveryHistory{}, "a@example.invalid", agyErrorInfo{Class: agyErrClassTransient}, "", "", now) {
-		t.Fatal("recoveryRetry should be permitted to drain and restart")
+	// Strict account-only triggers never drain or restart on transient, unknown, or short rate_limit errors.
+	for _, nonAccountClass := range []agyErrorClass{agyErrClassTransient, agyErrClassUnknown, agyErrClassRateLimit} {
+		dec := a.assessDrainForRecovery(context.Background(), s, recoveryHistory{}, "a@example.invalid", agyErrorInfo{Class: nonAccountClass}, "", "", now)
+		if dec.Feasible || dec.Status != "halted" {
+			t.Fatalf("%q must not drain live session, got %+v", nonAccountClass, dec)
+		}
 	}
 
 	// recoveryRefresh with sessionEmail and quota service is permitted.
@@ -884,8 +887,8 @@ func TestReactiveGuardDwellLookaheadUsesCheckNowForPct(t *testing.T) {
 	settings, _ := a.loadSettings()
 
 	dec := a.evaluateReactiveSwapFeasibility(context.Background(), settings, "a@example.invalid", "", autoSwapNeed{Family: "gemini"}, now)
-	if !dec.Feasible {
-		t.Fatalf("expected candidate whose 5h reset finishes during dwell to be feasible at checkNow, got %+v", dec)
+	if dec.Feasible || dec.Status != "dwell_wait" {
+		t.Fatalf("expected dwell_wait during active dwell instead of premature child kill, got %+v", dec)
 	}
 }
 
@@ -943,8 +946,8 @@ func TestReactiveGuardPreChecksPingPongCascadeAndZeroProgressWithoutMutatingCirc
 			LastSwapAt:    isoTime(now.Add(-350 * time.Second)),
 			LastSwapEmail: "c@example.invalid",
 			RecentTransitions: []AutoSwapTransition{
-				{From: "a@example.invalid", To: "b@example.invalid", At: isoTime(now.Add(-500 * time.Second)), Class: "quota"},
-				{From: "b@example.invalid", To: "c@example.invalid", At: isoTime(now.Add(-350 * time.Second)), Class: "quota"},
+				{From: "a@example.invalid", To: "b@example.invalid", At: isoTime(now.Add(-500 * time.Second)), Class: "permission"},
+				{From: "b@example.invalid", To: "c@example.invalid", At: isoTime(now.Add(-350 * time.Second)), Class: "permission"},
 			},
 		})
 		settings, _ := a.loadSettings()

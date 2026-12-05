@@ -16,15 +16,15 @@ import (
 )
 
 const (
-	defaultBootGateSameMinGapMs   = 1500
-	defaultBootGateSameMaxGapMs   = 3000
-	defaultBootGatePeerMinGapMs   = 4000
-	defaultBootGatePeerMaxGapMs   = 9000
-	defaultBootGateWarnMinDwellMs = 5000
-	defaultBootGateWarnMaxDwellMs = 10000
+	defaultBootGateSameMinGapMs   = 1000
+	defaultBootGateSameMaxGapMs   = 2000
+	defaultBootGatePeerMinGapMs   = 1000
+	defaultBootGatePeerMaxGapMs   = 2000
+	defaultBootGateWarnMinDwellMs = 250
+	defaultBootGateWarnMaxDwellMs = 750
 
-	defaultBootGateCriticalTick   = 10 * time.Second
-	defaultBootGateCriticalCap    = 5 * time.Minute
+	defaultBootGateCriticalTick   = 250 * time.Millisecond
+	defaultBootGateCriticalCap    = time.Second
 	defaultBootGateLeaderSettle   = 2000 * time.Millisecond
 	defaultBootGateFollowerSettle = 1200 * time.Millisecond
 	defaultBootGateQuiesceWindow  = 600 * time.Millisecond
@@ -56,16 +56,29 @@ type BootGateState struct {
 	BootSeq       int    `json:"boot_seq,omitempty"`
 }
 
+// BootGateWaitStats captures phase timings and host metrics observed while
+// waiting inside AcquireBootGate for cross-terminal diagnostics.
+type BootGateWaitStats struct {
+	CritMs     int64  `json:"crit_ms,omitempty"`
+	LockMs     int64  `json:"lock_ms,omitempty"`
+	GapMs      int64  `json:"gap_ms,omitempty"`
+	LastPID    int    `json:"last_pid,omitempty"`
+	SwapMB     int64  `json:"swap_mb,omitempty"`
+	VMPressure int    `json:"vm_pressure,omitempty"`
+	WaitReason string `json:"wait_reason,omitempty"`
+}
+
 // BootGateLease owns the active kernel advisory lock on .boot-gate.lock until
 // auth readiness + MCP mtime quiescence completes, HoldCapMs expires, ctx is
 // cancelled, or Release is called on early child exit.
 type BootGateLease struct {
-	noop    bool
-	paths   Paths
-	lock    *fileLock
-	state   BootGateState
-	bootSeq int
-	waited  time.Duration
+	noop      bool
+	paths     Paths
+	lock      *fileLock
+	state     BootGateState
+	bootSeq   int
+	waited    time.Duration
+	waitStats BootGateWaitStats
 
 	authReadyOnce sync.Once
 	authReadyCh   chan struct{}
@@ -355,70 +368,98 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 	waitedAny := false
 
 	var lock *fileLock
-	for {
-		acquired, lockErr := tryAcquireFileLock(lockPath)
-		if lockErr == nil {
-			lock = acquired
-			break
-		}
-		if !errors.Is(lockErr, store.ErrLockBusy) {
-			return nil, lockErr
-		}
-		waitedAny = true
-		if opts.OnWait != nil {
-			opts.OnWait(bootGateNowFunc().Sub(waitStart))
-		}
-		if sleepErr := sleepWithContext(ctx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
-			return nil, sleepErr
-		}
-	}
+	var mem HostMemorySnapshot
+	var prevState BootGateState
+	var now time.Time
+	var lastLaunchAt time.Time
+	var critDur, lockDur, gapDur time.Duration
+	critStart := time.Time{}
 
-	// Bounded critical Darwin VM pressure backoff (10s ticks up to 5m).
-	mem := probeHostMemoryFunc()
-	if hostMemoryPressureTier(mem) >= vmPressureCritical {
-		critStart := bootGateNowFunc()
-		for hostMemoryPressureTier(mem) >= vmPressureCritical {
+	for {
+		// Check critical Darwin VM pressure before acquiring .boot-gate.lock so
+		// concurrent sessions do not block behind a sleeping lock holder.
+		mem = probeHostMemoryFunc()
+		if hostMemoryPressureTier(mem) >= vmPressureCritical {
+			if critStart.IsZero() {
+				critStart = bootGateNowFunc()
+			}
 			elapsedCrit := bootGateNowFunc().Sub(critStart)
-			if elapsedCrit >= bootGateCriticalCap {
+			if elapsedCrit < bootGateCriticalCap {
+				waitedAny = true
+				if opts.OnWait != nil {
+					opts.OnWait(bootGateNowFunc().Sub(waitStart))
+				}
+				tick := bootGateCriticalTick
+				if rem := bootGateCriticalCap - elapsedCrit; rem < tick {
+					tick = rem
+				}
+				sleepStart := bootGateNowFunc()
+				if sleepErr := sleepWithContext(ctx, tick); sleepErr != nil {
+					return nil, sleepErr
+				}
+				critDur += bootGateNowFunc().Sub(sleepStart)
+				continue
+			}
+		}
+
+		for {
+			acquired, lockErr := tryAcquireFileLock(lockPath)
+			if lockErr == nil {
+				lock = acquired
 				break
 			}
+			if !errors.Is(lockErr, store.ErrLockBusy) {
+				return nil, lockErr
+			}
 			waitedAny = true
 			if opts.OnWait != nil {
 				opts.OnWait(bootGateNowFunc().Sub(waitStart))
 			}
-			tick := bootGateCriticalTick
-			if rem := bootGateCriticalCap - elapsedCrit; rem < tick {
-				tick = rem
-			}
-			if sleepErr := sleepWithContext(ctx, tick); sleepErr != nil {
-				_ = lock.Close()
+			sleepStart := bootGateNowFunc()
+			if sleepErr := sleepWithContext(ctx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
 				return nil, sleepErr
 			}
-			mem = probeHostMemoryFunc()
+			lockDur += bootGateNowFunc().Sub(sleepStart)
 		}
-	}
 
-	prevState := readBootGateState(paths)
-	now := bootGateNowFunc().UTC()
-	lastLaunchAt := parseBootGateTime(prevState.LastLaunchAt)
-	effectiveGap := computeEffectiveBootGap(opts, mem)
-
-	if !lastLaunchAt.IsZero() {
-		sinceLast := now.Sub(lastLaunchAt)
-		if sinceLast < 0 {
-			sinceLast = 0
-		}
-		if sinceLast < effectiveGap {
-			waitedAny = true
-			if opts.OnWait != nil {
-				opts.OnWait(bootGateNowFunc().Sub(waitStart))
+		mem = probeHostMemoryFunc()
+		if hostMemoryPressureTier(mem) >= vmPressureCritical {
+			if critStart.IsZero() {
+				critStart = bootGateNowFunc()
 			}
-			if sleepErr := sleepWithContext(ctx, effectiveGap-sinceLast); sleepErr != nil {
+			if bootGateNowFunc().Sub(critStart) < bootGateCriticalCap {
 				_ = lock.Close()
-				return nil, sleepErr
+				lock = nil
+				continue
 			}
-			now = bootGateNowFunc().UTC()
 		}
+
+		prevState = readBootGateState(paths)
+		now = bootGateNowFunc().UTC()
+		lastLaunchAt = parseBootGateTime(prevState.LastLaunchAt)
+		effectiveGap := computeEffectiveBootGap(opts, mem)
+
+		if !lastLaunchAt.IsZero() {
+			sinceLast := now.Sub(lastLaunchAt)
+			if sinceLast < 0 {
+				sinceLast = 0
+			}
+			if sinceLast < effectiveGap {
+				_ = lock.Close()
+				lock = nil
+				waitedAny = true
+				if opts.OnWait != nil {
+					opts.OnWait(bootGateNowFunc().Sub(waitStart))
+				}
+				sleepStart := bootGateNowFunc()
+				if sleepErr := sleepWithContext(ctx, effectiveGap-sinceLast); sleepErr != nil {
+					return nil, sleepErr
+				}
+				gapDur += bootGateNowFunc().Sub(sleepStart)
+				continue
+			}
+		}
+		break
 	}
 
 	bootSeq := 1
@@ -452,6 +493,22 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 	if waitedAny {
 		waited = bootGateNowFunc().Sub(waitStart)
 	}
+	waitStats := BootGateWaitStats{
+		CritMs:     critDur.Milliseconds(),
+		LockMs:     lockDur.Milliseconds(),
+		GapMs:      gapDur.Milliseconds(),
+		LastPID:    prevState.LastPID,
+		SwapMB:     mem.SwapUsedMB,
+		VMPressure: mem.VMPressureLevel,
+	}
+	switch {
+	case critDur >= lockDur && critDur >= gapDur && critDur > 0:
+		waitStats.WaitReason = "vm_pressure_critical"
+	case lockDur >= gapDur && lockDur > 0:
+		waitStats.WaitReason = "lock_busy"
+	case gapDur > 0:
+		waitStats.WaitReason = "launch_gap"
+	}
 
 	lease := &BootGateLease{
 		paths:       paths,
@@ -459,6 +516,7 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 		state:       nextState,
 		bootSeq:     bootSeq,
 		waited:      waited,
+		waitStats:   waitStats,
 		authReadyCh: make(chan struct{}),
 		releaseCh:   make(chan struct{}),
 		doneCh:      make(chan struct{}),
@@ -581,6 +639,15 @@ func (l *BootGateLease) Waited() time.Duration {
 		return 0
 	}
 	return l.waited
+}
+
+// WaitStats returns the breakdown of wait durations and host metrics observed
+// while acquiring the boot gate.
+func (l *BootGateLease) WaitStats() BootGateWaitStats {
+	if l == nil {
+		return BootGateWaitStats{}
+	}
+	return l.waitStats
 }
 
 // WaitBootGateIdle waits up to capDuration for any active boot-gate holder to

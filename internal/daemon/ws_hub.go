@@ -31,9 +31,10 @@ type WSHub struct {
 	token          string
 	coalesceWindow time.Duration
 
-	mu      sync.Mutex
-	clients map[*wsClient]struct{}
-	seq     atomic.Uint64
+	mu            sync.Mutex
+	clients       map[*wsClient]struct{}
+	clientsClosed bool
+	seq           atomic.Uint64
 
 	pendingMu  sync.Mutex
 	pendingEvt *Event
@@ -131,6 +132,7 @@ func (h *WSHub) Close() {
 	h.pendingMu.Unlock()
 
 	h.mu.Lock()
+	h.clientsClosed = true
 	for c := range h.clients {
 		close(c.send)
 		delete(h.clients, c)
@@ -172,12 +174,29 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 
 	client := &wsClient{send: make(chan []byte, wsClientQueueCap)}
 	h.mu.Lock()
+	if h.clientsClosed {
+		h.mu.Unlock()
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
 	h.clients[client] = struct{}{}
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
 		delete(h.clients, client)
 		h.mu.Unlock()
+	}()
+
+	// Drain client reads before initialSnapshot so control frames (pings/close)
+	// are processed cleanly even if initialSnapshot takes time.
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+		}
 	}()
 
 	// Send initial snapshot immediately upon authentication.
@@ -196,17 +215,6 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 			}
 		}
 	}
-
-	// Drain client reads so control frames (pings/close) are processed cleanly.
-	readDone := make(chan struct{})
-	go func() {
-		defer close(readDone)
-		for {
-			if _, _, err := conn.Read(ctx); err != nil {
-				return
-			}
-		}
-	}()
 
 	for {
 		select {

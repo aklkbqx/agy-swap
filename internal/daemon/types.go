@@ -156,6 +156,7 @@ type HandoffRequest struct {
 	HandoffFile    string `json:"handoff_file,omitempty"`
 	Goal           string `json:"goal,omitempty"`
 	DryRun         bool   `json:"dry_run,omitempty"`
+	Force          bool   `json:"force,omitempty"`
 }
 
 // HandoffResult is returned by POST /v1/handoff.

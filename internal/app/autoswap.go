@@ -23,18 +23,23 @@ type AutoSwapTransition struct {
 // AutoSwapState persists rolling auto-swap budgets and the global circuit
 // breaker inside runtime-state.json so safety limits survive process restarts.
 type AutoSwapState struct {
-	CircuitOpen             bool                 `json:"circuit_open,omitempty"`
-	CircuitReason           string               `json:"circuit_reason,omitempty"`
-	CircuitTrippedAt        string               `json:"circuit_tripped_at,omitempty"`
-	LastSwapAt              string               `json:"last_swap_at,omitempty"`
-	LastSwapEmail           string               `json:"last_swap_email,omitempty"`
-	LastSwapFamily          string               `json:"last_swap_family,omitempty"`
-	SwapTimestamps          []string             `json:"swap_timestamps,omitempty"`
-	ConsecutiveFailures     int                  `json:"consecutive_failures,omitempty"`
-	RecentTransitions       []AutoSwapTransition `json:"recent_transitions,omitempty"`
-	ConsecutiveZeroProgress int                  `json:"consecutive_zero_progress,omitempty"`
-	LastZeroProgressEmail   string               `json:"last_zero_progress_email,omitempty"`
-	LastZeroProgressAt      string               `json:"last_zero_progress_at,omitempty"`
+	CircuitOpen               bool                 `json:"circuit_open,omitempty"`
+	CircuitReason             string               `json:"circuit_reason,omitempty"`
+	CircuitTrippedAt          string               `json:"circuit_tripped_at,omitempty"`
+	LastSwapAt                string               `json:"last_swap_at,omitempty"`
+	LastSwapEmail             string               `json:"last_swap_email,omitempty"`
+	LastSwapFamily            string               `json:"last_swap_family,omitempty"`
+	SwapTimestamps            []string             `json:"swap_timestamps,omitempty"`
+	ConsecutiveFailures       int                  `json:"consecutive_failures,omitempty"`
+	RecentTransitions         []AutoSwapTransition `json:"recent_transitions,omitempty"`
+	ConsecutiveZeroProgress   int                  `json:"consecutive_zero_progress,omitempty"`
+	LastZeroProgressEmail     string               `json:"last_zero_progress_email,omitempty"`
+	LastZeroProgressAt        string               `json:"last_zero_progress_at,omitempty"`
+	LastManualSwitchAt        string               `json:"last_manual_switch_at,omitempty"`
+	LastManualSwitchEmail     string               `json:"last_manual_switch_email,omitempty"`
+	AccountCooldowns          map[string]string    `json:"account_cooldowns,omitempty"`
+	AccountZeroProgress       map[string]int       `json:"account_zero_progress,omitempty"`
+	AccountLastZeroProgressAt map[string]string    `json:"account_last_zero_progress_at,omitempty"`
 }
 
 const (
@@ -64,7 +69,10 @@ type autoSwapOutcome struct {
 	Adopted           bool                  `json:"adopted,omitempty"`
 	Fallback          bool                  `json:"fallback,omitempty"`
 	SameAccountResume bool                  `json:"same_account_resume,omitempty"`
+	SameAccountModel  bool                  `json:"same_account_model,omitempty"`
 	TargetEmail       string                `json:"target_email,omitempty"`
+	TargetModel       string                `json:"target_model,omitempty"`
+	TargetFamily      string                `json:"target_family,omitempty"`
 	RecoveryEmail     string                `json:"recovery_email,omitempty"`
 	Status            string                `json:"status"` // swapped, adopted, circuit_open, dwell_wait, hourly_budget_exceeded, daily_budget_exceeded, no_candidate, model_mismatch, disabled
 	Reason            string                `json:"reason,omitempty"`
@@ -72,6 +80,9 @@ type autoSwapOutcome struct {
 	ResetAt           time.Time             `json:"-"`
 	Mismatch          *modelMismatchSummary `json:"-"`
 	paced             bool
+	// preserveBrief keeps the handoff brief when a swap chosen at the
+	// same-account prompt finds no target after agy was drained.
+	preserveBrief bool
 }
 
 func autoSwapMarkerPath(configDir string) string {
@@ -179,17 +190,40 @@ func (a *Application) saveAutoSwapState(state AutoSwapState) {
 	a.saveNotificationState(rt)
 }
 
+func (a *Application) recordManualSwitch(email string) {
+	norm := normalizeEmail(email)
+	if a == nil || norm == "" || strings.TrimSpace(a.paths.RuntimeState) == "" {
+		return
+	}
+	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
+		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
+			if lock, err := acquireFileLock(lockPath); err == nil {
+				defer func() { _ = lock.Close() }()
+			}
+		}
+	}
+	state := a.loadAutoSwapState()
+	state.LastManualSwitchEmail = norm
+	state.LastManualSwitchAt = isoTime(autoSwapNow().UTC())
+	a.saveAutoSwapState(state)
+}
+
 func (a *Application) tripAutoSwapCircuit(state *AutoSwapState, now time.Time, reason string) {
 	state.CircuitOpen = true
 	state.CircuitReason = strings.TrimSpace(reason)
 	state.CircuitTrippedAt = isoTime(now.UTC())
 	a.saveAutoSwapState(*state)
+	a.traceJournal("circuit", "tripped", state.LastSwapEmail, "", state.CircuitReason, 0, 0, nil)
 }
 
 // recordSwapTransitionAndCheckPingPong appends one transition (keeping the last
 // 8) and trips CircuitOpen if A->B->A repeats within < 2*minDwell or >= 3
 // distinct accounts fail within 10 minutes.
 func (s *AutoSwapState) recordSwapTransitionAndCheckPingPong(from, to, class string, minDwell int, now time.Time) (string, bool) {
+	return s.recordSwapTransitionAndCheckPingPongWithReset(from, to, class, minDwell, now, nil)
+}
+
+func (s *AutoSwapState) recordSwapTransitionAndCheckPingPongWithReset(from, to, class string, minDwell int, now time.Time, toResetSince func(time.Time) bool) (string, bool) {
 	if s == nil {
 		return "", false
 	}
@@ -226,6 +260,9 @@ func (s *AutoSwapState) recordSwapTransitionAndCheckPingPong(from, to, class str
 			}
 			elapsed := now.Sub(prevAt)
 			if elapsed >= 0 && elapsed < pingPongWindow {
+				if toResetSince != nil && toResetSince(prevAt) {
+					continue
+				}
 				reason := fmt.Sprintf("ping-pong loop detected (%s -> %s -> %s within %s)", to, from, to, formatDuration(elapsed.Seconds()))
 				s.CircuitOpen = true
 				s.CircuitReason = reason
@@ -237,7 +274,9 @@ func (s *AutoSwapState) recordSwapTransitionAndCheckPingPong(from, to, class str
 
 	distinctFailed := map[string]bool{}
 	for _, tr := range s.RecentTransitions {
-		if tr.From == "" || strings.EqualFold(tr.Class, string(agyErrClassProactive)) {
+		if tr.From == "" ||
+			strings.EqualFold(tr.Class, string(agyErrClassProactive)) ||
+			strings.EqualFold(tr.Class, string(agyErrClassQuota)) {
 			continue
 		}
 		trAt, err := parseUTC(tr.At)
@@ -286,34 +325,92 @@ func (s *AutoSwapState) recordZeroProgressSwap(completedTurns int, lifetime time
 	return false
 }
 
-// recordZeroProgressSwapForAccount deduplicates simultaneous multi-terminal
-// failures on the same dying account within zeroProgressMinChildLifetime so
-// concurrent terminals on one exhausted account never falsely trip CircuitOpen.
+func (s *AutoSwapState) setAccountCooldown(email string, until time.Time) {
+	norm := normalizeEmail(email)
+	if s == nil || norm == "" || until.IsZero() {
+		return
+	}
+	if s.AccountCooldowns == nil {
+		s.AccountCooldowns = map[string]string{}
+	}
+	if prev, err := parseUTC(s.AccountCooldowns[norm]); err == nil && prev.After(until) {
+		return
+	}
+	s.AccountCooldowns[norm] = isoTime(until.UTC())
+}
+
+func (s *AutoSwapState) accountCooldownRemaining(email string, now time.Time) time.Duration {
+	norm := normalizeEmail(email)
+	if s == nil || norm == "" || len(s.AccountCooldowns) == 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(s.AccountCooldowns[norm])
+	if raw == "" {
+		return 0
+	}
+	until, err := parseUTC(raw)
+	if err != nil || !until.After(now) {
+		return 0
+	}
+	return until.Sub(now)
+}
+
+func (s *AutoSwapState) pruneExpiredAccountCooldowns(now time.Time) {
+	if s == nil || len(s.AccountCooldowns) == 0 {
+		return
+	}
+	for email, raw := range s.AccountCooldowns {
+		if until, err := parseUTC(raw); err != nil || !until.After(now) {
+			delete(s.AccountCooldowns, email)
+		}
+	}
+}
+
+// recordZeroProgressSwapForAccount tracks consecutive zero-progress swaps
+// per account (excluding 1-shot pendingResumeFallback) so concurrent sessions
+// failing on different accounts apply a per-account cooldown instead of
+// tripping the global CircuitOpen breaker.
 func (s *AutoSwapState) recordZeroProgressSwapForAccount(email string, completedTurns int, lifetime time.Duration, isOneShotFallback bool, now time.Time) bool {
 	if s == nil || isOneShotFallback {
-		return false
-	}
-	if completedTurns > 0 || lifetime >= zeroProgressMinChildLifetime {
-		s.ConsecutiveZeroProgress = 0
-		s.LastZeroProgressEmail = ""
-		s.LastZeroProgressAt = ""
 		return false
 	}
 	if now.IsZero() {
 		now = autoSwapNow().UTC()
 	}
 	norm := normalizeEmail(email)
-	if norm != "" && strings.EqualFold(s.LastZeroProgressEmail, norm) && s.LastZeroProgressAt != "" {
-		if lastAt, err := parseUTC(s.LastZeroProgressAt); err == nil {
+	if completedTurns > 0 || lifetime >= zeroProgressMinChildLifetime {
+		if norm != "" {
+			delete(s.AccountZeroProgress, norm)
+			delete(s.AccountLastZeroProgressAt, norm)
+		}
+		s.ConsecutiveZeroProgress = 0
+		s.LastZeroProgressEmail = ""
+		s.LastZeroProgressAt = ""
+		return false
+	}
+	if norm == "" {
+		return false
+	}
+	if s.AccountLastZeroProgressAt != nil {
+		if lastAt, err := parseUTC(s.AccountLastZeroProgressAt[norm]); err == nil {
 			age := now.Sub(lastAt)
 			if age >= 0 && age < zeroProgressMinChildLifetime {
-				return s.CircuitOpen
+				return false
 			}
 		}
 	}
-	s.LastZeroProgressEmail = norm
-	s.LastZeroProgressAt = isoTime(now.UTC())
-	return s.recordZeroProgressSwap(completedTurns, lifetime, false)
+	if s.AccountZeroProgress == nil {
+		s.AccountZeroProgress = map[string]int{}
+	}
+	if s.AccountLastZeroProgressAt == nil {
+		s.AccountLastZeroProgressAt = map[string]string{}
+	}
+	s.AccountZeroProgress[norm]++
+	s.AccountLastZeroProgressAt[norm] = isoTime(now.UTC())
+	if s.AccountZeroProgress[norm] >= zeroProgressConsecutiveLimit {
+		s.setAccountCooldown(norm, now.Add(rapidPostSwap429Window))
+	}
+	return false
 }
 
 func (a *Application) recordSwapTransitionAndCheckPingPong(from, to, class string, minDwell int, now time.Time) (string, bool) {
@@ -397,9 +494,11 @@ func (a *Application) resolveOrAttemptAutoSwap(ctx context.Context, sessionEmail
 // Family and, when the session named one, the ability to run Model (a session
 // label such as "Orchestrator (Neon)").
 type autoSwapNeed struct {
-	Family string
-	Model  string
-	Class  string
+	Family            string
+	ActiveModelFamily string
+	Model             string
+	Class             string
+	LockedFamily      bool
 }
 
 // checksModel reports whether candidates are filtered by model. The filter is
@@ -451,6 +550,19 @@ type autoSwapPool struct {
 	unknownCount     int // accounts with unknown model catalog
 	fallbacks        []modelMismatchCandidate
 	cooldownSame     []modelMismatchCandidate
+	rejected         map[string]string
+}
+
+func (p *autoSwapPool) recordRejected(email, reason string) {
+	if p == nil || email == "" || reason == "" {
+		return
+	}
+	if p.rejected == nil {
+		p.rejected = make(map[string]string)
+	}
+	if _, exists := p.rejected[email]; !exists {
+		p.rejected[email] = reason
+	}
 }
 
 func cooldownWaitSecondsForMax(shortest time.Duration, maxWaitSeconds int) int {
@@ -478,6 +590,16 @@ func recordShortestCooldown(shortest *time.Duration, wait time.Duration) {
 
 func (a *Application) checkAutoSwapPreGates(cfg AutoSwapConfig, accounts *Accounts, state *AutoSwapState, activeEmail, needFamily string, triggeredOnActive, skipDwell bool, now time.Time) (autoSwapOutcome, bool) {
 	state.SwapTimestamps, _, _ = pruneRollingTimestamps(state.SwapTimestamps, now)
+	state.pruneExpiredAccountCooldowns(now)
+	sameRapidFamily := state.LastSwapFamily == "" || strings.TrimSpace(needFamily) == "" || strings.EqualFold(state.LastSwapFamily, strings.TrimSpace(needFamily))
+	if triggeredOnActive && sameRapidFamily && state.LastSwapAt != "" && state.LastSwapEmail != "" && strings.EqualFold(state.LastSwapEmail, activeEmail) {
+		if lastAt, parseErr := parseUTC(state.LastSwapAt); parseErr == nil {
+			if since := now.Sub(lastAt); since >= 0 && since < rapidPostSwap429Window {
+				state.setAccountCooldown(activeEmail, lastAt.Add(rapidPostSwap429Window))
+				a.saveAutoSwapState(*state)
+			}
+		}
+	}
 	outcome, stopped, trip := autoSwapGateCheckWithOptions(cfg, accounts, *state, activeEmail, needFamily, triggeredOnActive, skipDwell, now)
 	if trip != "" {
 		a.tripAutoSwapCircuit(state, now, trip)
@@ -497,15 +619,6 @@ func autoSwapGateCheckWithOptions(cfg AutoSwapConfig, accounts *Accounts, state 
 		for _, email := range accounts.Order {
 			if accountIsSuspended(accounts.ByEmail[email]) {
 				reason := "suspended account detected: " + email
-				return autoSwapOutcome{Status: "circuit_open", Reason: reason}, true, reason
-			}
-		}
-	}
-	sameRapidFamily := state.LastSwapFamily == "" || strings.TrimSpace(needFamily) == "" || strings.EqualFold(state.LastSwapFamily, strings.TrimSpace(needFamily))
-	if triggeredOnActive && sameRapidFamily && state.LastSwapAt != "" && state.LastSwapEmail != "" && strings.EqualFold(state.LastSwapEmail, activeEmail) {
-		if lastAt, parseErr := parseUTC(state.LastSwapAt); parseErr == nil {
-			if since := now.Sub(lastAt); since >= 0 && since < rapidPostSwap429Window {
-				reason := fmt.Sprintf("rapid exhaustion on %s (%ds after last swap); halting to protect accounts", activeEmail, int(since.Seconds()))
 				return autoSwapOutcome{Status: "circuit_open", Reason: reason}, true, reason
 			}
 		}
@@ -632,15 +745,21 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 	}
 	triggerEmail := firstString(excludeEmail, activeEmail)
 	if halt, stopped := a.checkAutoSwapPreGates(cfg, accounts, &state, triggerEmail, need.Family, triggeredOnActive, skipDwell, now); stopped {
+		a.traceJournal("resolve", "pre_gate", triggerEmail, "", halt.Status, 0, time.Since(wallStart).Milliseconds(), map[string]any{
+			"family":       need.Family,
+			"wait_seconds": halt.WaitSeconds,
+			"reason":       halt.Reason,
+		})
 		return halt
 	}
-	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, excludeEmail, profileName, need, now)
+	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, excludeEmail, profileName, need, now)
 	checkModel := need.checksModel(accounts)
 	chosenEmail := ""
 	if len(pool.candidates) > 0 {
 		var circuitErr *autoSwapOutcome
 		chosenEmail, circuitErr = a.pickVerifiedAutoSwapCandidate(ctx, cfg, settings, accounts, &state, &pool, need, now)
 		if circuitErr != nil {
+			a.traceResolveOutcome(triggerEmail, "", pool, *circuitErr, time.Since(wallStart).Milliseconds(), need)
 			return *circuitErr
 		}
 	}
@@ -649,6 +768,7 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 		var circuitErr *autoSwapOutcome
 		chosenEmail, circuitErr = a.pickVerifiedFallbackCandidate(ctx, cfg, settings, accounts, &state, &pool, need, now)
 		if circuitErr != nil {
+			a.traceResolveOutcome(triggerEmail, "", pool, *circuitErr, time.Since(wallStart).Milliseconds(), need)
 			return *circuitErr
 		}
 		fallback = chosenEmail != ""
@@ -666,7 +786,7 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 			resetAt = recovery.ResetAt
 		}
 		if checkModel && cfg.ModelPolicy != "allow-fallback" && (pool.modelSkipped > 0 || pool.unknownCount > 0 || len(pool.fallbacks) > 0 || len(pool.cooldownSame) > 0) {
-			return autoSwapOutcome{
+			out := autoSwapOutcome{
 				Status:            "model_mismatch",
 				Reason:            "no backup account can run " + need.Model,
 				WaitSeconds:       waitSec,
@@ -675,6 +795,8 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 				ResetAt:           resetAt,
 				Mismatch:          pool.mismatchSummary(need.Model),
 			}
+			a.traceResolveOutcome(triggerEmail, "", pool, out, time.Since(wallStart).Milliseconds(), need)
+			return out
 		}
 		reason := fmt.Sprintf("no candidate meets switch_in_pct (>= %d%%)", cfg.SwitchInPct)
 		if len(pool.candidates) == 0 {
@@ -683,7 +805,7 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 				reason = "no backup account can run " + need.Model
 			}
 		}
-		return autoSwapOutcome{
+		out := autoSwapOutcome{
 			Status:            "no_candidate",
 			Reason:            reason,
 			WaitSeconds:       waitSec,
@@ -691,11 +813,13 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 			RecoveryEmail:     recoveryEmail,
 			ResetAt:           resetAt,
 		}
+		a.traceResolveOutcome(triggerEmail, "", pool, out, time.Since(wallStart).Milliseconds(), need)
+		return out
 	}
 	if fallback && activeEmail != "" && excludeEmail != "" &&
 		!strings.EqualFold(activeEmail, excludeEmail) &&
 		strings.EqualFold(chosenEmail, activeEmail) {
-		return autoSwapOutcome{
+		out := autoSwapOutcome{
 			Swapped:     true,
 			Adopted:     true,
 			Fallback:    true,
@@ -703,12 +827,66 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 			Status:      "adopted",
 			Reason:      fmt.Sprintf("adopted active fallback account %s (already switched from %s)", chosenEmail, excludeEmail),
 		}
+		a.traceResolveOutcome(triggerEmail, chosenEmail, pool, out, time.Since(wallStart).Milliseconds(), need)
+		return out
 	}
-	return a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, triggerEmail, chosenEmail, need, now, wallStart, fallback)
+	out := a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, triggerEmail, chosenEmail, need, now, wallStart, fallback)
+	a.traceResolveOutcome(triggerEmail, out.TargetEmail, pool, out, time.Since(wallStart).Milliseconds(), need)
+	return out
+}
+
+func (a *Application) traceResolveOutcome(account, target string, pool autoSwapPool, outcome autoSwapOutcome, elapsedMs int64, need autoSwapNeed) {
+	data := map[string]any{
+		"family":        need.Family,
+		"active_family": need.ActiveModelFamily,
+		"model":         need.Model,
+		"candidates":    len(pool.candidates),
+		"wait_seconds":  outcome.WaitSeconds,
+		"reason":        outcome.Reason,
+	}
+	if len(pool.rejected) > 0 {
+		data["rejected"] = pool.rejected
+	}
+	a.traceJournal("resolve", "result", account, target, outcome.Status, 0, elapsedMs, data)
+}
+
+func accountHadPoolResetSince(acc Account, family string, since, now time.Time) bool {
+	if acc == nil || since.IsZero() {
+		return false
+	}
+	snap := getMap(acc["quota_snapshot"])
+	if snap == nil {
+		return false
+	}
+	if observedAt, err := parseUTC(getString(snap, "observed_at")); err == nil && observedAt.After(since) && !observedAt.After(now.Add(5*time.Second)) {
+		return true
+	}
+	for _, rawGroup := range getSlice(snap["groups"]) {
+		group := getMap(rawGroup)
+		if group == nil {
+			continue
+		}
+		if fam := strings.TrimSpace(family); fam != "" && !strings.EqualFold(getString(group, "id"), fam) {
+			// Check buckets anyway if group id doesn't match family name directly.
+		}
+		for _, rawBucket := range getSlice(group["buckets"]) {
+			bucket := getMap(rawBucket)
+			if bucket == nil {
+				continue
+			}
+			if resetAt, err := parseUTC(getString(bucket, "reset_at")); err == nil && resetAt.After(since) && !resetAt.After(now) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *Application) commitAutoSwapTarget(ctx context.Context, cfg AutoSwapConfig, settings AppSettings, accounts *Accounts, state AutoSwapState, fromEmail, chosenEmail string, need autoSwapNeed, now, wallStart time.Time, fallback bool) autoSwapOutcome {
-	if reason, tripped := state.recordSwapTransitionAndCheckPingPong(fromEmail, chosenEmail, need.Class, cfg.MinDwellSeconds, now); tripped {
+	toResetSince := func(prevAt time.Time) bool {
+		return accountHadPoolResetSince(accounts.ByEmail[chosenEmail], need.Family, prevAt, now)
+	}
+	if reason, tripped := state.recordSwapTransitionAndCheckPingPongWithReset(fromEmail, chosenEmail, need.Class, cfg.MinDwellSeconds, now, toResetSince); tripped {
 		a.tripAutoSwapCircuit(&state, now, reason)
 		return autoSwapOutcome{Status: "circuit_open", Reason: reason}
 	}
@@ -734,6 +912,8 @@ func (a *Application) commitAutoSwapTarget(ctx context.Context, cfg AutoSwapConf
 	state.LastSwapAt = isoTime(completedAt)
 	state.LastSwapEmail = chosenEmail
 	state.LastSwapFamily = strings.ToLower(strings.TrimSpace(need.Family))
+	state.LastManualSwitchAt = ""
+	state.LastManualSwitchEmail = ""
 	state.SwapTimestamps = append(state.SwapTimestamps, isoTime(completedAt))
 	state.ConsecutiveFailures = 0
 	a.saveAutoSwapState(state)
@@ -745,29 +925,30 @@ func latestHandoffFileInfo(home string) map[string]any {
 	if home == "" {
 		return nil
 	}
-	dir := filepath.Join(home, ".gemini", "agy-swap", "handoffs")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
 	var bestName string
 	var bestPath string
 	var bestSize int64
 	var bestMod time.Time
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasPrefix(name, "handoff-") || !strings.HasSuffix(name, ".md") || strings.HasSuffix(name, "-context.md") {
+	for _, dir := range []string{handoffBaseDir(home), legacyHandoffBaseDir(home)} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
 			continue
 		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			continue
-		}
-		if bestName == "" || info.ModTime().After(bestMod) || (info.ModTime().Equal(bestMod) && entry.Name() > bestName) {
-			bestName = entry.Name()
-			bestPath = filepath.Join(dir, bestName)
-			bestSize = info.Size()
-			bestMod = info.ModTime().UTC()
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || !strings.HasPrefix(name, "handoff-") || !strings.HasSuffix(name, ".md") || strings.HasSuffix(name, "-context.md") {
+				continue
+			}
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				continue
+			}
+			if bestName == "" || info.ModTime().After(bestMod) || (info.ModTime().Equal(bestMod) && entry.Name() > bestName) {
+				bestName = entry.Name()
+				bestPath = filepath.Join(dir, bestName)
+				bestSize = info.Size()
+				bestMod = info.ModTime().UTC()
+			}
 		}
 	}
 	if bestName == "" {
@@ -890,6 +1071,7 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 		"max_wait_seconds":             settings.AutoSwap.MaxWaitSeconds,
 		"tier_policy":                  settings.AutoSwap.TierPolicy,
 		"model_policy":                 settings.AutoSwap.ModelPolicy,
+		"same_account_model_policy":    settings.AutoSwap.SameAccountModelPolicy,
 		"model_prompt_timeout_seconds": settings.AutoSwap.ModelPromptTimeoutSeconds,
 		"exclude_free_tier":            settings.AutoSwap.ExcludeFreeTier,
 		"circuit_open":                 state.CircuitOpen,
@@ -898,6 +1080,8 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 		"consecutive_zero_progress":    state.ConsecutiveZeroProgress,
 		"last_swap_at":                 state.LastSwapAt,
 		"last_swap_email":              state.LastSwapEmail,
+		"last_manual_switch_at":        state.LastManualSwitchAt,
+		"last_manual_switch_email":     state.LastManualSwitchEmail,
 		"swaps_1h":                     swaps1h,
 		"max_swaps_per_hour":           settings.AutoSwap.MaxSwapsPerHour,
 		"swaps_24h":                    swaps24h,
@@ -923,7 +1107,7 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 	}
 	fmt.Fprintf(a.Out, "Auto-swap:        enabled=%v · mode=%s · handoff=%s\n", settings.AutoSwap.Enabled, settings.AutoSwap.Mode, settings.AutoSwap.HandoffMode)
 	fmt.Fprintf(a.Out, "Tier policy:      %s · exclude_free_tier=%v\n", settings.AutoSwap.TierPolicy, settings.AutoSwap.ExcludeFreeTier)
-	fmt.Fprintf(a.Out, "Model policy:     %s · prompt timeout %ds\n", settings.AutoSwap.ModelPolicy, settings.AutoSwap.ModelPromptTimeoutSeconds)
+	fmt.Fprintf(a.Out, "Model policy:     %s · same-account %s · prompt timeout %ds\n", settings.AutoSwap.ModelPolicy, settings.AutoSwap.SameAccountModelPolicy, settings.AutoSwap.ModelPromptTimeoutSeconds)
 	fmt.Fprintf(a.Out, "Circuit breaker:  %s\n", circuitLabel)
 	fmt.Fprintf(a.Out, "Budgets:          %d/%d per hour · %d/%d per 24h · min dwell %ds\n", swaps1h, settings.AutoSwap.MaxSwapsPerHour, swaps24h, settings.AutoSwap.MaxSwapsPerDay, settings.AutoSwap.MinDwellSeconds)
 	fmt.Fprintf(a.Out, "Thresholds:       switch_out <= %d%% · switch_in >= %d%%\n", settings.AutoSwap.SwitchOutPct, settings.AutoSwap.SwitchInPct)
@@ -937,6 +1121,9 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 	fmt.Fprintf(a.Out, "Sessions:         %d active (%d auto-swap)\n", len(sessions), autoSessions)
 	if state.LastSwapEmail != "" {
 		fmt.Fprintf(a.Out, "Last swap:        %s at %s\n", state.LastSwapEmail, state.LastSwapAt)
+	}
+	if state.LastManualSwitchEmail != "" {
+		fmt.Fprintf(a.Out, "Last manual:      %s at %s\n", state.LastManualSwitchEmail, state.LastManualSwitchAt)
 	}
 	if len(protectedEmails) > 0 {
 		fmt.Fprintf(a.Out, "Protected:        %s\n", strings.Join(protectedEmails, ", "))
@@ -970,6 +1157,8 @@ func (a *Application) cmdAutoSwapReset(opts extendedOptions, state AutoSwapState
 	state.ConsecutiveZeroProgress = 0
 	state.LastZeroProgressEmail = ""
 	state.LastZeroProgressAt = ""
+	state.LastManualSwitchAt = ""
+	state.LastManualSwitchEmail = ""
 	state.RecentTransitions = nil
 	a.saveAutoSwapState(state)
 	var warnings []string

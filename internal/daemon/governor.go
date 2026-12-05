@@ -106,6 +106,11 @@ func (g *Governor) SyncProviderBreaker(provider string, open bool, reason string
 		return
 	}
 	delete(g.breaker.ByProvider, provider)
+	if g.breaker.HostOpen && strings.HasPrefix(strings.ToLower(g.breaker.HostReason), provider+":") {
+		g.breaker.HostOpen = false
+		g.breaker.HostReason = ""
+		g.breaker.TrippedAt = ""
+	}
 }
 
 // Reset clears either one provider breaker or (when provider == "") all
@@ -147,12 +152,12 @@ func (g *Governor) State() BreakerState {
 
 // CheckSwapAllowed enforces fail-closed breaker rules before any swap.
 func (g *Governor) CheckSwapAllowed(provider string, force bool) error {
-	if force {
-		return nil
-	}
 	st := g.State()
 	if st.HostOpen {
 		return fmt.Errorf("host circuit breaker is open (%s); reset via POST /v1/breaker/reset", st.HostReason)
+	}
+	if force {
+		return nil
 	}
 	if pb, ok := st.ByProvider[strings.ToLower(strings.TrimSpace(provider))]; ok && pb.Open {
 		return fmt.Errorf("%s circuit breaker is open (%s); reset via POST /v1/breaker/reset", provider, pb.Reason)
@@ -170,24 +175,45 @@ func (g *Governor) AllowRefresh(provider string) (bool, time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
-	if last, ok := g.lastRefresh[key]; ok {
-		elapsed := now.Sub(last)
-		if elapsed < g.refreshMinGap {
-			return false, g.refreshMinGap - elapsed
+	if key == "_all" {
+		for _, last := range g.lastRefresh {
+			if elapsed := now.Sub(last); elapsed < g.refreshMinGap {
+				return false, g.refreshMinGap - elapsed
+			}
+		}
+	} else {
+		if last, ok := g.lastRefresh[key]; ok {
+			if elapsed := now.Sub(last); elapsed < g.refreshMinGap {
+				return false, g.refreshMinGap - elapsed
+			}
+		}
+		if lastAll, ok := g.lastRefresh["_all"]; ok {
+			if elapsed := now.Sub(lastAll); elapsed < g.refreshMinGap {
+				return false, g.refreshMinGap - elapsed
+			}
 		}
 	}
 	g.lastRefresh[key] = now
 	return true, 0
 }
 
-// CheckBootBudget verifies that launching or relaunching an agent does not
-// violate macOS memory pressure or hc-auto-resume's active wave budget.
-func (g *Governor) CheckBootBudget(budget MemoryBudget) error {
+// CheckMemoryAndWaveBudget verifies macOS VM pressure and hc-auto-resume's
+// active wave budget without applying the global bootGateMinGap across panes.
+func (g *Governor) CheckMemoryAndWaveBudget(budget MemoryBudget) error {
 	if budget.Supported && budget.VMPressureLevel >= 4 {
 		return errors.New("macOS VM pressure is critical; deferring automated agent relaunch")
 	}
 	if g.resumeWaveSaturated() {
 		return errors.New("hc-auto-resume wave budget is currently saturated; deferring launch")
+	}
+	return nil
+}
+
+// CheckBootBudget verifies that launching or relaunching an agent does not
+// violate macOS memory pressure or hc-auto-resume's active wave budget.
+func (g *Governor) CheckBootBudget(budget MemoryBudget) error {
+	if err := g.CheckMemoryAndWaveBudget(budget); err != nil {
+		return err
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()

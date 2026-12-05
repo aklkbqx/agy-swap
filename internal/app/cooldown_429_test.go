@@ -67,7 +67,7 @@ func TestApply429CooldownSurvivesStoreValidation(t *testing.T) {
 }
 
 func TestRunRecoveryRateLimitCoolsDownFailingAccount(t *testing.T) {
-	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: You have exhausted your capacity on this model.`
+	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: You have exhausted your capacity on this model. Your quota will reset after 20m0s.`
 	var app *Application
 	code, launches, errOut := recoveryRunHarnessSeeded(t, line, "a", func(a *Application) { app = a }, func(s *AppSettings) {
 		s.AutoSwap.AccountCooldownAfter429Seconds = 1200
@@ -92,6 +92,27 @@ func TestRunRecoveryRateLimitCoolsDownFailingAccount(t *testing.T) {
 	}
 	if limits := getMap(accs.ByEmail["b@example.invalid"]["quota_limits"]); len(limits) > 0 {
 		t.Fatalf("b must not be cooled, got %v", limits)
+	}
+}
+
+func TestRunRecoveryShortCapacity429DoesNotKillOrSwap(t *testing.T) {
+	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: You have exhausted your capacity on this model.`
+	var app *Application
+	code, launches, errOut := recoveryRunHarnessSeeded(t, line, "a", func(a *Application) { app = a }, func(s *AppSettings) {
+		s.AutoSwap.AccountCooldownAfter429Seconds = 1200
+	}, "-p", "continue work")
+	if code == 0 {
+		t.Fatalf("short capacity 429 must not swap; want non-zero child exit preserved, got 0 err=%q", errOut)
+	}
+	if len(launches) != 1 || !strings.HasPrefix(launches[0], "a ") {
+		t.Fatalf("want single launch on a with zero swaps, got %q", launches)
+	}
+	accs, err := app.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if limits := getMap(accs.ByEmail["a@example.invalid"]["quota_limits"]); len(limits) > 0 {
+		t.Fatalf("a must not be cooled on short capacity 429, got %v", limits)
 	}
 }
 

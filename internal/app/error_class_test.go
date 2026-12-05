@@ -1,6 +1,13 @@
 package app
 
-import "testing"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
 
 // Lines below are taken from real agy logs (identities removed). Each class
 // maps to one recovery action; noise from background subsystems maps to none.
@@ -45,25 +52,25 @@ func TestClassifyAgyErrorLine(t *testing.T) {
 			name:   "short per-model capacity window",
 			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 0m42s.: RESOURCE_EXHAUSTED (code 8)",
 			class:  agyErrClassRateLimit,
-			action: agyErrActionBackoffThenSwitch,
+			action: agyErrActionNone,
 		},
 		{
 			name:   "server capacity",
 			line:   "agent executor error: transport error (ResourceExhausted, HTTP 429): MODEL_CAPACITY_EXHAUSTED",
 			class:  agyErrClassRateLimit,
-			action: agyErrActionBackoffThenSwitch,
+			action: agyErrActionNone,
 		},
 		{
 			name:   "upstream 503 during generation",
 			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): The service is currently unavailable.",
 			class:  agyErrClassTransient,
-			action: agyErrActionRetrySame,
+			action: agyErrActionNone,
 		},
 		{
 			name:   "deadline during generation",
 			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: generating and executing: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent\": context deadline exceeded",
 			class:  agyErrClassTransient,
-			action: agyErrActionRetrySame,
+			action: agyErrActionNone,
 		},
 		{
 			name:   "expired token",
@@ -117,7 +124,7 @@ func TestClassifyAgyErrorLine(t *testing.T) {
 			name:   "unrecognised executor failure",
 			line:   "E1129 09:12:01.000001  1234 errorreport.go:282] agent executor error: generating and executing: something new went wrong",
 			class:  agyErrClassUnknown,
-			action: agyErrActionRetryThenSwitch,
+			action: agyErrActionNone,
 		},
 		// Background subsystems: none of these say the account cannot work.
 		{name: "background model poll over TLS", line: "E1129 09:12:01.000001  1234 errorreport.go:282] Failed to poll FetchAvailableModels: failed to get load code assist response: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": tls: failed to verify certificate: x509: OSStatus -26276"},
@@ -159,15 +166,15 @@ func TestClassifyAgyErrorLine(t *testing.T) {
 func TestAgyErrorClassTriggersSwap(t *testing.T) {
 	swap := map[agyErrorClass]bool{
 		agyErrClassQuota:            true,
-		agyErrClassRateLimit:        true,
-		agyErrClassTransient:        true,
+		agyErrClassRateLimit:        false,
+		agyErrClassTransient:        false,
 		agyErrClassAuth:             true,
 		agyErrClassModelUnavailable: true,
 		agyErrClassPermission:       true,
 		agyErrClassVerify:           false,
 		agyErrClassTOS:              false,
 		agyErrClassNotProvisioned:   true,
-		agyErrClassUnknown:          true,
+		agyErrClassUnknown:          false,
 		agyErrClassBadRequest:       false,
 		agyErrClassNone:             false,
 	}
@@ -344,8 +351,22 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			name:      "short reset after stays rate_limit and still parses ResetIn",
 			line:      `E1129 09:12:01.000001 1234 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 0m42s.: RESOURCE_EXHAUSTED (code 8)`,
 			class:     agyErrClassRateLimit,
-			action:    agyErrActionBackoffThenSwitch,
+			action:    agyErrActionNone,
 			wantReset: "42s",
+		},
+		{
+			name:      "short RESOURCE_EXHAUSTED Resets in <5m stays rate_limit and never swaps",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429): Resets in 45s`,
+			class:     agyErrClassRateLimit,
+			action:    agyErrActionNone,
+			wantReset: "45s",
+		},
+		{
+			name:      "MODEL_CAPACITY_EXHAUSTED with Resets in stays rate_limit and never swaps",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): MODEL_CAPACITY_EXHAUSTED: Resets in 30m`,
+			class:     agyErrClassRateLimit,
+			action:    agyErrActionNone,
+			wantReset: "30m0s",
 		},
 		{
 			name:      "weekly quota reached with Resets in",
@@ -365,7 +386,7 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			name:      "plain HTTP 429 Too Many Requests without RESOURCE_EXHAUSTED",
 			line:      `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: transport error (HTTP 429): Too Many Requests. Retry after 45s.`,
 			class:     agyErrClassRateLimit,
-			action:    agyErrActionBackoffThenSwitch,
+			action:    agyErrActionNone,
 			wantReset: "45s",
 		},
 		{
@@ -375,10 +396,16 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			action: agyErrActionSwitch,
 		},
 		{
+			name:   "json quota exhausted",
+			line:   `{"type":"error","status":"RESOURCE_EXHAUSTED","message":"quota exhausted"}`,
+			class:  agyErrClassQuota,
+			action: agyErrActionSwitch,
+		},
+		{
 			name:   "model overloaded on executor",
 			line:   `E1203 19:08:19.000000 1234 errorreport.go:282] agent executor error: model is overloaded due to high demand`,
 			class:  agyErrClassRateLimit,
-			action: agyErrActionBackoffThenSwitch,
+			action: agyErrActionNone,
 		},
 		{
 			name:      "warning-level errorreport.go quota line",
@@ -400,13 +427,13 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			name:   "pre-invocation hook transient deadline",
 			line:   `E1203 19:09:36.301303 165845 errorreport.go:282] pre-invocation hook: context summarization: context deadline exceeded`,
 			class:  agyErrClassTransient,
-			action: agyErrActionRetrySame,
+			action: agyErrActionNone,
 		},
 		{
 			name:   "bare errorreport UNAVAILABLE code 503",
 			line:   `E1203 19:08:19.000000 1234 errorreport.go:282] UNAVAILABLE (code 503): The service is currently unavailable.`,
 			class:  agyErrClassTransient,
-			action: agyErrActionRetrySame,
+			action: agyErrActionNone,
 		},
 		{
 			name:  "local MCP tool registry unknown component must NOT trigger kill",
@@ -433,6 +460,27 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			line:  `E1203 19:00:00.000000 1234 errorreport.go:282] post-tool hook "lint" failed: policy violation`,
 			class: agyErrClassNone,
 		},
+		{
+			name:      "RESOURCE_EXHAUSTED Resets in >7d (7d 1h) stays quota and swappable",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429): Resets in 7d 1h`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "169h0m0s",
+		},
+		{
+			name:      "RESOURCE_EXHAUSTED Resets in 14d stays quota and swappable",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED: Resets in 14d`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "336h0m0s",
+		},
+		{
+			name:      "RESOURCE_EXHAUSTED Resets in 169h stays quota and swappable",
+			line:      `E1203 19:00:39.408741 155065 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED: Resets in 169h`,
+			class:     agyErrClassQuota,
+			action:    agyErrActionSwitch,
+			wantReset: "169h0m0s",
+		},
 	}
 
 	for _, tc := range cases {
@@ -449,4 +497,52 @@ func TestErrorClassExpandedQuota429ResetAfter503MCPExclusionAndTightToS(t *testi
 			}
 		})
 	}
+}
+
+func TestDetectFreshQuotaExhaustionFiltersShortAndCapacity(t *testing.T) {
+	writeLog := func(t *testing.T, now time.Time, errLine string) Paths {
+		t.Helper()
+		paths := testPaths(t)
+		logPath := filepath.Join(paths.Home, ".gemini", "antigravity-cli", "cli.log")
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		prefix := fmt.Sprintf("I%02d%02d %02d:%02d:%02d", int(now.Month()), now.Day(), now.Hour(), now.Minute(), now.Second())
+		content := strings.Join([]string{
+			prefix + " applyAuthResult: email=user@example.com",
+			prefix + ` label = "Gemini 4 Neon"`,
+			prefix + " " + errLine,
+		}, "\n") + "\n"
+		if err := os.WriteFile(logPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return paths
+	}
+
+	now := time.Now().Truncate(time.Second)
+	since := now.Add(-time.Minute)
+
+	t.Run("ignores short <=5m limit", func(t *testing.T) {
+		paths := writeLog(t, now, "RESOURCE_EXHAUSTED Resets in 42s")
+		hit, fam := detectFreshQuotaExhaustion(NewLogScanner(paths), "user@example.com", since)
+		if hit {
+			t.Fatalf("short 42s limit must not trigger quota exhaustion fallback, got hit=%v fam=%q", hit, fam)
+		}
+	})
+
+	t.Run("ignores MODEL_CAPACITY_EXHAUSTED even >5m", func(t *testing.T) {
+		paths := writeLog(t, now, "MODEL_CAPACITY_EXHAUSTED: Resets in 30m")
+		hit, fam := detectFreshQuotaExhaustion(NewLogScanner(paths), "user@example.com", since)
+		if hit {
+			t.Fatalf("MODEL_CAPACITY_EXHAUSTED must not trigger quota exhaustion fallback, got hit=%v fam=%q", hit, fam)
+		}
+	})
+
+	t.Run("triggers on >5m quota exhaustion", func(t *testing.T) {
+		paths := writeLog(t, now, "RESOURCE_EXHAUSTED Resets in 1h")
+		hit, fam := detectFreshQuotaExhaustion(NewLogScanner(paths), "user@example.com", since)
+		if !hit || fam != "gemini" {
+			t.Fatalf("detectFreshQuotaExhaustion = (%v, %q), want (true, gemini)", hit, fam)
+		}
+	})
 }

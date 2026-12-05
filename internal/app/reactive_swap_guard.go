@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +26,18 @@ func reactiveGuardRefreshLockPath(configDir string) string {
 	return filepath.Join(configDir, ".reactive-guard-refresh.lock")
 }
 
+func reactiveGuardRefreshLockPathForEmail(configDir, email string) string {
+	if strings.TrimSpace(configDir) == "" {
+		return ""
+	}
+	norm := normalizeEmail(email)
+	if norm == "" {
+		return reactiveGuardRefreshLockPath(configDir)
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return filepath.Join(configDir, ".reactive-guard-refresh-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
 func (a *Application) refreshReactiveCandidateInBatch(
 	ctx context.Context,
 	batch *quotaRefreshBatch,
@@ -32,7 +47,7 @@ func (a *Application) refreshReactiveCandidateInBatch(
 	staleWindow time.Duration,
 	now time.Time,
 ) (Account, string) {
-	if lockPath := reactiveGuardRefreshLockPath(a.paths.ConfigDir); lockPath != "" {
+	if lockPath := reactiveGuardRefreshLockPathForEmail(a.paths.ConfigDir, email); lockPath != "" {
 		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
 			if lock, err := acquireFileLock(lockPath); err == nil {
 				defer func() { _ = lock.Close() }()
@@ -123,9 +138,10 @@ type reactiveSwapDecision struct {
 }
 
 type reactiveGuardKey struct {
-	class  agyErrorClass
-	family string
-	model  string
+	class        agyErrorClass
+	family       string
+	activeFamily string
+	model        string
 }
 
 // reactiveGuardCache throttles repeated feasibility checks when the same error
@@ -171,13 +187,22 @@ func (c *reactiveGuardCache) clear(k reactiveGuardKey) {
 	delete(c.blocked, k)
 }
 
-// reactiveBlockedNotifier writes rate-limited live notices when auto-swap is
-// blocked while an interactive child remains open, so users see why no swap
-// occurred without spamming or corrupting raw PTY terminals.
+// reactiveBlockedNotifier reports, rate-limited and deduplicated, why auto-swap
+// is blocked while a supervised child is still running.
+//
+// A live child (agy) owns the terminal and redraws its footer in place, so the
+// live notifier never writes to the terminal: any out-of-band line shifts the
+// rows agy tracks and corrupts its next frame. It publishes the state through
+// a callback instead (session state file, shown by the statusline), and the
+// supervisor prints the final reason once the child has exited. One notifier is
+// shared by every watcher of a launch so the same block is reported once per
+// interval. publish runs under mu and must not call back into the notifier.
 type reactiveBlockedNotifier struct {
+	mu         sync.Mutex
 	w          io.Writer
 	color      bool
 	rawTTY     bool
+	publish    func(status, reason string)
 	lastStatus string
 	lastReason string
 	lastAt     time.Time
@@ -188,6 +213,12 @@ func newReactiveBlockedNotifier(w io.Writer, color, rawTTY bool) *reactiveBlocke
 		return nil
 	}
 	return &reactiveBlockedNotifier{w: w, color: color, rawTTY: rawTTY}
+}
+
+// newLiveBlockedNotifier returns a notifier for a running child that never
+// touches the terminal. publish may be nil.
+func newLiveBlockedNotifier(publish func(status, reason string)) *reactiveBlockedNotifier {
+	return &reactiveBlockedNotifier{publish: publish}
 }
 
 func renderReactiveBlockedNotice(status, reason string, color, rawTTY bool) string {
@@ -205,7 +236,7 @@ func renderReactiveBlockedNotice(status, reason string, color, rawTTY bool) stri
 }
 
 func (n *reactiveBlockedNotifier) notify(status, reason string, now time.Time) bool {
-	if n == nil || n.w == nil {
+	if n == nil {
 		return false
 	}
 	status = strings.TrimSpace(status)
@@ -216,14 +247,42 @@ func (n *reactiveBlockedNotifier) notify(status, reason string, now time.Time) b
 	if now.IsZero() {
 		now = time.Now()
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if status == n.lastStatus && reason == n.lastReason && !n.lastAt.IsZero() && now.Sub(n.lastAt) < reactiveBlockedNoticeInterval {
 		return false
 	}
+	changed := status != n.lastStatus || reason != n.lastReason
 	n.lastStatus = status
 	n.lastReason = reason
 	n.lastAt = now
+
+	if n.w == nil {
+		// Publish while holding mu so a racing clear() cannot be overtaken by
+		// this stale record. A repeat of the same block republishes once per
+		// interval so the record's UpdatedAt stays within blockedStateFreshness.
+		if n.publish != nil {
+			n.publish(status, reason)
+		}
+		return changed
+	}
 	_, _ = io.WriteString(n.w, renderReactiveBlockedNotice(status, reason, n.color, n.rawTTY))
 	return true
+}
+
+// clear resets the notifier after recovery became feasible again and
+// publishes an empty state once.
+func (n *reactiveBlockedNotifier) clear() {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	had := n.lastStatus != ""
+	n.lastStatus, n.lastReason, n.lastAt = "", "", time.Time{}
+	if had && n.publish != nil {
+		n.publish("", "")
+	}
 }
 
 // canDrainForRecovery decides whether draining a live supervised child can
@@ -349,9 +408,31 @@ func (a *Application) assessDrainForRecovery(
 		resetIn = s.compactor.lastScreenResetIn()
 	}
 	targetFamily := firstString(s.opts.Family, family)
-	need := autoSwapNeed{Family: targetFamily, Model: firstString(label, info.Model)}
+	activeFam := strings.ToLower(strings.TrimSpace(firstNonEmpty(
+		info.ActiveModelFamily,
+		modelFamily(label),
+		modelFamily(s.activeModelOverride),
+		modelFamily(extractModelFlagValue(s.opts.RunArgs)),
+	)))
+	need := autoSwapNeed{
+		Family:            targetFamily,
+		ActiveModelFamily: activeFam,
+		Model:             firstString(label, info.Model),
+		Class:             string(info.Class),
+		LockedFamily:      strings.TrimSpace(s.opts.Family) != "",
+	}
 	hint := reactiveFeasibilityHint{class: info.Class, resetIn: resetIn}
-	return a.evaluateReactiveSwapFeasibilityWithHint(ctx, s.settings, sessionEmail, s.opts.Profile, need, s.interactiveTTY, hint, now)
+	dec := a.evaluateReactiveSwapFeasibilityWithHint(ctx, s.settings, sessionEmail, s.opts.Profile, need, s.interactiveTTY, hint, now)
+	if !dec.Feasible {
+		a.traceJournal("guard", "blocked", sessionEmail, "", firstString(dec.Status, "blocked"), 0, 0, map[string]any{
+			"class":         string(info.Class),
+			"family":        need.Family,
+			"active_family": need.ActiveModelFamily,
+			"model":         need.Model,
+			"reason":        dec.Reason,
+		})
+	}
+	return dec
 }
 
 // reactiveSwapFeasible checks whether switching accounts can succeed before the
@@ -428,6 +509,9 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	if accounts == nil || accounts.Len() == 0 {
 		return reactiveSwapDecision{Status: "no_candidate", Reason: "no eligible backup account available"}
 	}
+	if need.Class == "" && hint.class != "" {
+		need.Class = string(hint.class)
+	}
 	if cfg.HaltOnTosViolation {
 		for _, email := range accounts.Order {
 			if accountIsSuspended(accounts.ByEmail[email]) {
@@ -446,12 +530,14 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	if diskActive != "" && sessionEmail != "" && strings.EqualFold(diskActive, sessionEmail) {
 		_, manualSavedSession = accounts.Get(diskActive)
 	}
-	if sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) {
-		if a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, now) {
+	diskHijacked := !manualSavedSession && isDiskTokenHijacked(accounts, state, diskToken, diskActive)
+	if res, handled := a.resolveManualOrDiskAdoption(ctx, settings, accounts, state, sessionEmail, diskActive, profileName, need, now); handled {
+		if res.Swapped {
 			return reactiveSwapDecision{Feasible: true}
 		}
+		return reactiveSwapDecision{Status: res.Status, Reason: res.Reason}
 	}
-	if !manualSavedSession {
+	if !manualSavedSession && !isManualSwitchActiveOnDisk(state, diskActive) {
 		if lastEmail := normalizeEmail(state.LastSwapEmail); lastEmail != "" && !strings.EqualFold(lastEmail, sessionEmail) && !strings.EqualFold(diskActive, lastEmail) {
 			if a.isAdoptableAccountForSession(ctx, settings, accounts, lastEmail, sessionEmail, profileName, need, false, now) {
 				return reactiveSwapDecision{Feasible: true}
@@ -459,7 +545,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 		}
 	}
 
-	skipDwell := isDiskAccountUnsavedOrHijacked(accounts, state, diskToken, diskActive, sessionEmail)
+	skipDwell := !manualSavedSession && isDiskAccountUnsavedOrHijacked(accounts, state, diskToken, diskActive, sessionEmail)
 	activeEmail := firstString(sessionEmail, diskActive)
 	excludeEmail := ""
 	triggeredOnActive := true
@@ -473,6 +559,13 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 		triggeredOnActive = false
 	}
 	triggerEmail := firstString(excludeEmail, activeEmail)
+	// A same-account model switch reuses the disk token, so only admit it
+	// while the session account still owns the disk (recovery re-checks this).
+	if triggeredOnActive && oneOf(need.Class, "", string(agyErrClassQuota), string(agyErrClassRateLimit), string(agyErrClassProactive), string(agyErrClassModelUnavailable)) {
+		if a.sameAccountCrossPoolFeasible(ctx, settings, accounts, triggerEmail, need, interactiveTTY, nil, now) {
+			return reactiveSwapDecision{Feasible: true}
+		}
+	}
 
 	gateOutcome, stopped, trip := autoSwapGateCheckWithOptions(cfg, accounts, state, triggerEmail, need.Family, triggeredOnActive, skipDwell, now)
 	if trip != "" {
@@ -480,14 +573,15 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	}
 	checkNow := now
 	if stopped {
-		if !oneOf(gateOutcome.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded") ||
+		if gateOutcome.Status == "dwell_wait" ||
+			!oneOf(gateOutcome.Status, "hourly_budget_exceeded", "daily_budget_exceeded") ||
 			gateOutcome.WaitSeconds <= 0 || gateOutcome.WaitSeconds > maxWait {
 			return reactiveSwapDecision{Status: gateOutcome.Status, Reason: gateOutcome.Reason}
 		}
 		checkNow = now.Add(time.Duration(gateOutcome.WaitSeconds) * time.Second)
 	}
 
-	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, excludeEmail, profileName, need, checkNow)
+	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, excludeEmail, profileName, need, checkNow)
 	if triggerAcc, ok := accounts.Get(triggerEmail); ok && triggerAcc != nil {
 		pool.activeTierRank = accountTierRank(triggerAcc)
 	}
@@ -505,6 +599,11 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 		return dec
 	} else if bReason != "" {
 		breakerReason = bReason
+	}
+	if (!stopped || (oneOf(gateOutcome.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded") && gateOutcome.WaitSeconds <= maxWait)) && !diskHijacked && need.allowsLowWaterFallback() &&
+		sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
+		a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, adoptFloorLowWater, checkNow) {
+		return reactiveSwapDecision{Feasible: true}
 	}
 	if waitSec := cooldownWaitSecondsForMax(pool.shortestCooldown, maxWait); waitSec > 0 && waitSec <= maxWait {
 		if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, "", errClass, checkNow); !tripped {
@@ -538,7 +637,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
 			return reactiveSwapDecision{Feasible: true}
 		}
-		if !manualSavedSession {
+		if !manualSavedSession && !isManualSwitchActiveOnDisk(state, diskActive) {
 			if lastEmail := normalizeEmail(state.LastSwapEmail); lastEmail != "" &&
 				!strings.EqualFold(lastEmail, sessionEmail) && !strings.EqualFold(diskActive, lastEmail) &&
 				a.isAdoptableAccountForSession(ctx, settings, accounts, lastEmail, sessionEmail, profileName, need, true, now) {
@@ -590,6 +689,25 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 	now, checkNow time.Time,
 ) (reactiveSwapDecision, bool, string) {
 	breakerReason := ""
+	allowLowWater := need.allowsLowWaterFallback()
+	var lowWater []autoSwapCandidate
+	recordLowWater := func(cand autoSwapCandidate, modelOK bool, pct float64, known bool) {
+		if !allowLowWater || !known || pct <= float64(cfg.SwitchOutPct) {
+			return
+		}
+		if strictModel && !modelOK {
+			return
+		}
+		lowWater = append(lowWater, autoSwapCandidate{
+			email:     cand.email,
+			tierRank:  cand.tierRank,
+			tierScore: cand.tierScore,
+			modelOK:   modelOK,
+			pct:       pct,
+			known:     known,
+			orderIdx:  cand.orderIdx,
+		})
+	}
 	for _, cand := range pool.candidates {
 		acc := accounts.ByEmail[cand.email]
 		needsCatalog := checkModel && !modelCatalogFresh(acc, now)
@@ -598,7 +716,34 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 			if strings.TrimSpace(need.Family) == "" {
 				pct, known = bestSharedPoolRemainingPctAt(acc, need.Family, checkNow)
 			}
-			if known && pct >= float64(cfg.SwitchInPct) {
+			if known && accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
+				if pct >= float64(cfg.SwitchInPct) {
+					if !strictModel || cand.modelOK {
+						if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
+							if breakerReason == "" {
+								breakerReason = reason
+							}
+							continue
+						}
+						return reactiveSwapDecision{Feasible: true}, true, ""
+					}
+					pool.unknownCount++
+					pool.addFallback(modelMismatchCandidateForAt(cand.email, acc, need.Family, cand.modelMatch, 0, checkNow))
+				} else {
+					recordLowWater(cand, cand.modelOK, pct, known)
+				}
+			}
+			continue
+		}
+		if a.quota == nil {
+			pct, known := cand.pct, cand.known
+			if strings.TrimSpace(need.Family) == "" {
+				pct, known = bestSharedPoolRemainingPctAt(acc, need.Family, checkNow)
+			}
+			if !known || !accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
+				continue
+			}
+			if pct >= float64(cfg.SwitchInPct) {
 				if !strictModel || cand.modelOK {
 					if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
 						if breakerReason == "" {
@@ -610,28 +755,9 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 				}
 				pool.unknownCount++
 				pool.addFallback(modelMismatchCandidateForAt(cand.email, acc, need.Family, cand.modelMatch, 0, checkNow))
+			} else {
+				recordLowWater(cand, cand.modelOK, pct, known)
 			}
-			continue
-		}
-		if a.quota == nil {
-			pct, known := cand.pct, cand.known
-			if strings.TrimSpace(need.Family) == "" {
-				pct, known = bestSharedPoolRemainingPctAt(acc, need.Family, checkNow)
-			}
-			if known && pct < float64(cfg.SwitchInPct) {
-				continue
-			}
-			if !strictModel || cand.modelOK {
-				if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
-					if breakerReason == "" {
-						breakerReason = reason
-					}
-					continue
-				}
-				return reactiveSwapDecision{Feasible: true}, true, ""
-			}
-			pool.unknownCount++
-			pool.addFallback(modelMismatchCandidateForAt(cand.email, acc, need.Family, cand.modelMatch, 0, checkNow))
 			continue
 		}
 		refreshed, failure := a.refreshReactiveCandidateInBatch(ctx, batch, accounts, cand.email, checkModel, staleWindow, now)
@@ -641,10 +767,9 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 		acc = refreshed
 		if cfg.HaltOnTosViolation && accountIsSuspended(acc) {
 			reason := "suspended account detected: " + cand.email
-			a.tripAutoSwapCircuitLocked(now, reason)
 			return reactiveSwapDecision{Status: "circuit_open", Reason: reason}, true, ""
 		}
-		if failure != "" || acc == nil || accountIsSuspended(acc) {
+		if failure != "" || acc == nil || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 			continue
 		}
 		if _, ineligible := accountEligibility(acc); ineligible {
@@ -654,24 +779,46 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 			(cfg.TierPolicy == "same-tier-only" && pool.activeTierRank >= 0 && accountTierRank(acc) != pool.activeTierRank) {
 			continue
 		}
+		modelOK := cand.modelOK
 		if checkModel {
 			match := accountModelMatch(acc, need.Model)
 			if match == modelMatchDisabled || match == modelMatchAbsent {
 				pool.modelSkipped++
-				pool.recordFallbackIfReady(cand.email, acc, cfg, need.Family, match, checkNow)
+				pool.recordFallbackIfReady(cand.email, acc, cfg, need, match, checkNow)
 				continue
 			}
 			if strictModel && match != modelMatchAvailable {
 				pool.unknownCount++
-				pool.recordFallbackIfReady(cand.email, acc, cfg, need.Family, match, checkNow)
+				pool.recordFallbackIfReady(cand.email, acc, cfg, need, match, checkNow)
 				continue
 			}
+			modelOK = match == modelMatchAvailable
+		}
+		if !accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
+			continue
 		}
 		if wait, hasWait := accountCooldown(acc, checkNow, need.Family); hasWait && wait > 0 {
 			recordShortestCooldown(&pool.shortestCooldown, wait)
 			continue
 		}
-		if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) {
+		pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow)
+		if !known {
+			continue
+		}
+		if pct >= float64(cfg.SwitchInPct) {
+			if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
+				if breakerReason == "" {
+					breakerReason = reason
+				}
+				continue
+			}
+			return reactiveSwapDecision{Feasible: true}, true, ""
+		}
+		recordLowWater(cand, modelOK, pct, known)
+	}
+	if allowLowWater && len(lowWater) > 0 {
+		sortLowWaterCandidates(lowWater, checkModel)
+		for _, cand := range lowWater {
 			if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
 				if breakerReason == "" {
 					breakerReason = reason
@@ -705,7 +852,7 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 		}
 		age, hasSnap := quotaAge(acc, now)
 		if hasSnap && age <= staleWindow {
-			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) {
+			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
 				if wait, hasWait := accountCooldown(acc, checkNow, need.Family); !hasWait || wait <= 0 {
 					if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
 						if breakerReason == "" {
@@ -719,7 +866,7 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 			continue
 		}
 		if a.quota == nil {
-			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) {
+			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
 				if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
 					if breakerReason == "" {
 						breakerReason = reason
@@ -736,7 +883,6 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 		}
 		if cfg.HaltOnTosViolation && accountIsSuspended(refreshed) {
 			reason := "suspended account detected: " + cand.email
-			a.tripAutoSwapCircuitLocked(now, reason)
 			return reactiveSwapDecision{Status: "circuit_open", Reason: reason}, ""
 		}
 		if failure != "" || refreshed == nil || accountIsSuspended(refreshed) {
@@ -750,6 +896,9 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 			continue
 		}
 		if wait, hasWait := accountCooldown(refreshed, checkNow, need.Family); hasWait && wait > 0 {
+			continue
+		}
+		if !accountHasDualFamilyHeadroom(refreshed, cfg, need, checkNow) {
 			continue
 		}
 		if pct, known := bestSharedPoolRemainingPctAt(refreshed, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) {
@@ -781,7 +930,12 @@ func admitReactiveRecoveryWithNotifier(
 	if now.IsZero() {
 		now = time.Now()
 	}
-	key := reactiveGuardKey{class: info.Class, family: family, model: firstString(label, info.Model)}
+	key := reactiveGuardKey{
+		class:        info.Class,
+		family:       family,
+		activeFamily: strings.ToLower(strings.TrimSpace(info.ActiveModelFamily)),
+		model:        firstString(label, info.Model),
+	}
 	if guardCache.isBlocked(key, now) {
 		return false
 	}
@@ -795,5 +949,6 @@ func admitReactiveRecoveryWithNotifier(
 		return false
 	}
 	trig.clearBlocked()
+	notifier.clear()
 	return true
 }

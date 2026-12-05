@@ -760,7 +760,7 @@ func collectLedgerGitParts(cwd, baseGitHead string) []string {
 	runGit := func(args ...string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		out, cmdErr := exec.CommandContext(ctx, gitBin, append([]string{"-C", cwd}, args...)...).Output()
+		out, cmdErr := exec.CommandContext(ctx, gitBin, append([]string{"--no-optional-locks", "-C", cwd}, args...)...).Output()
 		if cmdErr != nil {
 			return ""
 		}

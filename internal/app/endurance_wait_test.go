@@ -75,11 +75,11 @@ func TestSettingsEnduranceDefaultsAndNonBypassableFloors(t *testing.T) {
 	if !def.AutoSwap.BootGateEnabledOrDefault() {
 		t.Fatal("default BootGateEnabledOrDefault() = false, want true")
 	}
-	if def.AutoSwap.BootGateMinGapMs != 2000 {
-		t.Fatalf("default BootGateMinGapMs = %d, want 2000", def.AutoSwap.BootGateMinGapMs)
+	if def.AutoSwap.BootGateMinGapMs != 1000 {
+		t.Fatalf("default BootGateMinGapMs = %d, want 1000", def.AutoSwap.BootGateMinGapMs)
 	}
-	if def.AutoSwap.BootGateHoldCapMs != 8000 {
-		t.Fatalf("default BootGateHoldCapMs = %d, want 8000", def.AutoSwap.BootGateHoldCapMs)
+	if def.AutoSwap.BootGateHoldCapMs != 3000 {
+		t.Fatalf("default BootGateHoldCapMs = %d, want 3000", def.AutoSwap.BootGateHoldCapMs)
 	}
 	if def.AutoSwap.SwarmDrainDeadlineSeconds != 120 {
 		t.Fatalf("default SwarmDrainDeadlineSeconds = %d, want 120", def.AutoSwap.SwarmDrainDeadlineSeconds)
@@ -520,8 +520,9 @@ func TestAutoSwapReauthRequiredExcludedAndRapid429NoSilentBypass(t *testing.T) {
 		_ = os.Remove(a.paths.OAuthToken)
 
 		res := a.resolveOrAttemptAutoSwap(ctx, "acct-b@example.invalid", "", "gemini", now.Add(15*time.Second))
-		if res.Status != "circuit_open" || !a.loadAutoSwapState().CircuitOpen {
-			t.Fatalf("missing disk token must NOT bypass rapidPostSwap429Window, got res=%+v state=%+v", res, a.loadAutoSwapState())
+		st := a.loadAutoSwapState()
+		if st.CircuitOpen || st.AccountCooldowns["acct-b@example.invalid"] == "" {
+			t.Fatalf("missing disk token must apply per-account rapidPostSwap429Window cooldown without tripping global circuit, got res=%+v state=%+v", res, st)
 		}
 	})
 
@@ -548,8 +549,9 @@ func TestAutoSwapReauthRequiredExcludedAndRapid429NoSilentBypass(t *testing.T) {
 		})
 
 		res := a.resolveOrAttemptAutoSwap(ctx, "deleted@example.invalid", "", "gemini", now.Add(15*time.Second))
-		if res.Status != "circuit_open" || !a.loadAutoSwapState().CircuitOpen {
-			t.Fatalf("skipDwell/diskActive drift on LastSwapEmail must NOT bypass rapidPostSwap429Window, got res=%+v state=%+v", res, a.loadAutoSwapState())
+		st := a.loadAutoSwapState()
+		if st.CircuitOpen || st.AccountCooldowns["deleted@example.invalid"] == "" {
+			t.Fatalf("skipDwell/diskActive drift on LastSwapEmail must apply per-account rapidPostSwap429Window cooldown without tripping global circuit, got res=%+v state=%+v", res, st)
 		}
 	})
 }
@@ -591,9 +593,16 @@ func TestAutoSwapPingPongCascadeAndZeroProgressBreakers(t *testing.T) {
 		}
 	})
 
-	t.Run("3 distinct account failures within 10m trips cascade breaker", func(t *testing.T) {
+	t.Run("3 distinct non-quota account failures within 10m trips cascade breaker, quota excluded", func(t *testing.T) {
+		var stQuota AutoSwapState
+		_, _ = stQuota.recordSwapTransitionAndCheckPingPong("a@example.invalid", "b@example.invalid", "quota", 300, now)
+		_, _ = stQuota.recordSwapTransitionAndCheckPingPong("b@example.invalid", "c@example.invalid", "quota", 300, now.Add(3*time.Minute))
+		if reason, tripped := stQuota.recordSwapTransitionAndCheckPingPong("c@example.invalid", "d@example.invalid", "quota", 300, now.Add(6*time.Minute)); tripped {
+			t.Fatalf("normal quota exhaustion must not trip cascade breaker: %q", reason)
+		}
+
 		var st AutoSwapState
-		if _, tripped := st.recordSwapTransitionAndCheckPingPong("a@example.invalid", "b@example.invalid", "quota", 300, now); tripped {
+		if _, tripped := st.recordSwapTransitionAndCheckPingPong("a@example.invalid", "b@example.invalid", "permission", 300, now); tripped {
 			t.Fatal("1st failure must not trip")
 		}
 		if _, tripped := st.recordSwapTransitionAndCheckPingPong("b@example.invalid", "c@example.invalid", "rate_limit", 300, now.Add(3*time.Minute)); tripped {

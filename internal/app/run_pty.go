@@ -487,18 +487,28 @@ func (a *Application) maybeTriggerPTYQuotaBanner(
 		return false
 	}
 	info, _, ok := bridge.scanQuotaBanner()
-	if !ok {
+	if !ok || !info.Class.canSwap() {
 		return false
 	}
 	curLabel, curFamily := model.get()
 	effFamily := firstString(info.Family, curFamily)
 	effLabel := triggerModelLabelForFamily(curLabel, curFamily, info.Family)
+	if activeFam := strings.ToLower(strings.TrimSpace(firstString(curFamily, modelFamily(curLabel)))); activeFam != "" {
+		info.ActiveModelFamily = activeFam
+	}
 	if !admitReactiveRecoveryWithNotifier(ctx, guardCache, notifier, assess, trig, info, effLabel, effFamily, now) {
 		return false
 	}
 	if !trig.set(info, effLabel, effFamily) {
 		return false
 	}
+	a.traceJournal("trigger", "fired", l.SessionEmail, "", string(info.Class), 0, 0, map[string]any{
+		"source":        "pty_banner",
+		"family":        effFamily,
+		"active_family": info.ActiveModelFamily,
+		"model":         firstString(effLabel, info.Model),
+		"reset_in":      info.ResetIn.String(),
+	})
 	offset := logFileSize(l.SessionLogPath)
 	hasSwarm := opts.HasSwarm || (opts.SwarmTracker != nil && opts.SwarmTracker.PausedWorkers() > 0)
 	if !hasSwarm && l.SessionLogPath != "" {
@@ -531,10 +541,7 @@ func (a *Application) watchPTYQuotaBanners(
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 	guardCache := newReactiveGuardCache()
-	if errOut == nil {
-		errOut = a.Err
-	}
-	notifier := newReactiveBlockedNotifier(errOut, a.color, true)
+	notifier := opts.liveNotifier()
 	for {
 		select {
 		case <-stop:
@@ -565,6 +572,11 @@ func (a *Application) startManagedWatchersWithOpts(
 	errOut io.Writer,
 	watchQuota, interactiveTTY, onPTY bool,
 ) (logStop chan struct{}, logDone <-chan struct{}, monitorDone <-chan struct{}) {
+	// One live notifier per launch: the log watcher and the PTY banner watcher
+	// see the same block, and neither may write into agy's terminal.
+	if opts.Notifier == nil {
+		opts.Notifier = newLiveBlockedNotifier(opts.OnBlockedChange)
+	}
 	if watchQuota && interactiveTTY {
 		logStop = make(chan struct{})
 		done := make(chan struct{})
@@ -578,7 +590,7 @@ func (a *Application) startManagedWatchersWithOpts(
 				a.watchChildLogFileWithOpts(ctx, logStop, cmd, handle, l.SessionLogPath, l.InitialLogOffset, l.LaunchTime, l.SessionEmail, model, trig, errOut, assess, watchOpts)
 				return
 			}
-			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, errOut, assess)
+			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, opts.Notifier, assess)
 		}()
 	}
 	if onPTY && logStop != nil {

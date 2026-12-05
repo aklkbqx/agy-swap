@@ -85,7 +85,9 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 	nameLeft := p.White + p.Bold + view.name + p.Reset + "  " + p.Gray + view.email + p.Reset
 	relayRight := muted + tuiT(lang, "relay_standby") + p.Reset
 	circuitOpen := false
-	if a.store != nil {
+	if state != nil && !state.circuitOpenCheckedAt.IsZero() {
+		circuitOpen = state.circuitOpen
+	} else if a.store != nil {
 		circuitOpen = a.loadAutoSwapState().CircuitOpen
 	}
 	if circuitOpen {

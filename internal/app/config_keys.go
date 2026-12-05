@@ -148,6 +148,7 @@ var configSetters = map[string]configSetter{
 	"auto_swap.handoff_max_bytes":            intSetting(4096, 65536, func(s *AppSettings) *int { return &s.AutoSwap.HandoffMaxBytes }),
 	"auto_swap.max_wait_seconds":             intSetting(minMaxWaitSeconds, maxMaxWaitSeconds, func(s *AppSettings) *int { return &s.AutoSwap.MaxWaitSeconds }),
 	"auto_swap.model_policy":                 enumSetting("auto_swap.model_policy must be ask, same-model-only, or allow-fallback", false, []string{"ask", "same-model-only", "allow-fallback"}, func(s *AppSettings) *string { return &s.AutoSwap.ModelPolicy }),
+	"auto_swap.same_account_model_policy":    enumSetting("auto_swap.same_account_model_policy must be ask, auto, or off", false, []string{"ask", "auto", "off"}, func(s *AppSettings) *string { return &s.AutoSwap.SameAccountModelPolicy }),
 	"auto_swap.model_prompt_timeout_seconds": intSetting(10, 600, func(s *AppSettings) *int { return &s.AutoSwap.ModelPromptTimeoutSeconds }),
 	"auto_swap.boot_gate_enabled":            boolPtrSetting(func(s *AppSettings) **bool { return &s.AutoSwap.BootGateEnabled }),
 	"auto_swap.boot_gate_min_gap_ms":         intSetting(minBootGateMinGapMs, maxBootGateMinGapMs, func(s *AppSettings) *int { return &s.AutoSwap.BootGateMinGapMs }),

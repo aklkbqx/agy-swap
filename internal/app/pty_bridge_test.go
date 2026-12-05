@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -577,6 +578,47 @@ func TestScreenTrackerStructuredQuotaBannerFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("short capacity reset banner (<=5m) stays rate_limit and is not misclassified as quota", func(t *testing.T) {
+		s := &screenTracker{}
+		_, _ = s.Write([]byte("⚠ You have exhausted your capacity on this model. Your quota will reset after 0m42s.\nError ID: abcdef12-3456-7890-abcd-ef1234567890\n"))
+		info, _, ok := s.scanQuotaBanner()
+		if !ok {
+			t.Fatal("expected structured short capacity banner to match scanQuotaBanner")
+		}
+		if info.Class != agyErrClassRateLimit {
+			t.Fatalf("short capacity banner classified as %+v, want rate_limit (non-swappable)", info)
+		}
+		if info.Class.canSwap() {
+			t.Fatalf("short capacity banner must not be swappable: %+v", info)
+		}
+	})
+
+	t.Run(">7d reset duration banner (7d 1h / 14d) classifies as quota and swappable", func(t *testing.T) {
+		for _, tc := range []struct {
+			banner string
+			want   time.Duration
+		}{
+			{
+				banner: "⚠ RESOURCE_EXHAUSTED. Resets in 7d 1h.\nError ID: abcdef12-3456-7890-abcd-ef1234567891\n",
+				want:   (7*24 + 1) * time.Hour,
+			},
+			{
+				banner: "⚠ RESOURCE_EXHAUSTED. Resets in 14d.\nError ID: abcdef12-3456-7890-abcd-ef1234567892\n",
+				want:   14 * 24 * time.Hour,
+			},
+		} {
+			s := &screenTracker{}
+			_, _ = s.Write([]byte(tc.banner))
+			info, _, ok := s.scanQuotaBanner()
+			if !ok {
+				t.Fatalf("expected >7d banner to match: %q", tc.banner)
+			}
+			if info.Class != agyErrClassQuota || !info.Class.canSwap() || info.ResetIn != tc.want {
+				t.Fatalf("banner %q -> %+v, want quota swappable ResetIn=%v", tc.banner, info, tc.want)
+			}
+		}
+	})
+
 	t.Run("structured third-party quota banner with Error ID only still triggers", func(t *testing.T) {
 		s := &screenTracker{}
 		_, _ = s.Write([]byte("\x1b[33m⚠ Third-party quota reached. Please switch to Gemini models.\x1b[0m\nError ID: abcdef12-3456-7890-abcd-ef1234567890\n"))
@@ -606,4 +648,49 @@ func TestScreenTrackerStructuredQuotaBannerFallback(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestMaybeTriggerPTYQuotaBannerActiveModelFamilyAndGuards(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC()
+	b := &ptyBridge{
+		screen: &screenTracker{now: func() time.Time { return now }},
+	}
+	model := &sessionModel{}
+	model.set("Gemini 4 Neon", "gemini")
+	guardCache := newReactiveGuardCache()
+	stop := make(chan struct{})
+	close(stop)
+
+	var assessCalls atomic.Int32
+	var gotInfo agyErrorInfo
+	assess := func(_ context.Context, info agyErrorInfo, _, _ string) reactiveSwapDecision {
+		assessCalls.Add(1)
+		gotInfo = info
+		return reactiveSwapDecision{Feasible: true}
+	}
+
+	// Short 42s capacity banner must NOT call assess or trigger recovery.
+	trigShort := &childTrigger{}
+	_, _ = b.screen.Write([]byte("⚠ You have exhausted your capacity on this model. Your quota will reset after 0m42s.\nError ID: abc11111-1111-1111-1111-111111111111\n"))
+	if a.maybeTriggerPTYQuotaBanner(context.Background(), stop, nil, nil, b, model, trigShort, guardCache, nil, assess, managedLaunch{}, managedRunOpts{}, now) {
+		t.Fatal("short 42s capacity banner must not trigger PTY recovery")
+	}
+	if assessCalls.Load() != 0 || trigShort.snapshot().Class != agyErrClassNone {
+		t.Fatalf("short capacity banner triggered assess=%d trig=%+v", assessCalls.Load(), trigShort.snapshot())
+	}
+
+	// Cross-family third-party quota banner while Gemini 4 Neon is active must propagate ActiveModelFamily="gemini".
+	trigCross := &childTrigger{}
+	_, _ = b.screen.Write([]byte("⚠ Third-party quota reached. Please switch to Gemini models.\nError ID: abc22222-2222-2222-2222-222222222222\n"))
+	if !a.maybeTriggerPTYQuotaBanner(context.Background(), stop, nil, nil, b, model, trigCross, guardCache, nil, assess, managedLaunch{}, managedRunOpts{}, now.Add(time.Minute)) {
+		t.Fatal("expected third-party quota banner to trigger PTY recovery")
+	}
+	if gotInfo.ActiveModelFamily != "gemini" || gotInfo.Family != "claude" {
+		t.Fatalf("assess received info=%+v, want ActiveModelFamily=gemini Family=claude", gotInfo)
+	}
+	snap := trigCross.snapshot()
+	if snap.Class != agyErrClassQuota || snap.Family != "claude" || snap.ActiveModelFamily != "gemini" {
+		t.Fatalf("trigger outcome = %+v, want quota/claude ActiveModelFamily=gemini", snap)
+	}
 }

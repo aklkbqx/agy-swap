@@ -99,7 +99,7 @@ func TestAutoSwapLastSwapAtReflectsPostSwapCompletion(t *testing.T) {
 
 func TestAutoSwapCLIStatusIncludesSessionsAndLatestHandoff(t *testing.T) {
 	a, out, errOut := newPhaseTestApp(t)
-	handoffDir := filepath.Join(a.paths.Home, ".gemini", "agy-swap", "handoffs")
+	handoffDir := filepath.Join(a.paths.Home, ".gemini", "handoffs")
 	if err := os.MkdirAll(handoffDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -248,8 +248,9 @@ func TestAutoSwapDifferentFamilyWithinRapidWindowDoesNotTripCircuit(t *testing.T
 	}
 
 	resSame := a.resolveOrAttemptAutoSwap(context.Background(), "acct-b@example.invalid", "", "gemini", baseNow.Add(15*time.Second))
-	if resSame.Status != "circuit_open" || !a.loadAutoSwapState().CircuitOpen {
-		t.Fatalf("same-family 429 within rapid window must still trip circuit breaker: res=%+v state=%+v", resSame, a.loadAutoSwapState())
+	stSame := a.loadAutoSwapState()
+	if stSame.CircuitOpen || stSame.AccountCooldowns["acct-b@example.invalid"] == "" {
+		t.Fatalf("same-family 429 within rapid window must apply per-account cooldown without tripping global circuit: res=%+v state=%+v", resSame, stSame)
 	}
 }
 

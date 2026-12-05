@@ -1074,7 +1074,7 @@ func TestProactiveSwitchOutDirectSwapRecoveryPromptAndUI(t *testing.T) {
 	if strings.Contains(joined, "after compacting") {
 		t.Fatalf("relaunch prompt must not claim compaction when /compact was skipped: %q", joined)
 	}
-	if !strings.Contains(joined, "Session moved to another account proactively on low quota.") {
+	if !strings.Contains(joined, proactiveLowQuotaPromptLead) {
 		t.Fatalf("relaunch prompt missing proactive low-quota lead: %q", joined)
 	}
 	uiText := uiBuf.String()

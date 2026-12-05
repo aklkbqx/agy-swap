@@ -432,6 +432,9 @@ func (a *Application) statuslineFromInput(value any) string {
 		}
 		parts = append(parts, "reset "+reset)
 	}
+	if seg := a.supervisorBlockedSegment(time.Now().UTC()); seg != "" {
+		parts = append(parts, seg)
+	}
 	if len(parts) == 1 {
 		parts = append(parts, "ready")
 	}

@@ -286,7 +286,7 @@ func (c *ExecHCClient) Send(ctx context.Context, addr, text string) error {
 	if err != nil {
 		return err
 	}
-	_, stderr, code, runErr := c.runner.Run(ctx, bin, "send", addr, text)
+	_, stderr, code, runErr := c.runner.Run(ctx, bin, "send", addr, "--", text)
 	if runErr != nil || code != 0 {
 		return fmt.Errorf("hc send failed (exit %d): %s", code, strings.TrimSpace(string(stderr)))
 	}

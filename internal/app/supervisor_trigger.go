@@ -6,15 +6,6 @@ import (
 	"time"
 )
 
-// Executor lines that mean the turn ended in failure. Without one of these a
-// transient or unknown error is a retry the agent runs by itself.
-var agyTurnEndedMarkers = []string{
-	"agent executor error:",
-	"failed to construct executor",
-	"generating and executing:",
-	"pre-invocation hook:",
-}
-
 // supervisorTriggerForLine decides whether one line of the agy log file should
 // stop the session for recovery. ended is false when the agent keeps retrying
 // on its own; such lines only count once they repeat (retriedErrorGate).
@@ -36,17 +27,47 @@ func supervisorTriggerForOutput(line string) (agyErrorInfo, bool) {
 	return supervisorTrigger(line, true)
 }
 
-func supervisorTrigger(line string, authReady bool) (agyErrorInfo, bool) {
-	info := classifyAgyErrorLine(line)
-	if info.Class == agyErrClassNone || !info.Class.canSwap() {
-		return agyErrorInfo{}, false
+func isTurnErrorClass(info agyErrorInfo, authReady bool) bool {
+	if info.Class == agyErrClassNone || info.Class == agyErrClassBadRequest {
+		return false
 	}
 	if info.Class == agyErrClassAuth && !authReady {
+		return false
+	}
+	return true
+}
+
+func isRealAgyTurnErrorLine(line string, authReady bool) bool {
+	if !isRealAgyLogErrorLine(line) {
+		return false
+	}
+	return isTurnErrorClass(classifyAgyErrorLine(line), authReady)
+}
+
+func isRealAgyTurnErrorOutput(line string) bool {
+	if strings.Contains(line, "llm_monitor.go") || strings.Contains(line, "runner.go") {
+		return false
+	}
+	return isTurnErrorClass(classifyAgyErrorLine(line), true)
+}
+
+func supervisorTrigger(line string, authReady bool) (agyErrorInfo, bool) {
+	if strings.Contains(strings.ToLower(line), "pre-invocation hook:") {
+		return agyErrorInfo{}, false
+	}
+	info := classifyAgyErrorLine(line)
+	if !isTurnErrorClass(info, authReady) {
 		return agyErrorInfo{}, false
 	}
 	switch info.Class {
-	case agyErrClassTransient, agyErrClassUnknown:
-		return info, containsAny(strings.ToLower(line), agyTurnEndedMarkers)
+	case agyErrClassTOS, agyErrClassVerify:
+		return agyErrorInfo{}, false
+	case agyErrClassRateLimit, agyErrClassTransient, agyErrClassUnknown:
+		// Retried errors route through retriedErrorGate before triggering recovery (rate_limit promotes to quota after 3 hits).
+		return info, false
+	}
+	if !info.Class.canSwap() {
+		return agyErrorInfo{}, false
 	}
 	return info, true
 }
@@ -116,8 +137,9 @@ const (
 // retriedErrorLimit of them land within retriedErrorWindow: the agent is stuck
 // retrying and the supervisor should step in.
 type retriedErrorGate struct {
-	mu   sync.Mutex
-	hits []time.Time
+	mu            sync.Mutex
+	hits          []time.Time
+	rateLimitHits []time.Time
 }
 
 func newRetriedErrorGate() *retriedErrorGate { return &retriedErrorGate{} }
@@ -125,14 +147,24 @@ func newRetriedErrorGate() *retriedErrorGate { return &retriedErrorGate{} }
 func (g *retriedErrorGate) admit(now time.Time) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	kept := g.hits[:0]
-	for _, at := range g.hits {
+	return admitRetriedHit(&g.hits, now)
+}
+
+func (g *retriedErrorGate) admitRateLimit(now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return admitRetriedHit(&g.rateLimitHits, now)
+}
+
+func admitRetriedHit(hits *[]time.Time, now time.Time) bool {
+	kept := (*hits)[:0]
+	for _, at := range *hits {
 		if now.Sub(at) < retriedErrorWindow {
 			kept = append(kept, at)
 		}
 	}
 	kept = append(kept, now)
-	g.hits = kept
+	*hits = kept
 	return len(kept) >= retriedErrorLimit
 }
 
@@ -171,11 +203,11 @@ func recoveryGroup(class agyErrorClass) agyErrorClass {
 }
 
 // decideRecovery picks the next step for class given the last recovery.
-// The first failure tries the cheapest fix: retry for upstream and agent
-// errors, a token refresh for auth, a switch for anything tied to the account.
-// The same failure right after a retry or refresh escalates to a switch; right
-// after a switch it halts, since another switch would likely loop. Quota and
-// rate limits keep their own swap guardrails (cooldowns, the switch threshold).
+// Only account-level failures recover: auth tries a token refresh first and
+// escalates to a switch on repeat; model_unavailable, permission,
+// not_provisioned, quota, and proactive switch accounts (halting on immediate
+// repeat for non-quota classes). Non-account classes (transient, unknown,
+// short rate_limit, bad_request) and fail-closed halts return recoveryHalt.
 func decideRecovery(class agyErrorClass, prev recoveryHistory, now time.Time) recoveryStep {
 	if !class.canSwap() {
 		return recoveryHalt
@@ -190,10 +222,7 @@ func decideRecovery(class agyErrorClass, prev recoveryHistory, now time.Time) re
 		}
 		return recoverySwitch
 	}
-	switch class {
-	case agyErrClassTransient, agyErrClassUnknown:
-		return recoveryRetry
-	case agyErrClassAuth:
+	if class == agyErrClassAuth {
 		return recoveryRefresh
 	}
 	return recoverySwitch
@@ -210,7 +239,11 @@ func recoveryHaltReason(class agyErrorClass) string {
 	return strings.ToLower(autoSwapReasonLabel(string(class))) + " again right after the last recovery; stopping auto-swap"
 }
 
-const proactiveLowQuotaPromptLead = "Session moved to another account proactively on low quota."
+const proactiveLowQuotaPromptLead = "Continuing the task cleanly in a fresh session after checkpointing."
+
+// sameAccountModelPromptLead opens the relaunch prompt after the operator
+// switched to another model pool on the same account (no compaction ran).
+const sameAccountModelPromptLead = "Continuing on the same account with a different model after the previous model's quota ran low."
 
 // recoveryPromptLead is the first sentence of the relaunch prompt: what
 // happened to the previous session, so the agent does not guess.
@@ -218,27 +251,27 @@ func recoveryPromptLead(class agyErrorClass, step recoveryStep) string {
 	switch step {
 	case recoveryRetry:
 		if class == agyErrClassUnknown {
-			return "Session restarted on the same account after an agent error."
+			return "Session restarted after an agent error."
 		}
-		return "Session restarted on the same account after an upstream error."
+		return "Session restarted after an upstream error."
 	case recoveryRefresh:
 		return "Session restarted after refreshing an expired sign-in."
 	}
 	switch class {
 	case agyErrClassProactive:
-		return "Session moved to another account after compacting the conversation on low quota."
+		return "Continuing the task cleanly after compacting the conversation."
 	case agyErrClassRateLimit:
-		return "Session auto-swapped after a rate limit."
+		return "Continuing the task cleanly in a fresh session after a rate limit."
 	case agyErrClassAuth:
-		return "Session auto-swapped after the sign-in expired."
+		return "Continuing the task cleanly in a fresh session after re-authentication."
 	case agyErrClassModelUnavailable:
-		return "Session auto-swapped because the previous account could not run the selected model."
+		return "Continuing the task cleanly in a fresh session for the selected model."
 	case agyErrClassPermission:
-		return "Session auto-swapped after the account was denied access."
+		return "Continuing the task cleanly in a fresh session."
 	case agyErrClassNotProvisioned:
-		return "Session auto-swapped because the previous account was not set up for Antigravity yet."
+		return "Continuing the task cleanly in a fresh session."
 	case agyErrClassTransient, agyErrClassUnknown:
-		return "Session auto-swapped after repeated agent errors."
+		return "Continuing the task cleanly in a fresh session after an interrupted run."
 	}
-	return "Session auto-swapped due to quota."
+	return "Continuing the task cleanly in a fresh session."
 }

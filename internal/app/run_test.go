@@ -110,8 +110,8 @@ func TestWatchChildLogFileReevaluatesBlockedTriggerPeriodicallyAndOnDiskChange(t
 		if outcome.ResetIn != 4*time.Hour+44*time.Minute+15*time.Second {
 			t.Fatalf("expected preserved ResetIn=4h44m15s, got %v", outcome.ResetIn)
 		}
-		if !strings.Contains(errBuf.String(), "auto-swap paused (no_candidate)") {
-			t.Fatalf("expected live paused notice on stderr, got %q", errBuf.String())
+		if strings.Contains(errBuf.String(), "auto-swap paused") {
+			t.Fatalf("blocked notice must not be written into the live child terminal, got %q", errBuf.String())
 		}
 	})
 
@@ -174,8 +174,8 @@ func TestWatchChildLogFileReevaluatesBlockedTriggerPeriodicallyAndOnDiskChange(t
 		if outcome.Class != agyErrClassQuota || outcome.Family != "gemini" {
 			t.Fatalf("expected child drained with quota/gemini after disk change, got %+v", outcome)
 		}
-		if !strings.Contains(errBuf.String(), "auto-swap paused (model_mismatch)") {
-			t.Fatalf("expected live paused notice on stderr, got %q", errBuf.String())
+		if strings.Contains(errBuf.String(), "auto-swap paused") {
+			t.Fatalf("blocked notice must not be written into the live child terminal, got %q", errBuf.String())
 		}
 	})
 }

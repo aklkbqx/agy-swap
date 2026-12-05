@@ -123,12 +123,17 @@ func (g *GenericAdapter) Swap(_ context.Context, req SwapRequest) (SwapResult, e
 	if err != nil {
 		return SwapResult{}, err
 	}
+	switched := !req.DryRun
+	reason := "generic_profile_launch_prepared"
+	if req.DryRun {
+		reason = "dry_run"
+	}
 	return SwapResult{
 		Provider:     g.spec.ID,
-		Switched:     true,
+		Switched:     switched,
 		Mode:         "isolated",
 		To:           req.Account,
-		Reason:       "generic_profile_launch_prepared",
+		Reason:       reason,
 		LaunchArgv:   argv,
 		LaunchEnv:    env,
 		BoundaryNote: "declarative provider launches isolated per pane",

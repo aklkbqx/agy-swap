@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -157,7 +158,6 @@ func (q *QuotaService) BackoffUntil(email string) time.Time {
 func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 	norm := normalizeEmail(email)
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if err == nil {
 		had := false
 		if _, ok := q.backoffs[email]; ok {
@@ -174,10 +174,12 @@ func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 				had = true
 			}
 		}
+		q.mu.Unlock()
 		return time.Time{}, had
 	}
 	ra, hasRA := retryAfterDuration(err)
 	if !backsOff(err) && (!hasRA || ra <= 0) {
+		q.mu.Unlock()
 		return time.Time{}, false
 	}
 	if q.backoffs == nil {
@@ -193,10 +195,28 @@ func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 		q.backoffs[key] = state
 	}
 	state.until = state.backoff.failWithRetryAfter(q.clock(), ra, rand.Float64)
+	until := state.until
 	if q.persistedBackoffs != nil && norm != "" {
-		q.persistedBackoffs[norm] = state.until
+		q.persistedBackoffs[norm] = until
 	}
-	return state.until, true
+	var paths Paths
+	if q.store != nil {
+		paths = q.store.paths
+	}
+	q.mu.Unlock()
+	_ = AppendSupervisorJournal(paths, journalEvent{
+		Schema:  journalSchema,
+		At:      isoTime(q.clock().UTC()),
+		Stage:   "quota",
+		Event:   "backoff",
+		Account: email,
+		Outcome: err.Error(),
+		Data: map[string]any{
+			"until":       isoTime(until),
+			"retry_after": ra.String(),
+		},
+	})
+	return until, true
 }
 
 func accountBackoffUntil(account Account) time.Time {
@@ -277,15 +297,7 @@ func (q *QuotaService) persistedBackoffUntil(email string) time.Time {
 	if same {
 		return cached
 	}
-	loaded, _ := q.store.LoadQuotaCache()
-	next := make(map[string]time.Time)
-	if loaded != nil {
-		for em, entry := range loaded.Accounts {
-			if ts, err := parseUTC(strings.TrimSpace(entry.BackoffUntil)); err == nil {
-				next[em] = ts
-			}
-		}
-	}
+	next := q.store.LoadQuotaCacheBackoffs()
 	q.mu.Lock()
 	q.cacheFP = fp
 	q.persistedBackoffs = next
@@ -357,6 +369,10 @@ func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Accou
 			if waited && !forceModels {
 				if snap, ok := q.reloadedFreshSnapshot(account, email); ok {
 					return snap, false, true, nil
+				}
+				if bo := q.persistedBackoffUntil(email); bo.After(q.clock()) {
+					account["backoff_until"] = isoTime(bo.UTC())
+					return nil, false, true, fmt.Errorf("quota backoff active until %s", isoTime(bo.UTC()))
 				}
 			}
 		}

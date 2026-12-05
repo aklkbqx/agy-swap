@@ -30,6 +30,10 @@ smoke() { # IMAGE VERSION
   code=$(curl -s -o /dev/null -w '%{http_code}' "$base/install"); [ "$code" = 200 ] || { echo "/install returned $code, want 200" >&2; return 1; }
   curl -fsS "$base/install" | grep -q "<title>Install agy-swap" || { echo "/install does not serve the install page" >&2; return 1; }
   code=$(curl -s -o /dev/null -w '%{http_code}' "$base/no-such-page"); [ "$code" = 404 ] || { echo "/no-such-page returned $code, want 404" >&2; return 1; }
+  code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$base/media/switch.mp4"); [ "$code" = 206 ] || { echo "/media/switch.mp4 range returned $code, want 206" >&2; return 1; }
+  if curl -fsSI -H 'Accept-Encoding: gzip' "$base/media/switch.mp4" | grep -iq '^content-encoding:'; then
+    echo "/media/switch.mp4 must not be compressed" >&2; return 1
+  fi
   curl -fsS "$base/" | grep -q "\"softwareVersion\": \"v$2\"" || { echo "page does not report v$2" >&2; return 1; }
 }
 

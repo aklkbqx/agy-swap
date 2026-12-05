@@ -401,7 +401,7 @@ func TestOvernightChainedHandoff10SwapsNoStallOrGoalDecay(t *testing.T) {
 	}
 
 	// Verify pruneOldHandoffs pins briefs & staged media referenced by our live chain JSON.
-	handoffDir := filepath.Join(paths.ConfigDir, "handoffs")
+	handoffDir := handoffBaseDir(home)
 	for i := 0; i < maxRetainedHandoffs+5; i++ {
 		if _, _, wErr := writeHandoffBriefWithContext(home, workspace, "# Unrelated brief", "## Body\ncontent"); wErr != nil {
 			t.Fatal(wErr)
@@ -472,7 +472,7 @@ func TestStartAndCollectHandoffBriefSwap1HasGoalAnchorAndNoEmptyMediaLeak(t *tes
 
 	// No empty handoffs/media/<slug>-<ts> directory should be leaked when there
 	// are no uploads, artifacts, or rescued worktree patches.
-	mediaDir := filepath.Join(home, ".gemini", "agy-swap", "handoffs", handoffMediaDirName)
+	mediaDir := filepath.Join(home, ".gemini", "handoffs", handoffMediaDirName)
 	if entries, readErr := os.ReadDir(mediaDir); readErr == nil && len(entries) > 0 {
 		t.Fatalf("expected 0 leaked empty media dirs on non-media swap, found %d", len(entries))
 	}
@@ -769,7 +769,7 @@ func TestCollectHandoffBriefFullCleansUpDiscardedSpeculativeStagingDir(t *testin
 		t.Fatal(err)
 	}
 	// Sleep 2ms via unique dir name so worktree patch staging dir is distinct.
-	patchDir := filepath.Join(home, ".gemini", "agy-swap", "handoffs", handoffMediaDirName, "worktree-patches-keep")
+	patchDir := filepath.Join(home, ".gemini", "handoffs", handoffMediaDirName, "worktree-patches-keep")
 	if err := os.MkdirAll(patchDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -835,7 +835,7 @@ func TestCollectHandoffBriefFullCleansUpDiscardedSpeculativeStagingDir(t *testin
 
 	// Coarse-clock shared staging dir case: prevStaged has <dir>/upload.png and
 	// nextStaged has nested <dir>/patches/w.patch -> <dir> MUST be preserved!
-	sharedDir := filepath.Join(home, ".gemini", "agy-swap", "handoffs", handoffMediaDirName, "shared-coarse-clock")
+	sharedDir := filepath.Join(home, ".gemini", "handoffs", handoffMediaDirName, "shared-coarse-clock")
 	sharedPatchesDir := filepath.Join(sharedDir, "patches")
 	if err := os.MkdirAll(sharedPatchesDir, 0o700); err != nil {
 		t.Fatal(err)

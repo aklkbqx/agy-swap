@@ -2,7 +2,7 @@
 # Install the native agy-swap binary. No Python runtime is required.
 set -euo pipefail
 
-VERSION="${AGY_SWAP_VERSION:-3.0.2}"
+VERSION="${AGY_SWAP_VERSION:-3.0.3}"
 VERSION="${VERSION#v}"
 TARGET_DIR="${AGY_SWAP_TARGET_DIR:-${HOME}/.local/bin}"
 TARGET_FILE="${TARGET_DIR}/agy-swap"
@@ -63,7 +63,7 @@ fi
 if [[ -z "${AGY_SWAP_TARGET_DIR:-}" ]] && command -v agy-swap >/dev/null 2>&1; then
   existing_path="$(command -v agy-swap)"
   existing_dir="$(dirname "$existing_path")"
-  if [[ -w "$existing_dir" || -w "$existing_path" ]]; then
+  if [[ -w "$existing_dir" ]]; then
     TARGET_DIR="$existing_dir"
     TARGET_FILE="$existing_path"
   fi
@@ -133,7 +133,23 @@ download_file() {
 printf "%b●%b Installing %bagy-swap v%s%b for %s/%s...\n" "$BLUE" "$NC" "$BOLD" "$VERSION" "$NC" "$os_name" "$arch_name"
 printf "  %b↓%b Downloading release binary from GitHub...\n" "$BLUE" "$NC"
 
-if ! download_file "${RELEASE_BASE}/checksums.txt" "${tmp_dir}/checksums.txt" || ! download_file "${RELEASE_BASE}/${asset_name}" "${tmp_dir}/${asset_name}"; then
+download_release_pair() {
+  local base="$1"
+  download_file "${base}/checksums.txt" "${tmp_dir}/checksums.txt" && \
+    download_file "${base}/${asset_name}" "${tmp_dir}/${asset_name}"
+}
+
+download_ok=0
+if [[ -n "${AGY_SWAP_RELEASE_MIRROR:-}" && "$RELEASE_BASE" != */v"${VERSION}" ]]; then
+  if download_release_pair "${RELEASE_BASE}/v${VERSION}"; then
+    download_ok=1
+  fi
+fi
+if [[ "$download_ok" -eq 0 ]] && download_release_pair "${RELEASE_BASE}"; then
+  download_ok=1
+fi
+
+if [[ "$download_ok" -eq 0 ]]; then
   printf "\n%bError: Failed to download release asset.%b\n" "$RED" "$NC" >&2
   printf "%bIf you are behind a corporate proxy, VPN, or firewall blocking release-assets.githubusercontent.com:%b\n" "$YELLOW" "$NC" >&2
   printf "  1) Supply your corporate Root CA bundle or a release mirror:\n" >&2

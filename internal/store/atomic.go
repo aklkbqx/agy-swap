@@ -6,12 +6,18 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/config"
 )
 
 // EnsurePrivateDir creates a directory with private permissions (0700 on POSIX).
 func EnsurePrivateDir(path string) error {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		if runtime.GOOS == "windows" || info.Mode().Perm() == 0o700 {
+			return nil
+		}
+	}
 	if err := os.MkdirAll(path, config.PrivateDirMode()); err != nil {
 		return err
 	}
@@ -110,17 +116,52 @@ func SnapshotFiles(paths ...string) (FileSnapshot, error) {
 
 // RestoreFiles writes backed up content back or removes files created after the snapshot.
 func RestoreFiles(snapshot FileSnapshot) bool {
-	ok := true
-	for path, data := range snapshot {
+	if len(snapshot) == 0 {
+		return true
+	}
+	paths := make([]string, 0, len(snapshot))
+	for path := range snapshot {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	prev := make(FileSnapshot, len(paths))
+	for _, path := range paths {
+		if data, err := os.ReadFile(path); err == nil {
+			prev[path] = data
+		} else if errors.Is(err, os.ErrNotExist) {
+			prev[path] = nil
+		}
+	}
+	applied := make([]string, 0, len(paths))
+	for _, path := range paths {
+		data := snapshot[path]
 		if data == nil {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				ok = false
+				restorePathsBestEffort(prev, applied)
+				return false
 			}
+			applied = append(applied, path)
 			continue
 		}
 		if err := AtomicWrite(path, data, 0o600); err != nil {
-			ok = false
+			restorePathsBestEffort(prev, applied)
+			return false
 		}
+		applied = append(applied, path)
 	}
-	return ok
+	return true
+}
+
+func restorePathsBestEffort(snapshot FileSnapshot, paths []string) {
+	for _, path := range paths {
+		data, ok := snapshot[path]
+		if !ok {
+			continue
+		}
+		if data == nil {
+			_ = os.Remove(path)
+			continue
+		}
+		_ = AtomicWrite(path, data, 0o600)
+	}
 }

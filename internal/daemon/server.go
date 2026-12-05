@@ -36,6 +36,7 @@ type ServerConfig struct {
 	HC             HCClient
 	Telemetry      TelemetryProvider
 	AgyAdapter     *providers.AgyAdapter
+	OnTrace        func(stage, event, account, target, outcome string, durationMs int64, data map[string]any)
 }
 
 // Server serves the loopback HTTP+WebSocket API and runs the 24/7 supervisor.
@@ -50,10 +51,18 @@ type Server struct {
 	supervisor *Supervisor
 	hub        *WSHub
 
-	mu       sync.RWMutex
-	listener net.Listener
-	httpSrv  *http.Server
-	lastSnap *Snapshot
+	mu           sync.RWMutex
+	listener     net.Listener
+	httpSrv      *http.Server
+	lastSnap     *Snapshot
+	snapFlightMu sync.Mutex
+	snapFlight   *snapshotCall
+}
+
+type snapshotCall struct {
+	done  chan struct{}
+	snap  Snapshot
+	terms []HCTerminal
 }
 
 // ValidateLoopbackHost enforces strictly loopback binding (127.0.0.1 / ::1 / localhost).
@@ -274,8 +283,12 @@ func (s *Server) runPollLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			snap := s.CollectSnapshot(ctx)
-			s.supervisor.EvaluateOnce(ctx, snap)
+			tickCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			snap, terms := s.collectSnapshotWithTerms(tickCtx)
+			if len(s.supervisor.EvaluateOnceWithTerminals(tickCtx, snap, terms)) > 0 {
+				snap, _ = s.collectSnapshotWithTerms(tickCtx)
+			}
+			cancel()
 			s.hub.Publish(Event{Type: "snapshot", Data: snap})
 		}
 	}
@@ -284,23 +297,58 @@ func (s *Server) runPollLoop(ctx context.Context) {
 // CollectSnapshot gathers normalized state across all providers, merges hc
 // fleet telemetry, syncs external breaker signals, and caches the result.
 func (s *Server) CollectSnapshot(ctx context.Context) Snapshot {
-	provs, warnings := s.cfg.Registry.CollectAll(ctx)
+	snap, _ := s.collectSnapshotWithTerms(ctx)
+	return snap
+}
+
+func (s *Server) collectSnapshotWithTerms(ctx context.Context) (Snapshot, []HCTerminal) {
+	s.snapFlightMu.Lock()
+	if call := s.snapFlight; call != nil {
+		s.snapFlightMu.Unlock()
+		select {
+		case <-call.done:
+			return call.snap, call.terms
+		case <-ctx.Done():
+			s.mu.RLock()
+			last := s.lastSnap
+			s.mu.RUnlock()
+			if last != nil {
+				return *last, nil
+			}
+			return Snapshot{}, nil
+		}
+	}
+	call := &snapshotCall{done: make(chan struct{})}
+	s.snapFlight = call
+	s.snapFlightMu.Unlock()
+
+	defer func() {
+		s.snapFlightMu.Lock()
+		if s.snapFlight == call {
+			s.snapFlight = nil
+		}
+		s.snapFlightMu.Unlock()
+		close(call.done)
+	}()
+
+	// Use context.WithoutCancel so a single cancelled caller does not abort a
+	// shared flight for other waiters, while still respecting caller cancel above.
+	flightCtx := context.WithoutCancel(ctx)
+	provs, warnings := s.cfg.Registry.CollectAll(flightCtx)
 	globalAgyAuto := false
 	for _, p := range provs {
 		if p.ID == "agy" {
 			globalAgyAuto = p.AutoSwapEnabled
 		}
-		if p.BreakerOpen {
-			s.gov.SyncProviderBreaker(p.ID, true, p.BreakerReason)
-		}
+		s.gov.SyncProviderBreaker(p.ID, p.BreakerOpen, p.BreakerReason)
 	}
 
 	var localSessions []FleetSession
 	var memBudget MemoryBudget
 	if s.cfg.Telemetry != nil {
-		localSessions, memBudget = s.cfg.Telemetry.LocalSessions(ctx)
+		localSessions, memBudget = s.cfg.Telemetry.LocalSessions(flightCtx)
 	}
-	fleet := s.supervisor.MergeFleet(ctx, localSessions)
+	fleet, terms := s.supervisor.MergeFleetWithTerms(flightCtx, localSessions)
 	if fleet == nil {
 		fleet = []FleetSession{}
 	}
@@ -328,7 +376,16 @@ func (s *Server) CollectSnapshot(ctx context.Context) Snapshot {
 	snapCopy := snap
 	s.lastSnap = &snapCopy
 	s.mu.Unlock()
-	return snap
+	call.snap = snap
+	call.terms = terms
+	return snap, terms
+}
+
+func (s *Server) traceDaemon(event, account, target, outcome string, durationMs int64, data map[string]any) {
+	if s == nil || s.cfg.OnTrace == nil {
+		return
+	}
+	s.cfg.OnTrace("daemon", event, account, target, outcome, durationMs, data)
 }
 
 func (s *Server) routes() http.Handler {
@@ -408,7 +465,20 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req RefreshRequest
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+		return
+	}
+	req.Provider = strings.TrimSpace(req.Provider)
+	var singleAdapter providers.ProviderAdapter
+	if req.Provider != "" {
+		var ok bool
+		singleAdapter, ok = s.cfg.Registry.Get(req.Provider)
+		if !ok {
+			writeEnvelope(w, http.StatusNotFound, APIEnvelope{OK: false, Error: "provider not found: " + req.Provider})
+			return
+		}
+	}
 	if ok, wait := s.gov.AllowRefresh(req.Provider); !ok {
 		writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
 			OK:    false,
@@ -417,18 +487,30 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Provider != "" {
-		adapter, ok := s.cfg.Registry.Get(req.Provider)
-		if !ok {
-			writeEnvelope(w, http.StatusNotFound, APIEnvelope{OK: false, Error: "provider not found: " + req.Provider})
-			return
-		}
-		if _, err := adapter.Refresh(r.Context()); err != nil {
+		if _, err := singleAdapter.Refresh(r.Context()); err != nil {
 			writeEnvelope(w, http.StatusBadGateway, APIEnvelope{OK: false, Error: err.Error()})
 			return
 		}
 	} else {
-		for _, adapter := range s.cfg.Registry.List() {
-			_, _ = adapter.Refresh(r.Context())
+		adapters := s.cfg.Registry.List()
+		var wg sync.WaitGroup
+		var errMu sync.Mutex
+		var refreshErrs []string
+		for _, adapter := range adapters {
+			wg.Add(1)
+			go func(a providers.ProviderAdapter) {
+				defer wg.Done()
+				if _, err := a.Refresh(r.Context()); err != nil {
+					errMu.Lock()
+					refreshErrs = append(refreshErrs, a.ID()+": "+err.Error())
+					errMu.Unlock()
+				}
+			}(adapter)
+		}
+		wg.Wait()
+		if len(refreshErrs) > 0 {
+			writeEnvelope(w, http.StatusBadGateway, APIEnvelope{OK: false, Error: strings.Join(refreshErrs, "; ")})
+			return
 		}
 	}
 	snap := s.CollectSnapshot(r.Context())
@@ -545,11 +627,31 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusConflict, APIEnvelope{OK: false, Error: err.Error()})
 		return
 	}
+	if !req.DryRun && !req.Force && isGlobalProviderAccount(req.TargetProvider, req.TargetAccount) {
+		snap := s.CollectSnapshot(r.Context())
+		if working := CountWorkingPanes(snap.Fleet, req.TargetProvider); working > 0 {
+			writeEnvelope(w, http.StatusConflict, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("refusing global %s handoff while %d pane(s) are working (set force:true to override)", req.TargetProvider, working),
+			})
+			return
+		}
+	}
 	res, err := s.supervisor.ExecuteHandoff(r.Context(), req)
 	if err != nil {
+		s.traceDaemon("handoff", req.TargetProvider, req.TargetAccount, err.Error(), 0, map[string]any{
+			"terminal_id": req.TerminalID,
+			"dry_run":     req.DryRun,
+		})
 		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Data: res, Error: err.Error()})
 		return
 	}
+	s.traceDaemon("handoff", req.TargetProvider, req.TargetAccount, "ok", 0, map[string]any{
+		"terminal_id": req.TerminalID,
+		"dry_run":     req.DryRun,
+		"placement":   res.Placement,
+		"executed":    res.Executed,
+	})
 	snap := s.CollectSnapshot(r.Context())
 	s.hub.Publish(Event{Type: "snapshot", Data: snap})
 	writeEnvelope(w, http.StatusOK, APIEnvelope{OK: true, Data: res, Warnings: res.Warnings})
@@ -561,12 +663,18 @@ func (s *Server) handleBreakerReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req BreakerResetRequest
-	_ = decodeJSONBody(r, &req)
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+		return
+	}
 	s.gov.Reset(req.Provider)
 	if (req.Provider == "" || strings.EqualFold(req.Provider, "agy")) && s.cfg.AgyAdapter != nil {
 		_ = s.cfg.AgyAdapter.ResetBreaker(r.Context())
 	}
 	st := s.gov.State()
+	s.traceDaemon("breaker_reset", req.Provider, "", "ok", 0, map[string]any{
+		"host_open": st.HostOpen,
+	})
 	s.hub.Publish(Event{Type: "alert", Data: map[string]any{"event": "breaker_reset", "breaker": st}})
 	writeEnvelope(w, http.StatusOK, APIEnvelope{OK: true, Data: map[string]any{"reset": true, "breaker": st}})
 }

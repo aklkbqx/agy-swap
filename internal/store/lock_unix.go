@@ -21,16 +21,31 @@ func flockRetry(fd int, how int) error {
 	}
 }
 
-// AcquireFileLock obtains an exclusive POSIX advisory lock on the target file.
-func AcquireFileLock(path string) (FileLock, error) {
+func openLockFile(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err == nil {
+		return file, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if err := EnsurePrivateDir(filepathDir(path)); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	_ = file.Chmod(0o600)
+	return file, nil
+}
+
+// AcquireFileLock obtains an exclusive POSIX advisory lock on the target file.
+func AcquireFileLock(path string) (FileLock, error) {
+	file, err := openLockFile(path)
+	if err != nil {
+		return nil, err
+	}
 	if err := flockRetry(int(file.Fd()), unix.LOCK_EX); err != nil {
 		_ = file.Close()
 		return nil, err
@@ -40,14 +55,10 @@ func AcquireFileLock(path string) (FileLock, error) {
 
 // TryAcquireFileLock attempts to obtain an exclusive non-blocking POSIX advisory lock.
 func TryAcquireFileLock(path string) (FileLock, error) {
-	if err := EnsurePrivateDir(filepathDir(path)); err != nil {
-		return nil, err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := openLockFile(path)
 	if err != nil {
 		return nil, err
 	}
-	_ = file.Chmod(0o600)
 	if err := flockRetry(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = file.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {

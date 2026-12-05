@@ -151,8 +151,19 @@ func earliestPoolRecoveryFor(accounts *Accounts, settings AppSettings, activeEma
 				continue
 			}
 		}
+		if need.isCrossActiveFamilyFor(acc) {
+			if isActive {
+				// Never drain a live session running ActiveModelFamily to wait for
+				// a different error family to reset on the same account.
+				continue
+			}
+			if !accountHasDualFamilyHeadroom(acc, cfg, need, now) {
+				continue
+			}
+		}
 
-		wait, resetAt, ok := accountPoolRecoveryWaitForMode(acc, need.Family, switchIn, sameAccountFloor, isActive, now)
+		waitFamily := firstString(need.Family, need.ActiveModelFamily)
+		wait, resetAt, ok := accountPoolRecoveryWaitForMode(acc, waitFamily, switchIn, sameAccountFloor, isActive, now)
 		if !ok || wait <= 0 || wait > maxWait {
 			continue
 		}

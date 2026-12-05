@@ -352,6 +352,12 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is Free-tier (exclude_free_tier is enabled): " + targetEmail}
 		}
 	}
+	if !accountHasDualFamilyHeadroom(acc, cfg, need, now) {
+		return autoSwapOutcome{
+			Status: "no_candidate",
+			Reason: fmt.Sprintf("selected fallback account %s does not have dual-family headroom for active model", targetEmail),
+		}
+	}
 	if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
 		return autoSwapOutcome{
 			Status:      "no_candidate",

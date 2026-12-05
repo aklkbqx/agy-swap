@@ -44,30 +44,33 @@ const (
 
 // agyErrorInfo is the classification of one agy output or log line.
 type agyErrorInfo struct {
-	Class   agyErrorClass
-	Action  agyErrorAction
-	Family  string        // quota family for quota and rate-limit classes
-	Model   string        // model key named by the error, when there is one
-	ResetIn time.Duration // parsed "Resets in <dur>" when present on quota/rate-limit lines
+	Class             agyErrorClass
+	Action            agyErrorAction
+	Family            string        // quota family for quota and rate-limit classes
+	ActiveModelFamily string        // active session model family observed before the error
+	Model             string        // model key named by the error, when there is one
+	ResetIn           time.Duration // parsed "Resets in <dur>" when present on quota/rate-limit lines
 }
 
 var agyErrorActions = map[agyErrorClass]agyErrorAction{
 	agyErrClassQuota:            agyErrActionSwitch,
-	agyErrClassRateLimit:        agyErrActionBackoffThenSwitch,
-	agyErrClassTransient:        agyErrActionRetrySame,
+	agyErrClassRateLimit:        agyErrActionNone,
+	agyErrClassTransient:        agyErrActionNone,
 	agyErrClassAuth:             agyErrActionRefreshThenSwitch,
 	agyErrClassModelUnavailable: agyErrActionSwitchModelCapable,
 	agyErrClassPermission:       agyErrActionSwitch,
 	agyErrClassVerify:           agyErrActionHalt,
 	agyErrClassTOS:              agyErrActionHalt,
 	agyErrClassNotProvisioned:   agyErrActionOnboardThenSwitch,
-	agyErrClassUnknown:          agyErrActionRetryThenSwitch,
+	agyErrClassUnknown:          agyErrActionNone,
 	agyErrClassProactive:        agyErrActionSwitch,
 	agyErrClassAuthMismatch:     agyErrActionHalt,
 }
 
-// canSwap reports whether another account can recover from this class.
-// A terms-of-service halt and a malformed request are not fixed by switching.
+// canSwap reports whether supervisor recovery (swap, refresh, or proactive
+// handoff) can fix this class. Transient upstream/5xx, unrecognized executor
+// errors, short (<=5m) capacity rate limits, malformed requests, and fail-closed
+// account halts never kill or restart the running session.
 func (c agyErrorClass) canSwap() bool {
 	switch agyErrorActions[c] {
 	case agyErrActionNone, agyErrActionHalt:
@@ -350,13 +353,13 @@ func classifyAgyErrorLine(line string) agyErrorInfo {
 }
 
 // parseResetsInDuration extracts the first positive "Resets in <dur>" duration
-// from text using the shared log regex and parseDuration helper.
+// from text using the shared log regex and parseDurationWithMax helper.
 func parseResetsInDuration(text string) time.Duration {
 	m := resetsInPattern.FindStringSubmatch(text)
 	if len(m) < 2 {
 		return 0
 	}
-	dur, ok := parseDuration(m[1])
+	dur, ok := parseDurationWithMax(m[1], maxClassifyResetDuration)
 	if !ok || dur <= 0 {
 		return 0
 	}
@@ -371,14 +374,17 @@ func parseLastResetsInDuration(text string) time.Duration {
 		if len(matches[i]) < 2 {
 			continue
 		}
-		if dur, ok := parseDuration(matches[i][1]); ok && dur > 0 {
+		if dur, ok := parseDurationWithMax(matches[i][1], maxClassifyResetDuration); ok && dur > 0 {
 			return dur
 		}
 	}
 	return 0
 }
 
-const longQuotaResetThreshold = 5 * time.Minute
+const (
+	longQuotaResetThreshold  = 5 * time.Minute
+	maxClassifyResetDuration = 365 * 24 * time.Hour
+)
 
 func classifyAgyErrorMessage(lower string) agyErrorClass {
 	if fatalClass := classifyFatalAccountHaltMessage(lower); fatalClass != agyErrClassNone {
@@ -393,11 +399,10 @@ func classifyAgyErrorMessage(lower string) agyErrorClass {
 		return agyErrClassModelUnavailable
 	case containsAny(lower, []string{
 		"individual quota reached", "third-party quota reached", "quota reached",
-		"usage limit reached", "quota_exhausted", "quota exceeded",
+		"usage limit reached", "quota_exhausted", "quota exhausted", "quota exceeded",
 		"exceeded your current quota", "insufficient quota", "out of quota",
 		"no quota remaining", "credits exhausted", "out of credits", "insufficient credits",
-	}),
-		(strings.Contains(lower, "resource_exhausted") || strings.Contains(lower, "resourceexhausted")) && strings.Contains(lower, "resets in"):
+	}):
 		return agyErrClassQuota
 	case containsAny(lower, []string{
 		"exhausted your capacity", "model_capacity_exhausted", "capacity exhausted",

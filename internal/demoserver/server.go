@@ -44,9 +44,6 @@ func clientIP(r *http.Request) string {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
 	if peer := net.ParseIP(host); peer != nil && (peer.IsLoopback() || peer.IsPrivate()) {
-		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(realIP) != nil {
-			return realIP
-		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			// Walk right-to-left skipping trusted local/private proxy hops so
 			// client-injected leftmost entries cannot spoof per-IP rate limits.
@@ -67,6 +64,9 @@ func clientIP(r *http.Request) string {
 			if fallback != "" {
 				return fallback
 			}
+		}
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(realIP) != nil {
+			return realIP
 		}
 	}
 	return host
@@ -159,7 +159,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	defer func() { terminal.Close(); <-outputDone }()
+	defer func() { cancel(); terminal.Close(); <-outputDone }()
 	window := time.Now()
 	messageCount := 0
 	for {
@@ -180,6 +180,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch kind {
 		case websocket.MessageBinary:
 			if len(data) == 0 || len(data) > 1024 {
+				_ = conn.Close(websocket.StatusMessageTooBig, "invalid binary payload size")
 				return
 			}
 			if _, err := terminal.ptmx.Write(data); err != nil {
@@ -187,10 +188,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		case websocket.MessageText:
 			cols, rows, err := parseResize(data)
-			if err != nil || terminal.resize(cols, rows) != nil {
+			if err != nil {
+				_ = conn.Close(websocket.StatusInvalidFramePayloadData, "invalid resize frame")
+				return
+			}
+			if terminal.resize(cols, rows) != nil {
 				return
 			}
 		default:
+			_ = conn.Close(websocket.StatusUnsupportedData, "unsupported frame type")
 			return
 		}
 	}

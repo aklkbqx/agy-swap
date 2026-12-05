@@ -98,7 +98,7 @@ func TestIntegrationV3ProactiveSwarmDrainThreeStage(t *testing.T) {
 	runCompactorUntilDone(t, p, compactTestSession(b, &swaps))
 
 	written := term.written()
-	drainIdx := strings.Index(written, "Account quota is nearly exhausted")
+	drainIdx := strings.Index(written, "Context budget is nearly exhausted")
 	compactIdx := strings.Index(written, "/compact\r")
 	if drainIdx < 0 || compactIdx < 0 || drainIdx >= compactIdx {
 		t.Fatalf("expected Stage-1 drain prompt before Stage-3 /compact, got written=%q", written)
@@ -743,10 +743,108 @@ func TestIntegrationV3Stage3PreemptionDoesNotReinjectSwarmDrainPrompt(t *testing
 	if outcome2 != compactOutcomeSubmitted || swaps.Load() != 1 {
 		t.Fatalf("second attempt = (outcome=%v, swaps=%d), want submitted and 1 swap", outcome2, swaps.Load())
 	}
-	if n := strings.Count(term.written(), "Account quota is nearly exhausted"); n != 1 {
+	if n := strings.Count(term.written(), "Context budget is nearly exhausted"); n != 1 {
 		t.Fatalf("swarm drain prompt injected %d times, want exactly 1; written=%q", n, term.written())
 	}
 	if drainEvents.Load() != 1 {
 		t.Fatalf("drain_prompt events = %d, want 1", drainEvents.Load())
+	}
+}
+
+func TestIntegrationV3StrictAccountOnlyTriggersAndActiveModelFamily(t *testing.T) {
+	origSleep := autoSwapPaceSleep
+	origNow := autoSwapNow
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	now := time.Date(2026, 12, 3, 23, 20, 0, 0, time.UTC)
+	autoSwapNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		autoSwapPaceSleep = origSleep
+		autoSwapNow = origNow
+	})
+
+	a, _, _ := newPhaseTestApp(t)
+	accs := NewAccounts()
+	tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 0, now)
+	seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+	accs.Set("tase10@example.invalid", tase10)
+
+	akalak := seedFamilyQuotaAccount("akalak@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 95, now)
+	seedModelCatalog(akalak, []string{"gemini-4-neon"}, nil, now)
+	accs.Set("akalak@example.invalid", akalak)
+
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.Enabled = true
+	settings.AutoSwap.SwitchInPct = 25
+	settings.AutoSwap.SwitchOutPct = 5
+	settings.Quota.CandidateStaleSeconds = 3600
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.credentials.ApplyWithoutReload(context.Background(), getString(tase10, "token_data"), "tase10@example.invalid")
+
+	s := &runNowSession{
+		opts:     extendedOptions{RunArgs: []string{"--model", "gemini-4-neon"}},
+		settings: settings,
+		cwd:      t.TempDir(),
+	}
+	st := &childLogWatchState{}
+	model := &sessionModel{}
+	trig := &childTrigger{}
+	retried := newRetriedErrorGate()
+	swarmPaused := newSwarmWorkerQuotaTracker()
+	guardCache := newReactiveGuardCache()
+	launchTime := now.Add(-10 * time.Second)
+	assess := func(checkCtx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
+		return a.assessDrainForRecovery(checkCtx, s, recoveryHistory{}, "tase10@example.invalid", info, label, family, now)
+	}
+
+	// Select Gemini 4 Neon in active session.
+	a.handleChildLogLine(context.Background(), st, `I1203 23:20:01.000000 622 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"`, launchTime, "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess)
+
+	// Non-account transient 5xx, unknown executor errors, and short/capacity 429 lines must NEVER drain or set trigger class.
+	ignoredLines := []string{
+		`E1203 23:20:02.000000 100 errorreport.go:282] agent executor error: transport error (Unavailable, HTTP 503)`,
+		`E1203 23:20:03.000000 100 errorreport.go:282] failed to construct executor: failed to resolve components: unknown component: tool "call_mcp_tool" not found in registry`,
+		`E1203 23:20:04.000000 100 errorreport.go:282] agent executor error: unexpected internal error during turn`,
+		`E1203 23:20:05.000000 100 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): RESOURCE_EXHAUSTED (code 429): Resets in 45s`,
+		`E1203 23:20:06.000000 100 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): MODEL_CAPACITY_EXHAUSTED: Resets in 30m`,
+	}
+	for _, line := range ignoredLines {
+		if a.handleChildLogLine(context.Background(), st, line, launchTime, "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess) {
+			t.Fatalf("non-account error line must NOT trigger drain: %s", line)
+		}
+		if snap := trig.snapshot(); snap.Class != agyErrClassNone {
+			t.Fatalf("non-account line set trigger class %q: %s", snap.Class, line)
+		}
+	}
+
+	// Account-level Third-party 429 with only 0%-Gemini Akalak must propagate ActiveModelFamily="gemini" and refuse drain.
+	thirdPartyQuotaLine := `E1203 23:20:07.000000 2229 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Resets in 47h32m54s.: RESOURCE_EXHAUSTED`
+	if a.handleChildLogLine(context.Background(), st, thirdPartyQuotaLine, launchTime, "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess) {
+		t.Fatal("must not drain when only 0 pct Gemini Akalak has Claude quota")
+	}
+
+	// Adding a dual-family healthy backup allows clean drain with ActiveModelFamily="gemini" preserved.
+	if latest, loadErr := a.store.Load(false); loadErr == nil && latest != nil {
+		accs = latest
+	}
+	healthy := seedFamilyQuotaAccount("healthy@example.invalid", "g1-ultra-tier", "Google AI Ultra", 60, 80, now)
+	seedModelCatalog(healthy, []string{"gemini-4-neon"}, nil, now)
+	accs.Set("healthy@example.invalid", healthy)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	trig2 := &childTrigger{}
+	retried2 := newRetriedErrorGate()
+	guardCache2 := newReactiveGuardCache()
+	if !a.handleChildLogLine(context.Background(), st, thirdPartyQuotaLine, launchTime, "tase10@example.invalid", model, trig2, retried2, swarmPaused, guardCache2, assess) {
+		t.Fatal("expected account-level quota 429 to drain once dual-family healthy backup exists")
+	}
+	snap := trig2.snapshot()
+	if snap.Class != agyErrClassQuota || snap.Family != "claude" || snap.ActiveModelFamily != "gemini" {
+		t.Fatalf("expected (Class=quota, Family=claude, ActiveModelFamily=gemini), got %+v", snap)
 	}
 }

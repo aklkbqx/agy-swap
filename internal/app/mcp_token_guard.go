@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,23 +34,27 @@ const (
 	MCPGuardSkipped      MCPGuardAction = "skipped"
 )
 
-// MCPGuardResult summarizes a blind MCP OAuth guard run with byte counts only
-// (never token contents or JSON keys).
+// MCPGuardResult summarizes a blind MCP OAuth guard run with byte and entry
+// counts only (never token contents or JSON keys).
 type MCPGuardResult struct {
-	Action      MCPGuardAction `json:"action"`
-	LiveBytes   int            `json:"live_bytes"`
-	BackupBytes int            `json:"backup_bytes"`
-	Reason      string         `json:"reason,omitempty"`
+	Action        MCPGuardAction `json:"action"`
+	LiveBytes     int            `json:"live_bytes"`
+	BackupBytes   int            `json:"backup_bytes"`
+	LiveEntries   int            `json:"live_entries,omitempty"`
+	BackupEntries int            `json:"backup_entries,omitempty"`
+	Reason        string         `json:"reason,omitempty"`
 }
 
 // MCPOAuthHealthReport is a strictly read-only integrity assessment for doctor.
 type MCPOAuthHealthReport struct {
-	Status      string `json:"status"` // ok, warning, error
-	Message     string `json:"message"`
-	LiveState   string `json:"live_state"`
-	LiveBytes   int    `json:"live_bytes"`
-	BackupState string `json:"backup_state"`
-	BackupBytes int    `json:"backup_bytes"`
+	Status        string `json:"status"` // ok, warning, error
+	Message       string `json:"message"`
+	LiveState     string `json:"live_state"`
+	LiveBytes     int    `json:"live_bytes"`
+	LiveEntries   int    `json:"live_entries,omitempty"`
+	BackupState   string `json:"backup_state"`
+	BackupBytes   int    `json:"backup_bytes"`
+	BackupEntries int    `json:"backup_entries,omitempty"`
 }
 
 type mcpFileKind string
@@ -80,6 +85,93 @@ func isValidNonEmptyJSONObject(raw []byte) bool {
 		return false
 	}
 	return json.Valid(trimmed)
+}
+
+type blindMCPEntries struct {
+	count   int
+	digests map[[32]byte]struct{}
+}
+
+type blindJSONSkipper struct{}
+
+func (*blindJSONSkipper) UnmarshalJSON(_ []byte) error {
+	return nil
+}
+
+// inspectBlindMCPEntries counts distinct top-level JSON object keys and hashes
+// them via SHA-256 without storing key names or decoding nested token values.
+func inspectBlindMCPEntries(raw []byte) (blindMCPEntries, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 3 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return blindMCPEntries{}, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return blindMCPEntries{}, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return blindMCPEntries{}, false
+	}
+	digests := make(map[[32]byte]struct{})
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return blindMCPEntries{}, false
+		}
+		keyStr, keyOK := keyTok.(string)
+		if !keyOK {
+			return blindMCPEntries{}, false
+		}
+		var skip blindJSONSkipper
+		if valErr := dec.Decode(&skip); valErr != nil {
+			return blindMCPEntries{}, false
+		}
+		digests[sha256.Sum256([]byte(keyStr))] = struct{}{}
+	}
+	endTok, endErr := dec.Token()
+	if endErr != nil {
+		return blindMCPEntries{}, false
+	}
+	endDelim, endOK := endTok.(json.Delim)
+	if !endOK || endDelim != '}' || len(digests) == 0 {
+		return blindMCPEntries{}, false
+	}
+	if _, eofErr := dec.Token(); !errors.Is(eofErr, io.EOF) {
+		return blindMCPEntries{}, false
+	}
+	return blindMCPEntries{
+		count:   len(digests),
+		digests: digests,
+	}, true
+}
+
+func countMissingBackupEntries(live, bak blindMCPEntries) int {
+	if len(bak.digests) == 0 {
+		return 0
+	}
+	missing := 0
+	for digest := range bak.digests {
+		if _, ok := live.digests[digest]; !ok {
+			missing++
+		}
+	}
+	return missing
+}
+
+func classifyValidLiveVsBackupHealth(liveBytes, bakBytes int, liveMeta, bakMeta blindMCPEntries, liveOK, bakOK bool) (string, string) {
+	if !liveOK || !bakOK {
+		return "ok", fmt.Sprintf("valid (%d entries, %d bytes; LKG backup %d entries, %d bytes)", liveMeta.count, liveBytes, bakMeta.count, bakBytes)
+	}
+	missing := countMissingBackupEntries(liveMeta, bakMeta)
+	if missing == 0 {
+		return "ok", fmt.Sprintf("valid (%d entries, %d bytes; LKG backup %d entries, %d bytes)", liveMeta.count, liveBytes, bakMeta.count, bakBytes)
+	}
+	if liveMeta.count < bakMeta.count {
+		return "warning", fmt.Sprintf("live valid (%d entries, %d bytes) has fewer entries than LKG backup (%d entries, %d bytes); preserved backup", liveMeta.count, liveBytes, bakMeta.count, bakBytes)
+	}
+	return "warning", fmt.Sprintf("live valid (%d entries, %d bytes) is missing %d entry(s) from LKG backup (%d entries, %d bytes); preserved backup", liveMeta.count, liveBytes, missing, bakMeta.count, bakBytes)
 }
 
 // readBlindRegularFile inspects and reads a regular, non-symlink file capped at
@@ -139,33 +231,69 @@ func readBlindRegularFile(path string) ([]byte, mcpFileKind, int, error) {
 }
 
 func snapshotValidMCPLiveToBackup(liveRaw []byte, backupPath string) (MCPGuardResult, error) {
+	liveMeta, liveOK := inspectBlindMCPEntries(liveRaw)
+
 	bakRaw, bakKind, bakBytes, bakErr := readBlindRegularFile(backupPath)
 	defer clear(bakRaw)
 
 	if bakKind == mcpFileSymlink || bakKind == mcpFileInvalid {
 		return MCPGuardResult{
-			Action:    MCPGuardSkipped,
-			LiveBytes: len(liveRaw),
-			Reason:    "backup_" + string(bakKind),
+			Action:      MCPGuardSkipped,
+			LiveBytes:   len(liveRaw),
+			LiveEntries: liveMeta.count,
+			Reason:      "backup_" + string(bakKind),
 		}, bakErr
 	}
-	if bakKind == mcpFileValid && bytes.Equal(liveRaw, bakRaw) {
-		return MCPGuardResult{
-			Action:      MCPGuardUnchanged,
-			LiveBytes:   len(liveRaw),
-			BackupBytes: bakBytes,
-		}, nil
+	if bakKind == mcpFileValid {
+		bakMeta, bakOK := inspectBlindMCPEntries(bakRaw)
+		if bytes.Equal(liveRaw, bakRaw) {
+			return MCPGuardResult{
+				Action:        MCPGuardUnchanged,
+				LiveBytes:     len(liveRaw),
+				BackupBytes:   bakBytes,
+				LiveEntries:   liveMeta.count,
+				BackupEntries: bakMeta.count,
+			}, nil
+		}
+		if liveOK && bakOK {
+			if missing := countMissingBackupEntries(liveMeta, bakMeta); missing > 0 {
+				reason := "live_key_set_shrunk"
+				if liveMeta.count < bakMeta.count {
+					reason = "live_key_count_drop"
+				}
+				return MCPGuardResult{
+					Action:        MCPGuardSkipped,
+					LiveBytes:     len(liveRaw),
+					BackupBytes:   bakBytes,
+					LiveEntries:   liveMeta.count,
+					BackupEntries: bakMeta.count,
+					Reason:        reason,
+				}, nil
+			}
+		}
 	}
 	if err := ensurePrivateDir(filepath.Dir(backupPath)); err != nil {
-		return MCPGuardResult{Action: MCPGuardSkipped, LiveBytes: len(liveRaw), Reason: "backup_dir_error"}, err
+		return MCPGuardResult{
+			Action:      MCPGuardSkipped,
+			LiveBytes:   len(liveRaw),
+			LiveEntries: liveMeta.count,
+			Reason:      "backup_dir_error",
+		}, err
 	}
 	if err := atomicWrite(backupPath, liveRaw, 0o600); err != nil {
-		return MCPGuardResult{Action: MCPGuardSkipped, LiveBytes: len(liveRaw), Reason: "backup_write_error"}, err
+		return MCPGuardResult{
+			Action:      MCPGuardSkipped,
+			LiveBytes:   len(liveRaw),
+			LiveEntries: liveMeta.count,
+			Reason:      "backup_write_error",
+		}, err
 	}
 	return MCPGuardResult{
-		Action:      MCPGuardSnapshotted,
-		LiveBytes:   len(liveRaw),
-		BackupBytes: len(liveRaw),
+		Action:        MCPGuardSnapshotted,
+		LiveBytes:     len(liveRaw),
+		BackupBytes:   len(liveRaw),
+		LiveEntries:   liveMeta.count,
+		BackupEntries: liveMeta.count,
 	}, nil
 }
 
@@ -181,38 +309,55 @@ func restoreMCPLiveFromBackup(livePath, backupPath string, liveKind mcpFileKind,
 			Reason:      "backup_" + string(bakKind),
 		}, bakErr
 	}
+	bakMeta, _ := inspectBlindMCPEntries(bakRaw)
 
 	// Re-verify live path is not a symlink before atomic replacement.
 	if info, lstatErr := os.Lstat(livePath); lstatErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return MCPGuardResult{
-				Action:      MCPGuardSkipped,
-				LiveBytes:   liveBytes,
-				BackupBytes: bakBytes,
-				Reason:      string(mcpFileSymlink),
+				Action:        MCPGuardSkipped,
+				LiveBytes:     liveBytes,
+				BackupBytes:   bakBytes,
+				BackupEntries: bakMeta.count,
+				Reason:        string(mcpFileSymlink),
 			}, errors.New("refusing symlinked MCP OAuth token file")
 		}
 		if !info.Mode().IsRegular() {
 			return MCPGuardResult{
-				Action:      MCPGuardSkipped,
-				LiveBytes:   liveBytes,
-				BackupBytes: bakBytes,
-				Reason:      string(mcpFileInvalid),
+				Action:        MCPGuardSkipped,
+				LiveBytes:     liveBytes,
+				BackupBytes:   bakBytes,
+				BackupEntries: bakMeta.count,
+				Reason:        string(mcpFileInvalid),
 			}, errors.New("refusing non-regular MCP OAuth token file")
 		}
 	}
 
 	if err := ensurePrivateDir(filepath.Dir(livePath)); err != nil {
-		return MCPGuardResult{Action: MCPGuardSkipped, LiveBytes: liveBytes, BackupBytes: bakBytes, Reason: "live_dir_error"}, err
+		return MCPGuardResult{
+			Action:        MCPGuardSkipped,
+			LiveBytes:     liveBytes,
+			BackupBytes:   bakBytes,
+			BackupEntries: bakMeta.count,
+			Reason:        "live_dir_error",
+		}, err
 	}
 	if err := atomicWrite(livePath, bakRaw, 0o600); err != nil {
-		return MCPGuardResult{Action: MCPGuardSkipped, LiveBytes: liveBytes, BackupBytes: bakBytes, Reason: "restore_write_error"}, err
+		return MCPGuardResult{
+			Action:        MCPGuardSkipped,
+			LiveBytes:     liveBytes,
+			BackupBytes:   bakBytes,
+			BackupEntries: bakMeta.count,
+			Reason:        "restore_write_error",
+		}, err
 	}
 	return MCPGuardResult{
-		Action:      MCPGuardRestored,
-		LiveBytes:   bakBytes,
-		BackupBytes: bakBytes,
-		Reason:      string(liveKind),
+		Action:        MCPGuardRestored,
+		LiveBytes:     bakBytes,
+		BackupBytes:   bakBytes,
+		LiveEntries:   bakMeta.count,
+		BackupEntries: bakMeta.count,
+		Reason:        string(liveKind),
 	}, nil
 }
 
@@ -314,28 +459,40 @@ func CheckMCPOAuthTokensHealth(paths Paths) MCPOAuthHealthReport {
 
 	liveRaw, liveKind, liveBytes, _ := readBlindRegularFile(livePath)
 	defer clear(liveRaw)
+	var liveMeta blindMCPEntries
+	var liveOK bool
+	if liveKind == mcpFileValid {
+		liveMeta, liveOK = inspectBlindMCPEntries(liveRaw)
+	}
 
 	bakKind := mcpFileMissing
 	var bakBytes int
+	var bakMeta blindMCPEntries
+	var bakOK bool
 	if backupPath != "" {
 		bakRaw, k, b, _ := readBlindRegularFile(backupPath)
 		defer clear(bakRaw)
 		bakKind = k
 		bakBytes = b
+		if bakKind == mcpFileValid {
+			bakMeta, bakOK = inspectBlindMCPEntries(bakRaw)
+		}
 	}
 
 	report := MCPOAuthHealthReport{
-		LiveState:   string(liveKind),
-		LiveBytes:   liveBytes,
-		BackupState: string(bakKind),
-		BackupBytes: bakBytes,
+		LiveState:     string(liveKind),
+		LiveBytes:     liveBytes,
+		LiveEntries:   liveMeta.count,
+		BackupState:   string(bakKind),
+		BackupBytes:   bakBytes,
+		BackupEntries: bakMeta.count,
 	}
 
 	switch liveKind {
 	case mcpFileMissing:
 		if bakKind == mcpFileValid {
 			report.Status = "warning"
-			report.Message = fmt.Sprintf("mcp_oauth_tokens.json missing (LKG backup has %d bytes)", bakBytes)
+			report.Message = fmt.Sprintf("mcp_oauth_tokens.json missing (LKG backup has %d entries, %d bytes)", bakMeta.count, bakBytes)
 		} else {
 			report.Status = "ok"
 			report.Message = "not configured (no mcp_oauth_tokens.json)"
@@ -343,19 +500,18 @@ func CheckMCPOAuthTokensHealth(paths Paths) MCPOAuthHealthReport {
 	case mcpFileValid:
 		switch bakKind {
 		case mcpFileValid:
-			report.Status = "ok"
-			report.Message = fmt.Sprintf("valid (%d bytes; LKG backup %d bytes)", liveBytes, bakBytes)
+			report.Status, report.Message = classifyValidLiveVsBackupHealth(liveBytes, bakBytes, liveMeta, bakMeta, liveOK, bakOK)
 		case mcpFileMissing:
 			report.Status = "ok"
-			report.Message = fmt.Sprintf("valid (%d bytes; LKG backup pending first swap/boot)", liveBytes)
+			report.Message = fmt.Sprintf("valid (%d entries, %d bytes; LKG backup pending first swap/boot)", liveMeta.count, liveBytes)
 		default:
 			report.Status = "warning"
-			report.Message = fmt.Sprintf("live valid (%d bytes), LKG backup is %s (%d bytes)", liveBytes, bakKind, bakBytes)
+			report.Message = fmt.Sprintf("live valid (%d entries, %d bytes), LKG backup is %s (%d bytes)", liveMeta.count, liveBytes, bakKind, bakBytes)
 		}
 	case mcpFileEmpty, mcpFileCorrupt:
 		if bakKind == mcpFileValid {
 			report.Status = "warning"
-			report.Message = fmt.Sprintf("mcp_oauth_tokens.json is %s (%d bytes); valid LKG backup available (%d bytes)", liveKind, liveBytes, bakBytes)
+			report.Message = fmt.Sprintf("mcp_oauth_tokens.json is %s (%d bytes); valid LKG backup available (%d entries, %d bytes)", liveKind, liveBytes, bakMeta.count, bakBytes)
 		} else {
 			report.Status = "error"
 			report.Message = fmt.Sprintf("mcp_oauth_tokens.json is %s (%d bytes) with no valid LKG backup", liveKind, liveBytes)

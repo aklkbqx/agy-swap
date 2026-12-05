@@ -148,18 +148,45 @@ func TestBootGateAdaptiveGapRangesAndVMPressure(t *testing.T) {
 	}
 
 	for i := 0; i < 40; i++ {
-		sameGap := computeEffectiveBootGap(BootGateOptions{Enabled: true, MinGapMs: 1500}, normalMem)
-		if sameGap < 1500*time.Millisecond || sameGap > 3000*time.Millisecond {
-			t.Fatalf("same-account gap = %s, want [1.5s, 3s]", sameGap)
+		sameGap := computeEffectiveBootGap(BootGateOptions{Enabled: true}, normalMem)
+		if sameGap < 1000*time.Millisecond || sameGap > 2000*time.Millisecond {
+			t.Fatalf("same-account gap = %s, want [1s, 2s]", sameGap)
 		}
 		peerGap := computeEffectiveBootGap(BootGateOptions{Enabled: true, MinGapMs: 1500, CrossAccountPeer: true}, normalMem)
-		if peerGap < 4000*time.Millisecond || peerGap > 9000*time.Millisecond {
-			t.Fatalf("cross-account peer gap = %s, want [4s, 9s]", peerGap)
+		if peerGap < 1500*time.Millisecond || peerGap > 2000*time.Millisecond {
+			t.Fatalf("cross-account peer gap = %s, want [1.5s, 2s]", peerGap)
 		}
 		warnGap := computeEffectiveBootGap(BootGateOptions{Enabled: true, MinGapMs: 1500}, warnMem)
-		if warnGap < 5000*time.Millisecond || warnGap > 10000*time.Millisecond {
-			t.Fatalf("warn pressure gap = %s, want [5s, 10s]", warnGap)
+		if warnGap < 1500*time.Millisecond || warnGap > 2000*time.Millisecond {
+			t.Fatalf("warn pressure gap = %s, want [1.5s, 2s]", warnGap)
 		}
+	}
+}
+
+func TestBootGateCriticalPressureEventuallyAllowsLaunch(t *testing.T) {
+	t.Setenv("AGY_SWAP_DISABLE_BOOT_GATE", "")
+	paths := testPaths(t)
+
+	origProbe := probeHostMemoryFunc
+	t.Cleanup(func() { probeHostMemoryFunc = origProbe })
+	probeHostMemoryFunc = func() HostMemorySnapshot {
+		return HostMemorySnapshot{Supported: true, TotalMemMB: 16384, SwapUsedMB: 8000, VMPressureLevel: vmPressureCritical}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	lease, err := AcquireBootGate(ctx, paths, BootGateOptions{
+		Enabled:   true,
+		MinGapMs:  1,
+		HoldCapMs: 100,
+	})
+	if err != nil {
+		t.Fatalf("expected launch to proceed under sustained pressure, got %v", err)
+	}
+	defer lease.Release()
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("critical pressure blocked launch for %s", elapsed)
 	}
 }
 

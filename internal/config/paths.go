@@ -190,6 +190,17 @@ func (p Paths) ChainsDirPath() string {
 	return ""
 }
 
+// JournalDirPath returns the configured supervisor journal directory or derives it from ConfigDir.
+func (p Paths) JournalDirPath() string {
+	if s := strings.TrimSpace(p.JournalDir); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, "journals")
+	}
+	return ""
+}
+
 func (p Paths) fallbackConfigDir() string {
 	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
 		return dir

@@ -275,6 +275,7 @@ func ParseCswapListJSON(raw []byte, bin string, now time.Time) (ProviderSnapshot
 			acct.Warnings = append(acct.Warnings, "re-login required")
 		case "token_expired":
 			acct.Health = HealthReauth
+			acct.Eligible = false
 			acct.Warnings = append(acct.Warnings, "token expired")
 		case "keychain_unavailable":
 			acct.Health = HealthUnknown
@@ -314,12 +315,17 @@ func (c *ClaudeAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 		if err != nil {
 			return SwapResult{}, err
 		}
+		switched := !req.DryRun
+		reason := "isolated_launch_prepared"
+		if req.DryRun {
+			reason = "dry_run"
+		}
 		return SwapResult{
 			Provider:     "claude",
-			Switched:     true,
+			Switched:     switched,
 			Mode:         "isolated",
 			To:           req.Account,
-			Reason:       "isolated_launch_prepared",
+			Reason:       reason,
 			LaunchArgv:   argv,
 			LaunchEnv:    env,
 			BoundaryNote: "isolated pane uses CLAUDE_CONFIG_DIR via cswap run without touching global default",
@@ -352,7 +358,7 @@ func (c *ClaudeAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 	if req.Account == "" || strings.EqualFold(req.Account, "best") {
 		args = append(args, "--strategy", "best")
 	} else {
-		args = append(args, req.Account)
+		args = append(args, "--", req.Account)
 	}
 	if req.Force {
 		args = append(args, "--force")
@@ -380,6 +386,22 @@ func (c *ClaudeAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 	}
 	if res.To != nil {
 		to = res.To.Email
+	}
+	if !res.Switched {
+		reason := strings.TrimSpace(res.Reason)
+		if reason == "" {
+			reason = "cswap switch reported switched=false"
+		}
+		return SwapResult{
+			Provider:     "claude",
+			Switched:     false,
+			Mode:         "global",
+			From:         from,
+			To:           to,
+			Reason:       reason,
+			Warnings:     res.Warnings,
+			BoundaryNote: "switch at turn boundary; running Claude Code picks up global Keychain change within ~30s",
+		}, fmt.Errorf("cswap switch did not switch: %s", reason)
 	}
 	return SwapResult{
 		Provider:     "claude",

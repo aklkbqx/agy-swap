@@ -824,6 +824,16 @@ func (q *QuotaService) refreshSingleForVerify(ctx context.Context, accounts *Acc
 	return q.refreshWhereFull(ctx, accounts, true, nil, func(e string) bool { return strings.EqualFold(e, email) }, false, true, false)
 }
 
+// RefreshEmailsGuarded refreshes the requested emails while respecting
+// eligibility, reauth_required, and BackoffUntil cooldowns.
+func (q *QuotaService) RefreshEmailsGuarded(ctx context.Context, accounts *Accounts, emails []string) map[string]string {
+	want := make(map[string]bool, len(emails))
+	for _, email := range emails {
+		want[email] = true
+	}
+	return q.refreshWhere(ctx, accounts, false, nil, func(email string) bool { return want[email] })
+}
+
 // RefreshEmails reads the quota of these accounts now, however fresh it is.
 func (q *QuotaService) RefreshEmails(ctx context.Context, accounts *Accounts, emails []string) map[string]string {
 	return q.RefreshEmailsWithProgress(ctx, accounts, emails, nil)
@@ -933,7 +943,7 @@ func (q *QuotaService) selectQuotaRefreshItems(accounts *Accounts, now time.Time
 			continue
 		}
 		account := accounts.ByEmail[email]
-		if !allowOnboard && accountIsSuspended(account) {
+		if !allowOnboard && (accountIsSuspended(account) || isAccountReauthRequired(account)) {
 			done++
 			if progress != nil {
 				progress(done, accounts.Len(), copyAccount(account), "skipped")

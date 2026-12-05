@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -107,7 +109,7 @@ func TestRunRecoveryModelUnavailableSwitchesThenHalts(t *testing.T) {
 	if len(launches) != 2 || !strings.HasPrefix(launches[0], "a ") || !strings.HasPrefix(launches[1], "b ") {
 		t.Fatalf("want one launch on a, then one on b, then a halt; got %q", launches)
 	}
-	if !strings.Contains(launches[1], "could not run the selected model") {
+	if !strings.Contains(launches[1], "for the selected model") {
 		t.Fatalf("relaunch prompt must name the real reason, got %q", launches[1])
 	}
 	for _, want := range []string{"Model unavailable", "stopping auto-swap"} {
@@ -117,18 +119,47 @@ func TestRunRecoveryModelUnavailableSwitchesThenHalts(t *testing.T) {
 	}
 }
 
-func TestRunRecoveryUpstreamErrorRetriesSameAccount(t *testing.T) {
-	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): upstream connect error`
-	// Only the first launch fails: the marker file flips after one failure.
+func TestRunRecoveryUpstreamErrorDoesNotKillOrRestart(t *testing.T) {
+	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-xhigh on the server`
+	// Even when the child exits non-zero after an upstream 503, the supervisor
+	// must NOT kill or relaunch the session.
 	code, launches, errOut := recoveryRunHarnessOnce(t, line)
-	if code != 0 {
-		t.Fatalf("retry must recover, code=%d err=%q", code, errOut)
+	if code == 0 {
+		t.Fatalf("transient 503 must not relaunch; want child exit code preserved, got 0 err=%q", errOut)
 	}
-	if len(launches) != 2 || !strings.HasPrefix(launches[0], "a ") || !strings.HasPrefix(launches[1], "a ") {
-		t.Fatalf("want two launches on the same account, got %q", launches)
+	if len(launches) != 1 || !strings.HasPrefix(launches[0], "a ") {
+		t.Fatalf("want exactly 1 launch with zero auto-restarts on 503, got %q", launches)
 	}
-	if !strings.Contains(errOut, "restarted on") || !strings.Contains(launches[1], "after an upstream error") {
-		t.Fatalf("retry must be reported and named; err=%q relaunch=%q", errOut, launches[1])
+	if strings.Contains(errOut, "restarted on") || strings.Contains(errOut, "auto-swap") {
+		t.Fatalf("503 must stay silent without supervisor restart banner; err=%q", errOut)
+	}
+}
+
+func TestRunRecoveryUnknownErrorDoesNotKillOrRestart(t *testing.T) {
+	line := `E1203 21:00:00.000000 1 errorreport.go:282] agent executor error: generating and executing: some unrecognized internal failure`
+	code, launches, errOut := recoveryRunHarnessOnce(t, line)
+	if code == 0 {
+		t.Fatalf("unknown executor error must not relaunch; got 0 err=%q", errOut)
+	}
+	if len(launches) != 1 || !strings.HasPrefix(launches[0], "a ") {
+		t.Fatalf("want exactly 1 launch with zero auto-restarts on unknown error, got %q", launches)
+	}
+	if strings.Contains(errOut, "restarted on") || strings.Contains(errOut, "auto-swap") {
+		t.Fatalf("unknown error must stay silent without supervisor restart banner; err=%q", errOut)
+	}
+}
+
+func TestRunRecoveryShort429DoesNotKillOrRestart(t *testing.T) {
+	line := `E1203 22:55:02.000000 1 errorreport.go:282] agent executor error: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 0m42s.`
+	code, launches, errOut := recoveryRunHarnessOnce(t, line)
+	if code == 0 {
+		t.Fatalf("short 429 (<5m) must not relaunch; got 0 err=%q", errOut)
+	}
+	if len(launches) != 1 || !strings.HasPrefix(launches[0], "a ") {
+		t.Fatalf("want exactly 1 launch with zero auto-restarts on short 429, got %q", launches)
+	}
+	if strings.Contains(errOut, "restarted on") || strings.Contains(errOut, "auto-swap") {
+		t.Fatalf("short 429 must stay silent without supervisor restart banner; err=%q", errOut)
 	}
 }
 
@@ -150,5 +181,57 @@ func TestRunRecoveryHaltExitsNonZeroWhenAgyExitsCleanly(t *testing.T) {
 	}
 	if code == 0 {
 		t.Fatalf("a halted auto-swap must exit non-zero even when agy exits 0; err=%q", errOut)
+	}
+}
+
+func TestRecoverAuthMismatchRespectsUnusableManualSwitchOnDisk(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	a, _, _ := newPhaseTestApp(t)
+	a.quota = nil
+	accs := NewAccounts()
+
+	sessAcc := seedFamilyQuotaAccount("session@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+	seedModelCatalog(sessAcc, []string{"gemini-4-neon"}, nil, now)
+	accs.Set("session@example.invalid", sessAcc)
+
+	manualAcc := seedFamilyQuotaAccount("manual@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 80, now)
+	seedModelCatalog(manualAcc, []string{"gemini-4-neon"}, nil, now)
+	accs.Set("manual@example.invalid", manualAcc)
+
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.Quota.CandidateStaleSeconds = 3600
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	if !a.applyAccountWithMode(context.Background(), getString(manualAcc, "token_data"), "manual@example.invalid", "manual") {
+		t.Fatal("manual switch failed")
+	}
+
+	var uiBuf bytes.Buffer
+	s := &runNowSession{
+		settings: settings,
+		command:  "agy",
+		ui:       newAutoSwapTransitionUI(&uiBuf, false),
+	}
+	child := runChildOutcome{
+		Class:       agyErrClassAuthMismatch,
+		Trigger:     string(agyErrClassAuthMismatch),
+		Family:      "gemini",
+		Label:       "Gemini 4 Neon",
+		ActualEmail: "manual@example.invalid",
+		WaitErr:     errors.New("exit 1"),
+	}
+	_, code, relaunch := a.recoverAuthMismatch(context.Background(), s, child, 0, "session@example.invalid", []string{"-p", "hi"}, now)
+	if relaunch || code == 0 {
+		t.Fatalf("recoverAuthMismatch on unusable manual switch must stop non-zero without relaunch, got code=%d relaunch=%v", code, relaunch)
+	}
+	if !strings.Contains(uiBuf.String(), "manual_switch_pause") {
+		t.Fatalf("expected manual_switch_pause UI output, got %q", uiBuf.String())
+	}
+	if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "manual@example.invalid") {
+		t.Fatalf("manual switch on disk was overwritten: got %q, want manual@example.invalid", got)
 	}
 }

@@ -91,6 +91,14 @@ func platformCredentialSet(_ context.Context, value string) bool {
 	item := credential{Type: credTypeGeneric, TargetName: target, CredentialBlobSize: uint32(len(blob)), CredentialBlob: &blob[0], Persist: 3, UserName: user}
 	ok, _, err := procCredWrite.Call(uintptr(unsafe.Pointer(&item)), 0)
 	if ok != 0 {
+		for _, alt := range windowsCredentialTargetNames {
+			if alt == "gemini:antigravity" {
+				continue
+			}
+			if altPtr, ptrErr := windows.UTF16PtrFromString(alt); ptrErr == nil {
+				_, _, _ = procCredDelete.Call(uintptr(unsafe.Pointer(altPtr)), credTypeGeneric, 0)
+			}
+		}
 		lastCredNoLogonSession.Store(false)
 		return true
 	}

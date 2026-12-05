@@ -233,13 +233,18 @@ func (c *CodexAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, e
 	if err != nil {
 		return SwapResult{}, err
 	}
+	switched := !req.DryRun
+	reason := "isolated_codex_home_prepared"
+	if req.DryRun {
+		reason = "dry_run"
+	}
 	return SwapResult{
 		Provider:     "codex",
-		Switched:     true,
+		Switched:     switched,
 		Mode:         "isolated",
 		From:         snap.ActiveAccount,
 		To:           target,
-		Reason:       "isolated_codex_home_prepared",
+		Reason:       reason,
 		LaunchArgv:   argv,
 		LaunchEnv:    env,
 		BoundaryNote: "isolated CODEX_HOME / profile launch preserves ~/.codex/config.toml sha256-hooks-state trust",
@@ -256,17 +261,20 @@ func (c *CodexAdapter) BuildIsolatedLaunch(account string, extraArgs []string) (
 		return nil, nil, errors.New("codex isolated launch requires an account or profile name")
 	}
 	if strings.HasPrefix(account, "profile:") {
-		profile := strings.TrimPrefix(account, "profile:")
-		if profile == "" {
-			return nil, nil, errors.New("empty codex profile name")
+		profile := strings.TrimSpace(strings.TrimPrefix(account, "profile:"))
+		if profile == "" || strings.HasPrefix(profile, "-") || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) {
+			return nil, nil, errors.New("invalid codex profile name")
 		}
 		argv := make([]string, 0, 3+len(extraArgs))
 		argv = append(argv, "codex", "-p", profile)
 		argv = append(argv, extraArgs...)
 		return argv, nil, nil
 	}
-	slug := strings.Trim(safeProfileSlugRE.ReplaceAllString(strings.ToLower(account), "-"), "-")
-	if slug == "" {
+	slug := strings.Trim(safeProfileSlugRE.ReplaceAllString(strings.ToLower(account), "-"), "-.")
+	for strings.Contains(slug, "..") {
+		slug = strings.ReplaceAll(slug, "..", "-")
+	}
+	if slug == "" || slug == "." {
 		slug = "default"
 	}
 	codexHome := filepath.Join(c.homeDir, ".codex-homes", slug)

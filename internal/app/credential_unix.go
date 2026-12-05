@@ -5,6 +5,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"errors"
 	"io"
 	"os/exec"
 	"runtime"
@@ -22,17 +24,17 @@ func credentialContext(parent context.Context, timeout time.Duration) (context.C
 // The agy-swap vault uses keychainSet instead and never this binary.
 var securityBinary = "/usr/bin/security"
 
-// geminiSecurityArgs builds the security(1) call for an action. "set" updates
-// the existing item in place and keeps its access list: adding -A there makes
-// security replace the list, and macOS asks for the keychain password on every
-// such change. Only "create" opens a new item to every application with -A, so
-// Antigravity can read it. "exists" reads attributes only, which never prompts.
+const errSecItemNotFoundExitCode = 44
+
+// geminiSecurityArgs builds the security(1) call for non-secret actions. "set"
+// and "create" pass the hex-encoded secret over stdin via `security -i` so
+// tokens never appear in process argv (`ps aux`).
 func geminiSecurityArgs(action, token string) []string {
 	switch action {
 	case "set":
-		return []string{"add-generic-password", "-U", "-a", "antigravity", "-s", "gemini", "-w", token}
+		return []string{"-i"}
 	case "create":
-		return []string{"add-generic-password", "-a", "antigravity", "-s", "gemini", "-w", token, "-A"}
+		return []string{"-i"}
 	case "exists":
 		return []string{"find-generic-password", "-a", "antigravity", "-s", "gemini"}
 	case "get":
@@ -44,6 +46,18 @@ func geminiSecurityArgs(action, token string) []string {
 	}
 }
 
+func geminiSecurityInteractiveLine(action, token string) string {
+	encoded := hex.EncodeToString([]byte(token))
+	switch action {
+	case "set":
+		return "add-generic-password -U -a antigravity -s gemini -X " + encoded + "\n"
+	case "create":
+		return "add-generic-password -a antigravity -s gemini -X " + encoded + " -A\n"
+	default:
+		return ""
+	}
+}
+
 func runGeminiSecurity(ctx context.Context, args []string) ([]byte, error) {
 	command := exec.CommandContext(ctx, securityBinary, args...)
 	var stdout bytes.Buffer
@@ -51,6 +65,21 @@ func runGeminiSecurity(ctx context.Context, args []string) ([]byte, error) {
 	command.Stderr = io.Discard
 	err := command.Run()
 	return stdout.Bytes(), err
+}
+
+func runGeminiSecurityInteractive(ctx context.Context, line string) bool {
+	if line == "" {
+		return false
+	}
+	command := exec.CommandContext(ctx, securityBinary, "-i")
+	command.Stdin = strings.NewReader(line)
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	if err := command.Run(); err != nil {
+		return false
+	}
+	return strings.TrimSpace(stderr.String()) == ""
 }
 
 func platformCredentialGet(parent context.Context) string {
@@ -85,12 +114,15 @@ func platformCredentialSet(parent context.Context, token string) bool {
 		if token == "" {
 			return false
 		}
-		action := "create"
-		if _, err := runGeminiSecurity(ctx, geminiSecurityArgs("exists", "")); err == nil {
-			action = "set"
+		action := "set"
+		if _, err := runGeminiSecurity(ctx, geminiSecurityArgs("exists", "")); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != errSecItemNotFoundExitCode {
+				return false
+			}
+			action = "create"
 		}
-		_, err := runGeminiSecurity(ctx, geminiSecurityArgs(action, token))
-		return err == nil
+		return runGeminiSecurityInteractive(ctx, geminiSecurityInteractiveLine(action, token))
 	case "linux":
 		command = exec.CommandContext(ctx, "secret-tool", "store", "--label=gemini", "service", "gemini", "username", "antigravity")
 		command.Stdin = bytes.NewBufferString(token)

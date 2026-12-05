@@ -64,11 +64,16 @@ type persistentLogCache struct {
 	Files   map[string]logFileCache `json:"files"`
 }
 
+const logDiscoverCacheTTL = 5 * time.Second
+
 type LogScanner struct {
-	paths         Paths
-	mu            sync.Mutex
-	memCache      persistentLogCache
-	memCacheMtime int64
+	paths           Paths
+	mu              sync.Mutex
+	scanMu          sync.Mutex
+	memCache        persistentLogCache
+	memCacheMtime   int64
+	discoverPaths   []string
+	discoverCachedAt time.Time
 }
 
 func NewLogScanner(paths Paths) *LogScanner { return &LogScanner{paths: paths} }
@@ -98,6 +103,26 @@ func isExpiredDeadCLISwapLog(path string, info os.FileInfo, now time.Time) bool 
 }
 
 func (s *LogScanner) discover() []logCandidate {
+	now := time.Now()
+	cutoff := now.Add(-maxLimitDuration)
+
+	s.mu.Lock()
+	cachedPaths := append([]string(nil), s.discoverPaths...)
+	cachedAt := s.discoverCachedAt
+	s.mu.Unlock()
+	if len(cachedPaths) > 0 && now.Sub(cachedAt) < logDiscoverCacheTTL {
+		result := make([]logCandidate, 0, len(cachedPaths))
+		for _, p := range cachedPaths {
+			info, err := os.Stat(p)
+			if err != nil || info.IsDir() || info.ModTime().Before(cutoff) || isExpiredDeadCLISwapLog(p, info, now) {
+				continue
+			}
+			result = append(result, logCandidate{p, info})
+		}
+		sort.Slice(result, func(i, j int) bool { return result[i].info.ModTime().After(result[j].info.ModTime()) })
+		return result
+	}
+
 	roots := []string{
 		filepath.Join(s.paths.Home, "Library", "Logs", "Google Antigravity"),
 		filepath.Join(s.paths.Home, "Library", "Logs", "Antigravity"),
@@ -119,8 +144,8 @@ func (s *LogScanner) discover() []logCandidate {
 			roots = append(roots, filepath.Join(roaming, "Antigravity IDE", "logs"))
 		}
 	}
-	now := time.Now()
-	cutoff := now.Add(-maxLimitDuration)
+	now = time.Now()
+	cutoff = now.Add(-maxLimitDuration)
 	seen := make(map[string]struct{})
 	var result []logCandidate
 	add := func(path string, info os.FileInfo) {
@@ -152,6 +177,14 @@ func (s *LogScanner) discover() []logCandidate {
 		})
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].info.ModTime().After(result[j].info.ModTime()) })
+	paths := make([]string, len(result))
+	for i, c := range result {
+		paths[i] = c.path
+	}
+	s.mu.Lock()
+	s.discoverPaths = paths
+	s.discoverCachedAt = now
+	s.mu.Unlock()
 	return result
 }
 
@@ -231,6 +264,15 @@ func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[s
 	selected := s.selected()
 	if len(selected) == 0 {
 		return map[string]map[string]LimitRecord{}, map[string]map[string]EvidenceRecord{}, nil
+	}
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	if strings.TrimSpace(s.paths.LogCache) != "" {
+		if ensurePrivateDir(filepath.Dir(s.paths.LogCache)) == nil {
+			if lock, err := acquireFileLock(s.paths.LogCache + ".lock"); err == nil {
+				defer func() { _ = lock.Close() }()
+			}
+		}
 	}
 	cache := s.loadCache()
 	next := persistentLogCache{Version: logCacheVersion, Files: make(map[string]logFileCache, len(selected))}
@@ -616,7 +658,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 			hasSend := bytesContainsASCIIFold(rawLine, "sending user message to conversation")
 			hasResponse := bytes.Contains(rawLine, []byte("streamGenerateContent")) && bytes.Contains(rawLine, []byte("ResponseID:"))
 			hasResetHint := bytesContainsASCIIFold(rawLine, "reset") || bytesContainsASCIIFold(rawLine, "retry after") || bytesContainsASCIIFold(rawLine, "try again in")
-			hasError := hasResetHint && (bytesContainsASCIIFold(rawLine, "resource_exhausted") || bytesContainsASCIIFold(rawLine, "resourceexhausted") || bytesContainsASCIIFold(rawLine, "http 429") || bytesContainsASCIIFold(rawLine, "code 429"))
+			hasError := hasResetHint && (bytesContainsASCIIFold(rawLine, "resource_exhausted") || bytesContainsASCIIFold(rawLine, "resourceexhausted") || bytesContainsASCIIFold(rawLine, "http 429") || bytesContainsASCIIFold(rawLine, "code 429") || bytesContainsASCIIFold(rawLine, "quota") || bytesContainsASCIIFold(rawLine, "usage limit reached"))
 			hasComplete := bytesContainsASCIIFold(rawLine, "stream completed for")
 			hasExit := bytesContainsASCIIFold(rawLine, "stream goroutine exited for")
 			if hasEmail || hasResolved || hasLabel || hasSend || hasResponse || hasError || hasComplete || hasExit {
@@ -658,7 +700,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 					}
 				}
 				var latest *pendingRequest
-				if len(pending) == 1 && (hasResponse || hasError) {
+				if len(pending) > 0 && (hasResponse || hasError) {
 					latest = latestPending(pending)
 				}
 				if latest != nil && hasResponse {
@@ -680,7 +722,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 						model = inferExhaustedModelFromLine(line, model)
 						duration, okDuration := parseDuration(match[1])
 						observed, okTime := parseLogTimestamp(line, info.ModTime())
-						if email != "" && model.Family != "" && okDuration && duration > 0 && okTime {
+						if email != "" && model.Family != "" && okDuration && duration > 0 && okTime && !containsASCIIFold(line, "model_capacity_exhausted") {
 							reset := observed.Add(duration)
 							now := time.Now()
 							if reset.After(now) && reset.Sub(now) <= maxLimitDuration {

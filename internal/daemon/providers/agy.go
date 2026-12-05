@@ -148,7 +148,7 @@ func (a *AgyAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, err
 			args = append(args, "--family", req.Family)
 		}
 	} else {
-		args = append(args, "switch", req.Account)
+		args = append(args, "switch", "--", req.Account)
 	}
 	if req.NoRestartIDE {
 		args = append(args, "--no-restart-ide")

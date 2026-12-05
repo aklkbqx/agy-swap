@@ -154,6 +154,10 @@ func formatDuration(seconds float64) string {
 var durationPattern = regexp.MustCompile(`^\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?\s*$`)
 
 func parseDuration(value string) (time.Duration, bool) {
+	return parseDurationWithMax(value, maxLimitDuration)
+}
+
+func parseDurationWithMax(value string, maxDur time.Duration) (time.Duration, bool) {
 	value = strings.ToLower(strings.TrimSpace(value))
 	if oneOf(value, "reset", "clear", "0", "none") {
 		return 0, true
@@ -162,7 +166,7 @@ func parseDuration(value string) (time.Duration, bool) {
 		return 0, false
 	}
 	if allDigits(value) {
-		return boundedDuration(value, time.Minute)
+		return boundedDurationWithMax(value, time.Minute, maxDur)
 	}
 	match := durationPattern.FindStringSubmatch(value)
 	if match == nil || strings.Join(match[1:], "") == "" {
@@ -173,20 +177,20 @@ func parseDuration(value string) (time.Duration, bool) {
 		if match[i+1] == "" {
 			continue
 		}
-		part, ok := boundedDuration(match[i+1], unit)
+		part, ok := boundedDurationWithMax(match[i+1], unit, maxDur)
 		if !ok {
 			return 0, false
 		}
 		total += part
 	}
-	return total, total <= maxLimitDuration
+	return total, total <= maxDur
 }
 
-// boundedDuration converts a digit string of units, rejecting any count beyond
-// the limit before multiplying so oversized input cannot overflow and wrap.
-func boundedDuration(digits string, unit time.Duration) (time.Duration, bool) {
+// boundedDurationWithMax converts a digit string of units, rejecting any count
+// beyond maxDur before multiplying so oversized input cannot overflow and wrap.
+func boundedDurationWithMax(digits string, unit, maxDur time.Duration) (time.Duration, bool) {
 	var count int64
-	if _, err := fmt.Sscan(digits, &count); err != nil || count < 0 || count > int64(maxLimitDuration/unit) {
+	if _, err := fmt.Sscan(digits, &count); err != nil || count < 0 || count > int64(maxDur/unit) {
 		return 0, false
 	}
 	return time.Duration(count) * unit, true

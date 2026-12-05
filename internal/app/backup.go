@@ -247,6 +247,14 @@ func (a *Application) cmdBackup(ctx context.Context, opts extendedOptions, posit
 			target = "agy-swap-backup.json"
 		}
 		if target == "-" {
+			if opts.JSON {
+				return a.extendedResult("backup export", opts, map[string]any{
+					"path":             "-",
+					"encrypted":        encrypted,
+					"contains_secrets": opts.IncludeSecrets,
+					"backup":           string(output),
+				}, nil)
+			}
 			fmt.Fprintln(a.Out, string(output))
 			return 0
 		}

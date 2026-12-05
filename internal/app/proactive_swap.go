@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -11,12 +12,34 @@ const (
 	proactiveVerifyFreshWindow = 5 * time.Minute
 )
 
+func (a *Application) isProactiveBlockedByManualSwitch(ctx context.Context, accounts *Accounts, state AutoSwapState, cfg AutoSwapConfig, activeEmail string, now time.Time) bool {
+	if a == nil || a.credentials == nil || accounts == nil || strings.TrimSpace(state.LastManualSwitchEmail) == "" {
+		return false
+	}
+	diskActive := localActiveEmail(accounts, a.credentials.Current(ctx))
+	if !isManualSwitchActiveOnDiskAt(state, diskActive, now) {
+		return false
+	}
+	if activeEmail != "" && !strings.EqualFold(diskActive, activeEmail) {
+		return true
+	}
+	if cfg.MinDwellSeconds > 0 {
+		if manualAt, err := parseUTC(state.LastManualSwitchAt); err == nil && now.Sub(manualAt) < time.Duration(cfg.MinDwellSeconds)*time.Second {
+			return true
+		}
+	}
+	return false
+}
+
 // proactiveSwapPossible is a dry run of the auto-swap guardrails for a swap
 // the supervisor would start on its own, before the active account runs out.
 // It reads the stored accounts and swap state only: it never refreshes quota,
 // trips the circuit breaker, or records anything. A stale candidate counts as
 // usable because the real attempt refreshes it first.
 func (a *Application) proactiveSwapPossible(activeEmail, profileName string, need autoSwapNeed, now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	settings, err := a.loadSettings()
 	if err != nil {
 		return false
@@ -28,6 +51,9 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 	}
 	accounts, err := a.store.Load(false)
 	if err != nil || accounts == nil {
+		return false
+	}
+	if a.isProactiveBlockedByManualSwitch(context.Background(), accounts, state, cfg, activeEmail, now) {
 		return false
 	}
 	if _, stopped, _ := autoSwapGateCheck(cfg, accounts, state, activeEmail, need.Family, true, now); stopped {
@@ -51,7 +77,7 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 		if !cand.hasSnap || cand.age > staleWindow {
 			return true
 		}
-		if cand.known && cand.pct >= float64(cfg.SwitchInPct) {
+		if cand.known && cand.pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 			return true
 		}
 	}
@@ -65,7 +91,7 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 			if !hasSnap || age > staleWindow {
 				return true
 			}
-			if fb.Known && fb.Pct >= float64(cfg.SwitchInPct) {
+			if fb.Known && fb.Pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 				return true
 			}
 		}
@@ -106,10 +132,13 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 		}
 		loadedFromDisk = true
 	}
+	if a.isProactiveBlockedByManualSwitch(ctx, accounts, state, cfg, activeEmail, now) {
+		return false
+	}
 	if _, stopped, _ := autoSwapGateCheck(cfg, accounts, state, activeEmail, need.Family, true, now); stopped {
 		return false
 	}
-	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, "", profileName, need, now)
+	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, "", profileName, need, now)
 	checkModel := need.checksModel(accounts)
 	requireConfirmed := checkModel && cfg.ModelPolicy != "allow-fallback"
 	allowFallbackPrompt := checkModel && cfg.ModelPolicy == "allow-fallback"
@@ -128,7 +157,7 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 		if requireConfirmed && (!cand.modelOK || !modelCatalogFresh(acc, now)) {
 			continue
 		}
-		if cand.known && cand.pct >= float64(cfg.SwitchInPct) {
+		if cand.known && cand.pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 			return true
 		}
 	}
@@ -145,7 +174,7 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 			if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
 				continue
 			}
-			if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {
+			if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 				return true
 			}
 		}
@@ -191,7 +220,7 @@ func (a *Application) verifyProactiveCandidatesOnEdgeLocked(ctx context.Context,
 	if ctx.Err() != nil {
 		return false, ""
 	}
-	shouldRecheckDisk := waited || loadedFromDisk
+	shouldRecheckDisk := waited
 	if shouldRecheckDisk && a.loadAutoSwapState().CircuitOpen {
 		return false, ""
 	}
@@ -277,6 +306,9 @@ func (a *Application) verifyProactiveCandidatesOnEdgeLocked(ctx context.Context,
 		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
 			continue
 		}
+		if !accountHasDualFamilyHeadroom(acc, cfg, need, now) {
+			continue
+		}
 		if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {
 			return true, ""
 		}
@@ -355,6 +387,9 @@ func (a *Application) verifyProactiveFallbacksOnEdgeLocked(
 			continue
 		}
 		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
+			continue
+		}
+		if !accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 			continue
 		}
 		if pct, known := accountFamilyRemainingPctAt(acc, need.Family, now); known && pct >= float64(cfg.SwitchInPct) {

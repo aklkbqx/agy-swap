@@ -153,14 +153,28 @@ func (a *Application) restoreSessionBackupLocked(ctx context.Context, fileSessio
 }
 
 func (a *Application) restoreSessionBackup(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot) {
-	if lock, err := acquireFileLock(a.paths.SessionLock); err == nil {
+	if a.paths.SessionLock != "" {
+		lock, err := acquireFileLock(a.paths.SessionLock)
+		if err != nil {
+			if a.Err != nil {
+				fmt.Fprintf(a.Err, "Failed to lock session state for restore: %v\n", err)
+			}
+			return
+		}
 		defer func() { _ = lock.Close() }()
 	}
 	a.restoreSessionBackupLocked(ctx, fileSession, mirrorKeyring, backupSecure, snapshot)
 }
 
 func (a *Application) restoreSessionBackupIfUnchanged(ctx context.Context, fileSession, mirrorKeyring bool, backupSecure string, snapshot fileSnapshot, preSwapAt, loginToken, previousToken string) {
-	if lock, err := acquireFileLock(a.paths.SessionLock); err == nil {
+	if a.paths.SessionLock != "" {
+		lock, err := acquireFileLock(a.paths.SessionLock)
+		if err != nil {
+			if a.Err != nil {
+				fmt.Fprintf(a.Err, "Failed to lock session state for restore: %v\n", err)
+			}
+			return
+		}
 		defer func() { _ = lock.Close() }()
 	}
 	// Never clobber a newer account written by a concurrent supervised auto-swap.
@@ -222,7 +236,9 @@ func (a *Application) finalizeAddedAccountSession(ctx context.Context, savedEmai
 		return
 	}
 	if activeEmail != "" && savedToken != "" {
-		_ = a.credentials.Apply(ctx, savedToken, activeEmail)
+		if a.credentials.Apply(ctx, savedToken, activeEmail) {
+			a.recordManualSwitch(activeEmail)
+		}
 	}
 }
 
@@ -347,6 +363,12 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		return a.storeError(clearLockErr)
 	}
 	cleared := a.credentials.clearUnlocked(ctx)
+	if freshID, idErr := newRandomUUID(); idErr == nil {
+		if freshUUID, uuidErr := newRandomUUID(); uuidErr == nil {
+			a.credentials.syncIdentityUnlocked("", freshID, freshUUID)
+		}
+	}
+	clearIDEOnboardingStateOffline(a.paths.Home)
 	_ = clearLock.Close()
 	if !cleared {
 		restoreSafe("")
@@ -582,6 +604,7 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 		if probed {
 			applyProbedAddFields(account, probeAcc, probeErr)
 		}
+		ensureAccountIdentity(account)
 		if !vaultWritten {
 			oldRef, savedVault = a.saveAccountSecret(ctx, account, token)
 			if !savedVault {

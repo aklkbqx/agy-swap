@@ -255,3 +255,113 @@ func TestMCPTokenGuardHealthReadOnlyNeverMutates(t *testing.T) {
 		t.Fatalf("CheckMCPOAuthTokensHealth mutated live file: %q (err=%v)", string(raw), err)
 	}
 }
+
+func TestMCPTokenGuardPreservesLKGOnPartialEntryDropAndSurfacesHealthWarning(t *testing.T) {
+	paths := testPaths(t)
+	livePath := paths.MCPOAuthTokensPath()
+	bakPath := paths.MCPOAuthTokensBackupPath()
+	if err := os.MkdirAll(filepath.Dir(livePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	v2 := []byte(`{"https://mcp.notion.com/mcp":{"access_token":"secret-notion-a1","refresh_token":"rt-notion-1","nested":{"scope":"read"}},"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b1","refresh_token":"rt-tuhmo-1"}}`)
+	if err := os.WriteFile(livePath, v2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := SnapshotOrRestoreMCPOAuthTokens(paths, false)
+	if err != nil || res.Action != MCPGuardSnapshotted || res.LiveEntries != 2 || res.BackupEntries != 2 {
+		t.Fatalf("initial 2-entry snapshot = (%+v, %v), want snapshotted with 2/2 entries", res, err)
+	}
+
+	// Partial drop ({notion, tuhmo} -> {tuhmo-rotated}) must preserve both:
+	// 1. Live retains rotated Tuhmo RTR token (never rolled back).
+	// 2. LKG backup retains both Notion and Tuhmo (never downgraded to 1 entry).
+	partialRotated := []byte(`{"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b2","refresh_token":"rt-tuhmo-2"}}`)
+	if err := os.WriteFile(livePath, partialRotated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)
+	if err != nil || res.Action != MCPGuardSkipped || res.Reason != "live_key_count_drop" {
+		t.Fatalf("partial entry drop = (%+v, %v), want skipped reason=live_key_count_drop", res, err)
+	}
+	if res.LiveEntries != 1 || res.BackupEntries != 2 {
+		t.Fatalf("partial entry drop counts = (%d, %d), want (1, 2)", res.LiveEntries, res.BackupEntries)
+	}
+	gotLive, _ := os.ReadFile(livePath)
+	gotBak, _ := os.ReadFile(bakPath)
+	if !bytes.Equal(gotLive, partialRotated) {
+		t.Fatalf("partial drop violated RTR invariant: live overwritten")
+	}
+	if !bytes.Equal(gotBak, v2) {
+		t.Fatalf("partial drop overwrote 2-entry LKG backup")
+	}
+
+	report := CheckMCPOAuthTokensHealth(paths)
+	if report.Status != "warning" || report.LiveState != "valid" || report.BackupState != "valid" {
+		t.Fatalf("partial drop health = %+v, want status=warning live=valid backup=valid", report)
+	}
+	if report.LiveEntries != 1 || report.BackupEntries != 2 {
+		t.Fatalf("partial drop health entry counts = (%d, %d), want (1, 2)", report.LiveEntries, report.BackupEntries)
+	}
+	for _, forbidden := range []string{"notion", "tuhmo", "secret-", "rt-"} {
+		if strings.Contains(strings.ToLower(report.Message), forbidden) {
+			t.Fatalf("health report leaked key or token fragment %q: %+v", forbidden, report)
+		}
+	}
+
+	// Equal key count with a missing backup key ({notion, tuhmo} -> {tuhmo, other}) must also preserve LKG.
+	replaced := []byte(`{"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b3"},"https://mcp.other.example/mcp":{"access_token":"secret-other-c1"}}`)
+	if err := os.WriteFile(livePath, replaced, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)
+	if err != nil || res.Action != MCPGuardSkipped || res.Reason != "live_key_set_shrunk" {
+		t.Fatalf("missing key with equal count = (%+v, %v), want skipped reason=live_key_set_shrunk", res, err)
+	}
+	gotBak, _ = os.ReadFile(bakPath)
+	if !bytes.Equal(gotBak, v2) {
+		t.Fatalf("key replacement overwrote LKG backup containing dropped entry")
+	}
+	report = CheckMCPOAuthTokensHealth(paths)
+	if report.Status != "warning" {
+		t.Fatalf("missing backup key health = %+v, want warning", report)
+	}
+
+	// Re-authenticating Notion so live restores all backup keys advances LKG backup cleanly.
+	reauthed := []byte(`{"https://mcp.notion.com/mcp":{"access_token":"secret-notion-a2","refresh_token":"rt-notion-2"},"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b3","refresh_token":"rt-tuhmo-3"},"https://mcp.other.example/mcp":{"access_token":"secret-other-c1"}}`)
+	if err := os.WriteFile(livePath, reauthed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)
+	if err != nil || res.Action != MCPGuardSnapshotted || res.LiveEntries != 3 || res.BackupEntries != 3 {
+		t.Fatalf("superset recovery = (%+v, %v), want snapshotted 3/3 entries", res, err)
+	}
+	gotBak, _ = os.ReadFile(bakPath)
+	if !bytes.Equal(gotBak, reauthed) {
+		t.Fatalf("superset recovery did not advance LKG backup")
+	}
+	report = CheckMCPOAuthTokensHealth(paths)
+	if report.Status != "ok" || report.LiveEntries != 3 || report.BackupEntries != 3 {
+		t.Fatalf("post-recovery health = %+v, want ok with 3/3 entries", report)
+	}
+}
+
+func TestMCPTokenGuardTopLevelKeyCountingNestedObjects(t *testing.T) {
+	nested := []byte(`{"srv_one":{"nested":{"a":{"b":"secret-val"}},"arr":[{"k":"v"},123,true,null]}}`)
+	meta, ok := inspectBlindMCPEntries(nested)
+	if !ok || meta.count != 1 {
+		t.Fatalf("nested object top-level inspect = (%+v, %v), want count=1 ok=true", meta, ok)
+	}
+
+	for _, bad := range [][]byte{
+		[]byte(`{}`),
+		[]byte(`  {  }  `),
+		[]byte(`["not-an-object"]`),
+		[]byte(`{"a":1}{"b":2}`),
+		[]byte(`{"a":{"unterminated":`),
+	} {
+		if m, valid := inspectBlindMCPEntries(bad); valid || m.count != 0 {
+			t.Fatalf("invalid input %q returned (%+v, %v), want invalid", string(bad), m, valid)
+		}
+	}
+}

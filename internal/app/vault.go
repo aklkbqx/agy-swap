@@ -369,6 +369,22 @@ type hybridVault struct {
 	primary         AccountVault
 	fallback        AccountVault
 	fallbackChecked map[string]bool
+	refMu           map[string]*sync.Mutex
+}
+
+func (h *hybridVault) lockRef(ref string) func() {
+	h.mu.Lock()
+	if h.refMu == nil {
+		h.refMu = make(map[string]*sync.Mutex)
+	}
+	m, ok := h.refMu[ref]
+	if !ok {
+		m = &sync.Mutex{}
+		h.refMu[ref] = m
+	}
+	h.mu.Unlock()
+	m.Lock()
+	return m.Unlock
 }
 
 func (h *hybridVault) Has(ctx context.Context, ref string) bool {
@@ -380,6 +396,11 @@ func (h *hybridVault) Has(ctx context.Context, ref string) bool {
 		return true
 	}
 	if h.fallback != nil {
+		unlock := h.lockRef(ref)
+		defer unlock()
+		if vaultHas(ctx, h.primary, ref) {
+			return true
+		}
 		h.mu.Lock()
 		alreadyChecked := h.fallbackChecked[ref]
 		h.mu.Unlock()
@@ -411,6 +432,11 @@ func (h *hybridVault) Get(ctx context.Context, ref string) (string, bool) {
 		return val, true
 	}
 	if h.fallback != nil {
+		unlock := h.lockRef(ref)
+		defer unlock()
+		if val, ok := h.primary.Get(ctx, ref); ok && val != "" {
+			return val, true
+		}
 		h.mu.Lock()
 		alreadyChecked := h.fallbackChecked[ref]
 		h.mu.Unlock()
@@ -463,7 +489,7 @@ func (h *hybridVault) Delete(ctx context.Context, ref string) bool {
 	if h.fallback != nil {
 		fOk = h.fallback.Delete(ctx, ref)
 	}
-	return pOk || fOk
+	return pOk && fOk
 }
 
 func NewAccountVault(paths ...Paths) AccountVault {

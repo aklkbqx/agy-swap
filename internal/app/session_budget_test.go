@@ -3,6 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -287,5 +290,46 @@ func TestSessionStateFilesWriteReadAndPrune(t *testing.T) {
 	liveAfter, err := ReadLiveSessionStates(paths)
 	if err != nil || len(liveAfter) != 1 || liveAfter[0].PID != 4102 {
 		t.Fatalf("after remove live = (%+v, %v), want [4102]", liveAfter, err)
+	}
+}
+
+func TestSuperviseRunNowPrunesDeadSessionStateFilesOnStart(t *testing.T) {
+	f := newCLIFixture(t, "alpha@example.invalid", "beta@example.invalid")
+	origAlive := sessionProcessAliveFunc
+	t.Cleanup(func() { sessionProcessAliveFunc = origAlive })
+	sessionProcessAliveFunc = func(pid int) bool { return pid == os.Getpid() }
+
+	if err := WriteSessionStateFile(f.paths, SessionStateRecord{
+		PID:     999001,
+		Account: "stale@example.invalid",
+		State:   "active",
+	}); err != nil {
+		t.Fatalf("seed dead session state: %v", err)
+	}
+
+	shPath, _ := exec.LookPath("sh")
+	if shPath == "" {
+		t.Skip("sh not found")
+	}
+	s := &runNowSession{
+		opts: extendedOptions{
+			AutoSwap: true,
+			RunArgs:  []string{"-c", "exit 0"},
+		},
+		settings:       defaultSettings(),
+		command:        "sh",
+		execPath:       shPath,
+		handoffMode:    "clean-summary",
+		cwd:            t.TempDir(),
+		autoSwapActive: true,
+		ui:             newAutoSwapTransitionUI(f.errOut, false),
+	}
+	code := f.a.superviseRunNow(context.Background(), s)
+	if code != 0 {
+		t.Fatalf("superviseRunNow exit = %d, want 0", code)
+	}
+	deadPath := filepath.Join(f.paths.SessionsDirPath(), "999001.json")
+	if _, err := os.Stat(deadPath); !os.IsNotExist(err) {
+		t.Fatalf("expected dead session state file %s to be pruned, err=%v", deadPath, err)
 	}
 }

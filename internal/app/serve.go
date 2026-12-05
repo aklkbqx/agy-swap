@@ -145,6 +145,9 @@ func (a *Application) newDaemonServer(opts serveOptions) (*daemon.Server, error)
 		Registry:     reg,
 		HC:           daemon.NewExecHCClient("", runner),
 		Telemetry:    bridge,
+		OnTrace: func(stage, event, account, target, outcome string, durationMs int64, data map[string]any) {
+			a.traceJournal(stage, event, account, target, outcome, 0, durationMs, data)
+		},
 	})
 }
 
@@ -225,9 +228,21 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 		if suspended {
 			entry.Health = providers.HealthSuspended
 			entry.Warnings = append(entry.Warnings, "account suspended")
+			if entry.Active && settings.AutoSwap.HaltOnTosViolation {
+				snap.BreakerOpen = true
+				if snap.BreakerReason == "" {
+					snap.BreakerReason = "suspended account detected for active account: " + entry.ID
+				}
+			}
 		} else if isIneligible && elig != nil {
 			entry.Health = providers.HealthVerify
 			entry.Warnings = append(entry.Warnings, "verification required")
+			if entry.Active {
+				snap.BreakerOpen = true
+				if snap.BreakerReason == "" {
+					snap.BreakerReason = "verification required for active account: " + entry.ID
+				}
+			}
 		} else if reauth {
 			entry.Health = providers.HealthReauth
 			entry.Warnings = append(entry.Warnings, "reauth required")
@@ -301,6 +316,12 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 		return providers.SwapResult{}, fmt.Errorf("account %q not found", target)
 	}
 	acc := accounts.ByEmail[email]
+	if isAccountReauthRequired(acc) {
+		return providers.SwapResult{}, fmt.Errorf("account %s requires re-authentication", email)
+	}
+	if inelig, blocked := accountEligibility(acc); blocked && inelig != nil {
+		return providers.SwapResult{}, fmt.Errorf("account %s is not eligible: %s", email, firstString(inelig.Reason, "blocked"))
+	}
 	token, tokenErr := a.accountToken(ctx, acc)
 	if tokenErr != nil {
 		return providers.SwapResult{}, tokenErr
@@ -309,7 +330,7 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 	if req.NoRestartIDE {
 		reloadMode = "manual"
 	}
-	if !a.applyAccountWithMode(ctx, token, email, reloadMode) {
+	if !a.applyAccountWithModeManual(ctx, token, email, reloadMode, !req.Automated) {
 		return providers.SwapResult{Provider: "agy", Mode: "global", From: from, To: email, Switched: false}, errors.New("credential apply failed")
 	}
 	return providers.SwapResult{

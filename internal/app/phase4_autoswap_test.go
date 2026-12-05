@@ -75,14 +75,20 @@ func TestPhase4AutoSwapDwellBudgetsHysteresisPaidPreferenceAndProtectedExclusion
 		t.Fatalf("expected dwell_wait 2m after swap, got %+v", blockedDwell)
 	}
 
-	// 3. Rapid exhaustion within 60s on newly swapped account trips global circuit breaker!
+	// 3. Rapid exhaustion within 60s on newly swapped account returns per-account dwell_wait without tripping global circuit breaker.
 	rapid := a.attemptGuardrailedAutoSwap(context.Background(), "pro@example.invalid", "", "", now.Add(30*time.Second))
-	if rapid.Swapped || rapid.Status != "circuit_open" {
-		t.Fatalf("expected rapid 429 (<60s) to trip circuit_open, got %+v", rapid)
+	if rapid.Swapped || rapid.Status != "dwell_wait" {
+		t.Fatalf("expected rapid 429 (<60s) to return dwell_wait, got %+v", rapid)
 	}
-	if !a.loadAutoSwapState().CircuitOpen {
-		t.Fatal("expected circuit_open to persist in runtime-state.json")
+	if a.loadAutoSwapState().CircuitOpen {
+		t.Fatal("expected rapid 429 (<60s) not to trip global CircuitOpen")
 	}
+
+	// Seed CircuitOpen for CLI status/reset verification while preserving rolling swap counters.
+	seeded := a.loadAutoSwapState()
+	seeded.CircuitOpen = true
+	seeded.CircuitReason = "test circuit"
+	a.saveAutoSwapState(seeded)
 
 	// 4. `agy-swap auto-swap status --json` and `reset --json` work and preserve rolling swap counters!
 	out.Reset()

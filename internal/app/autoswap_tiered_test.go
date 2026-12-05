@@ -91,6 +91,24 @@ func TestTieredSameAccountResumeUnderCleanSummaryModeActiveAndIdle(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			paceCalls.Store(0)
 			a, _, _ := newPhaseTestApp(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.HasSuffix(r.URL.Path, "loadCodeAssist"):
+					_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p","paidTier":{"id":"g1-ultra-tier"}}`))
+				case strings.HasSuffix(r.URL.Path, "retrieveUserQuotaSummary"):
+					_, _ = w.Write([]byte(`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9,"resetTime":"` + isoTime(now.Add(4*time.Hour)) + `"}]}]}`))
+				case strings.HasSuffix(r.URL.Path, "fetchAvailableModels"):
+					_, _ = w.Write([]byte(`{"models":{"gemini-4-neon":{}}}`))
+				case strings.HasSuffix(r.URL.Path, "oauth"):
+					_, _ = w.Write([]byte(`{"access_token":"at-a","expires_in":3600}`))
+				default:
+					_, _ = w.Write([]byte(`{}`))
+				}
+			}))
+			defer srv.Close()
+			a.http.cloudAPI = srv.URL + "/"
+			a.http.oauthURL = srv.URL + "/oauth"
 			seedTieredAccounts(t, a, now)
 			convID := "11111111-1111-1111-1111-111111111111"
 			writeTranscriptFixture(t, a.paths.Home, convID, "transcript_full.jsonl", tc.transcript)
@@ -115,7 +133,7 @@ func TestTieredSameAccountResumeUnderCleanSummaryModeActiveAndIdle(t *testing.T)
 				isAgyTarget:    true,
 				ui:             newAutoSwapTransitionUI(&uiBuf, false),
 			}
-			child := runChildOutcome{Class: agyErrClassTransient, Trigger: "transient"}
+			child := runChildOutcome{Class: agyErrClassAuth, Trigger: "auth"}
 			next, code, relaunch := a.recoverRunNow(context.Background(), s, child, recoveryHistory{}, 0, "a@example.invalid", "", tc.runArgs)
 			if !relaunch || code != 0 {
 				t.Fatalf("recoverRunNow = (code=%d, relaunch=%v), want (0, true)", code, relaunch)
@@ -137,7 +155,7 @@ func TestTieredSameAccountResumeUnderCleanSummaryModeActiveAndIdle(t *testing.T)
 				}
 			}
 			// Verify no wasted clean-summary brief was written for same-account resume.
-			handoffDir := filepath.Join(a.paths.Home, ".gemini", "agy-swap", "handoffs")
+			handoffDir := filepath.Join(a.paths.Home, ".gemini", "handoffs")
 			if entries, err := os.ReadDir(handoffDir); err == nil && len(entries) > 0 {
 				t.Fatalf("same-account resume must skip writing handoff brief, found %d files", len(entries))
 			}

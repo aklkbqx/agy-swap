@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -195,7 +196,7 @@ func TestTryAdoptAuthMismatchPeerDoesNotLeakEmptyStagingDir(t *testing.T) {
 	if !adopted {
 		t.Fatal("expected peer adoption to succeed")
 	}
-	mediaDir := filepath.Join(a.paths.Home, ".gemini", "agy-swap", "handoffs", "media")
+	mediaDir := filepath.Join(a.paths.Home, ".gemini", "handoffs", "media")
 	entries, err := os.ReadDir(mediaDir)
 	if err == nil && len(entries) > 0 {
 		t.Fatalf("expected zero leaked empty staging dirs under %s, got %d", mediaDir, len(entries))
@@ -328,4 +329,160 @@ func TestHandleChildLogLineWorkerTurnDoesNotResetSwarmDeadlock(t *testing.T) {
 	if !a.handleChildLogLine(context.Background(), st, w2Err, launchTime, "a@example.invalid", model, trig, retried, swarmPaused, guardCache, assess) {
 		t.Fatal("second distinct worker pause must deadlock and trigger drain (worker send must NOT have reset deadlock state)")
 	}
+}
+
+func TestCrossFamilyActiveModelFamilyPropagationEndToEnd(t *testing.T) {
+	origSleep := autoSwapPaceSleep
+	origNow := autoSwapNow
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	now := time.Date(2026, 12, 3, 23, 14, 0, 0, time.UTC)
+	autoSwapNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		autoSwapPaceSleep = origSleep
+		autoSwapNow = origNow
+	})
+
+	labelLine := `I1203 23:14:01.000000 622 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (XHigh)"`
+	errLine := `E1203 23:14:15.000000 2229 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Third-party quota reached. Resets in 47h32m54s.: RESOURCE_EXHAUSTED`
+
+	t.Run("handleChildLogLine propagates ActiveModelFamily into assessRecover and outcome", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		st := &childLogWatchState{}
+		model := &sessionModel{}
+		trig := &childTrigger{}
+		retried := newRetriedErrorGate()
+		swarmPaused := newSwarmWorkerQuotaTracker()
+		guardCache := newReactiveGuardCache()
+		launchTime := now.Add(-10 * time.Second)
+
+		var gotInfo agyErrorInfo
+		var gotLabel, gotFamily string
+		assess := func(_ context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
+			gotInfo, gotLabel, gotFamily = info, label, family
+			return reactiveSwapDecision{Feasible: true}
+		}
+		if a.handleChildLogLine(context.Background(), st, labelLine, launchTime, "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess) {
+			t.Fatal("label line must not trigger drain")
+		}
+		if !a.handleChildLogLine(context.Background(), st, errLine, launchTime, "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess) {
+			t.Fatal("expected Third-party quota reached to trigger drain")
+		}
+		if gotInfo.ActiveModelFamily != "gemini" || gotLabel != "" || gotFamily != "claude" {
+			t.Fatalf("assessRecover saw (ActiveModelFamily=%q, label=%q, family=%q), want (\"gemini\", \"\", \"claude\")", gotInfo.ActiveModelFamily, gotLabel, gotFamily)
+		}
+		snap := trig.snapshot()
+		if snap.ActiveModelFamily != "gemini" || snap.Family != "claude" {
+			t.Fatalf("outcome = (ActiveModelFamily=%q, Family=%q), want (\"gemini\", \"claude\")", snap.ActiveModelFamily, snap.Family)
+		}
+	})
+
+	t.Run("handleChildLogLine wired to assessDrainForRecovery blocks 0 pct Gemini Akalak and drains when dual-family healthy backup exists", func(t *testing.T) {
+		runScenario := func(withHealthy bool) bool {
+			a, _, _ := newPhaseTestApp(t)
+			accs := NewAccounts()
+			tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 0, now)
+			seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+			accs.Set("tase10@example.invalid", tase10)
+
+			akalak := seedFamilyQuotaAccount("akalak@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 95, now)
+			seedModelCatalog(akalak, []string{"gemini-4-neon"}, nil, now)
+			accs.Set("akalak@example.invalid", akalak)
+
+			if withHealthy {
+				healthy := seedFamilyQuotaAccount("healthy@example.invalid", "g1-ultra-tier", "Google AI Ultra", 60, 80, now)
+				seedModelCatalog(healthy, []string{"gemini-4-neon"}, nil, now)
+				accs.Set("healthy@example.invalid", healthy)
+			}
+			if err := a.store.Save(accs); err != nil {
+				t.Fatal(err)
+			}
+			settings, _ := a.loadSettings()
+			settings.AutoSwap.Enabled = true
+			settings.AutoSwap.SwitchInPct = 25
+			settings.AutoSwap.SwitchOutPct = 5
+			settings.Quota.CandidateStaleSeconds = 3600
+			if err := a.store.SaveSettings(settings); err != nil {
+				t.Fatal(err)
+			}
+			_ = a.credentials.ApplyWithoutReload(context.Background(), getString(tase10, "token_data"), "tase10@example.invalid")
+
+			s := &runNowSession{
+				opts:     extendedOptions{RunArgs: []string{"--model", "gemini-4-neon"}},
+				settings: settings,
+				cwd:      t.TempDir(),
+			}
+			st := &childLogWatchState{}
+			model := &sessionModel{}
+			trig := &childTrigger{}
+			retried := newRetriedErrorGate()
+			swarmPaused := newSwarmWorkerQuotaTracker()
+			guardCache := newReactiveGuardCache()
+			assess := func(checkCtx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision {
+				return a.assessDrainForRecovery(checkCtx, s, recoveryHistory{}, "tase10@example.invalid", info, label, family, now)
+			}
+			a.handleChildLogLine(context.Background(), st, labelLine, now.Add(-10*time.Second), "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess)
+			return a.handleChildLogLine(context.Background(), st, errLine, now.Add(-10*time.Second), "tase10@example.invalid", model, trig, retried, swarmPaused, guardCache, assess)
+		}
+		if runScenario(false) {
+			t.Fatal("must NOT drain live Gemini session when only 0 pct Gemini Akalak has Claude quota")
+		}
+		if !runScenario(true) {
+			t.Fatal("must drain once dual-family healthy backup (60% Gemini, 80% Claude) exists")
+		}
+	})
+
+	t.Run("recoverRunNow propagates child ActiveModelFamily to reject Akalak and pick healthy backup", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		accs := NewAccounts()
+		tase10 := seedFamilyQuotaAccount("tase10@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 0, now)
+		seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tase10@example.invalid", tase10)
+
+		akalak := seedFamilyQuotaAccount("akalak@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 95, now)
+		seedModelCatalog(akalak, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("akalak@example.invalid", akalak)
+
+		healthy := seedFamilyQuotaAccount("healthy@example.invalid", "g1-ultra-tier", "Google AI Ultra", 60, 80, now)
+		seedModelCatalog(healthy, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("healthy@example.invalid", healthy)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.Enabled = true
+		settings.AutoSwap.MinDwellSeconds = 0
+		settings.AutoSwap.SwitchInPct = 25
+		settings.AutoSwap.SwitchOutPct = 5
+		settings.AutoSwap.HandoffMode = "clean-summary"
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(tase10, "token_data"), "tase10@example.invalid")
+
+		s := &runNowSession{
+			opts:           extendedOptions{RunArgs: []string{"-p", "continue task"}},
+			settings:       settings,
+			command:        "agy",
+			handoffMode:    "clean-summary",
+			cwd:            a.paths.Home,
+			autoSwapActive: true,
+			ui:             newAutoSwapTransitionUI(&bytes.Buffer{}, false),
+		}
+		child := runChildOutcome{
+			Class:             agyErrClassQuota,
+			Trigger:           string(agyErrClassQuota),
+			Family:            "claude",
+			ActiveModelLabel:  "Gemini 4 Neon (XHigh)",
+			ActiveModelFamily: "gemini",
+		}
+		_, code, relaunch := a.recoverRunNow(context.Background(), s, child, recoveryHistory{}, 0, "tase10@example.invalid", "", s.opts.RunArgs)
+		if !relaunch || code != 0 {
+			t.Fatalf("recoverRunNow = (code=%d, relaunch=%v), want (0, true)", code, relaunch)
+		}
+		if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "healthy@example.invalid") {
+			t.Fatalf("expected recovery swap to healthy@example.invalid (not 0%%-Gemini akalak), got %q", got)
+		}
+	})
 }

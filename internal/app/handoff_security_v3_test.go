@@ -459,7 +459,7 @@ func TestHandoffV3AssetsUploadRedactionPathOrderUTF16PatchesAndPinnedPruning(t *
 		t.Fatalf("maxRetainedHandoffs = %d, want 40", maxRetainedHandoffs)
 	}
 	pruneHome := t.TempDir()
-	handoffsDir := filepath.Join(pruneHome, ".gemini", "agy-swap", "handoffs")
+	handoffsDir := filepath.Join(pruneHome, ".gemini", "handoffs")
 	mediaRoot := filepath.Join(handoffsDir, handoffMediaDirName)
 	chainsDir := filepath.Join(handoffsDir, handoffChainsDirName)
 	for _, d := range []string{handoffsDir, mediaRoot, chainsDir} {

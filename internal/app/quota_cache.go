@@ -105,6 +105,47 @@ func (s *Store) LoadQuotaCache() (*QuotaCache, error) {
 	return readQuotaCacheUnlocked(s.QuotaCachePath()), nil
 }
 
+type quotaCacheBackoffsOnly struct {
+	Schema   int `json:"schema"`
+	Accounts map[string]struct {
+		BackoffUntil string `json:"backoff_until,omitempty"`
+	} `json:"accounts"`
+}
+
+// LoadQuotaCacheBackoffs reads only normalized email -> backoff_until from
+// quota-cache.json without normalizing or copying full quota snapshots.
+func (s *Store) LoadQuotaCacheBackoffs() map[string]time.Time {
+	out := make(map[string]time.Time)
+	if s == nil {
+		return out
+	}
+	path := s.QuotaCachePath()
+	if strings.TrimSpace(path) == "" {
+		return out
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || len(bytes.TrimSpace(data)) == 0 {
+		return out
+	}
+	var raw quotaCacheBackoffsOnly
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return out
+	}
+	if raw.Schema != 0 && raw.Schema != quotaCacheSchema {
+		return out
+	}
+	for rawEmail, entry := range raw.Accounts {
+		email := normalizeEmail(rawEmail)
+		if email == "" {
+			continue
+		}
+		if ts, err := parseUTC(strings.TrimSpace(entry.BackoffUntil)); err == nil {
+			out[email] = ts
+		}
+	}
+	return out
+}
+
 func readQuotaCacheUnlocked(path string) *QuotaCache {
 	if strings.TrimSpace(path) == "" {
 		return newEmptyQuotaCache()

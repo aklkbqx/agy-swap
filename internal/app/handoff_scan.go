@@ -416,12 +416,16 @@ func isSyntheticAutoSwapPrompt(text string) bool {
 	}
 	lower := lowerASCII(trimmed)
 	for _, prefix := range []string{
+		"continuing the task cleanly",
+		"context budget is nearly exhausted and this session is preparing to checkpoint.",
+		"session restarted after an ",
 		"session auto-swapped",
 		"session moved to another account",
 		"session adopted the active account",
 		"session swapped to a user-approved fallback account",
 		"session restarted on the same account",
 		"session restarted after refreshing",
+		"resumed session failed",
 		"resumed cross-account session failed",
 		"previous relaunch with slash-mode prefix failed",
 		"account quota is nearly exhausted and agy-swap is preparing to switch accounts.",

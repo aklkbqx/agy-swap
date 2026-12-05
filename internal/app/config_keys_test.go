@@ -62,6 +62,7 @@ func TestSetConfigValueKeepsEveryKey(t *testing.T) {
 		{"auto_swap.handoff_max_bytes", "4096", func(s AppSettings) any { return s.AutoSwap.HandoffMaxBytes }, 4096, "4095", "value must be between 4096 and 65536"},
 		{"auto_swap.max_wait_seconds", "28800", func(s AppSettings) any { return s.AutoSwap.MaxWaitSeconds }, 28800, "28801", "value must be between 300 and 28800"},
 		{"auto_swap.model_policy", "same-model-only", func(s AppSettings) any { return s.AutoSwap.ModelPolicy }, "same-model-only", "x", "auto_swap.model_policy must be ask, same-model-only, or allow-fallback"},
+		{"auto_swap.same_account_model_policy", "auto", func(s AppSettings) any { return s.AutoSwap.SameAccountModelPolicy }, "auto", "x", "auto_swap.same_account_model_policy must be ask, auto, or off"},
 		{"auto_swap.model_prompt_timeout_seconds", "120", func(s AppSettings) any { return s.AutoSwap.ModelPromptTimeoutSeconds }, 120, "9", "value must be between 10 and 600"},
 		{"auto_swap.boot_gate_enabled", "false", func(s AppSettings) any { return s.AutoSwap.BootGateEnabledOrDefault() }, false, "x", "value must be true or false"},
 		{"auto_swap.boot_gate_min_gap_ms", "0", func(s AppSettings) any { return s.AutoSwap.BootGateMinGapMs }, 0, "15001", "value must be between 0 and 15000"},

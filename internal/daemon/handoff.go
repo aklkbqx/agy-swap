@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/store"
 )
@@ -181,7 +182,7 @@ func (h *HandoffEngine) WriteBrief(cwd, sourceProvider, targetProvider, goal, te
 	fullPath := filepath.Join(handoffDir, fileName)
 
 	var b strings.Builder
-	b.WriteString("# Cross-Provider Session Handoff (task-brain.handoff.v5)\n\n")
+	b.WriteString("# Session Handoff (task-brain.handoff.v5)\n\n")
 	fmt.Fprintf(&b, "- **Workspace:** `%s`\n", RedactHandoffText(cwd))
 	fmt.Fprintf(&b, "- **From Provider:** `%s`\n", RedactHandoffText(sourceProvider))
 	fmt.Fprintf(&b, "- **To Provider:** `%s`\n", RedactHandoffText(targetProvider))
@@ -196,9 +197,7 @@ func (h *HandoffEngine) WriteBrief(cwd, sourceProvider, targetProvider, goal, te
 	}
 
 	if tail := strings.TrimSpace(terminalTail); tail != "" {
-		if len(tail) > 4096 {
-			tail = tail[len(tail)-4096:]
-		}
+		tail = truncateTailUTF8(tail, 4096)
 		b.WriteString("## Recent Terminal Context (Redacted)\n\n```text\n")
 		b.WriteString(RedactHandoffText(tail))
 		b.WriteString("\n```\n\n")
@@ -234,4 +233,15 @@ func extractSlugFromFilename(name string) string {
 		}
 	}
 	return trimmed
+}
+
+func truncateTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }

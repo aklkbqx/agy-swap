@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.0.2' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.0.3' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -26,7 +26,15 @@ if ($Version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
   throw "Invalid release version: $Version"
 }
 $asset = "agy-swap_${tag}_windows_${arch}.exe"
-$base = if ([string]::IsNullOrWhiteSpace($env:AGY_SWAP_RELEASE_MIRROR)) { "https://github.com/aklkbqx/agy-swap/releases/download/$tag" } else { $env:AGY_SWAP_RELEASE_MIRROR.TrimEnd('/') }
+$base = if ([string]::IsNullOrWhiteSpace($env:AGY_SWAP_RELEASE_MIRROR)) {
+  "https://github.com/aklkbqx/agy-swap/releases/download/$tag"
+} else {
+  $mirror = $env:AGY_SWAP_RELEASE_MIRROR.Trim().TrimEnd('/')
+  if ($mirror -notmatch '^https://') {
+    throw "AGY_SWAP_RELEASE_MIRROR must use https://: $mirror"
+  }
+  $mirror
+}
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-swap-install-" + [guid]::NewGuid().ToString('N'))
 $target = Join-Path $TargetDir 'agy-swap.exe'
 $backup = "$target.bak"
@@ -75,7 +83,9 @@ try {
     Move-Item (Join-Path $tmp $asset) $target -Force
     if (Test-Path $backup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
   } catch {
-    if (Test-Path $backup) { Copy-Item $backup $target -Force }
+    if (Test-Path $backup) {
+      try { Copy-Item $backup $target -Force } catch {}
+    }
     throw
   }
   Write-Host "  [ok] Installed binary to $target" -ForegroundColor Green
@@ -92,9 +102,10 @@ try {
     $env:Path = "$TargetDir;$env:Path"
   }
 
+  $canonicalTarget = [System.IO.Path]::GetFullPath($target)
   $existingCmds = @(Get-Command agy-swap.exe -All -ErrorAction SilentlyContinue)
   foreach ($cmd in $existingCmds) {
-    if ($cmd.Source -and ($cmd.Source -ne $target) -and (Test-Path $cmd.Source)) {
+    if ($cmd.Source -and ([System.IO.Path]::GetFullPath($cmd.Source) -ine $canonicalTarget) -and (Test-Path $cmd.Source)) {
       try {
         Remove-Item $cmd.Source -Force -ErrorAction Stop
         Write-Host "  [ok] Removed shadowed binary at $($cmd.Source)" -ForegroundColor Yellow

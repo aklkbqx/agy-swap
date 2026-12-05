@@ -2,6 +2,8 @@ package app
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -235,12 +237,33 @@ func TestRunRecoveryResumeNeverCarriesConversationToAnotherAccount(t *testing.T)
 }
 
 func TestRunRecoveryResumeKeepsConversationOnSameAccount(t *testing.T) {
+	reset := isoTime(time.Now().UTC().Add(4 * time.Hour))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "loadCodeAssist"):
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"p","paidTier":{"id":"g1-ultra-tier"}}`))
+		case strings.HasSuffix(r.URL.Path, "retrieveUserQuotaSummary"):
+			_, _ = w.Write([]byte(`{"groups":[{"displayName":"Gemini","buckets":[{"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9,"resetTime":"` + reset + `"}]}]}`))
+		case strings.HasSuffix(r.URL.Path, "fetchAvailableModels"):
+			_, _ = w.Write([]byte(`{"models":{"gemini-4-neon":{}}}`))
+		case strings.HasSuffix(r.URL.Path, "oauth"):
+			_, _ = w.Write([]byte(`{"access_token":"tok-refreshed","expires_in":3600}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
 	marker := filepath.Join(t.TempDir(), "failed-once")
-	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: generating and executing: transport error (Unavailable, HTTP 503): upstream connect error`
+	line := `E1130 13:13:33.581824 1 errorreport.go:282] agent executor error: transport error (Unauthenticated, HTTP 401): Request had invalid authentication credentials.`
 	guarded := `'; [ -e ` + shellQuoteDouble(marker) + ` ] && { echo CONTINUED; exit 0; }; touch ` + shellQuoteDouble(marker) + `; echo '` + line
-	code, launches, errOut := recoveryRunHarnessWith(t, guarded, "ab", resumeMode(false), "--resume", "conv-owned-by-a")
+	code, launches, errOut := recoveryRunHarnessSeeded(t, guarded, "ab", func(a *Application) {
+		a.http.cloudAPI = srv.URL + "/"
+		a.http.oauthURL = srv.URL + "/oauth"
+	}, resumeMode(false), "--resume", "conv-owned-by-a")
 	if code != 0 {
-		t.Fatalf("retry must recover, code=%d err=%q", code, errOut)
+		t.Fatalf("refresh must recover, code=%d err=%q", code, errOut)
 	}
 	if len(launches) != 2 || !strings.HasPrefix(launches[1], "a ") {
 		t.Fatalf("want two launches on a, got %q", launches)

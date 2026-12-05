@@ -17,6 +17,9 @@
 
 [English](../../README.md) · [ไทย](README.th.md) · [日本語](README.ja.md) · **简体中文** · [한국어](README.ko.md) · [中文主页](https://agy-swap.aklkbqx.com/zh/) · [专题指南 (英文)](https://agy-swap.aklkbqx.com/guides/) · [Reference](../reference.md)
 
+> [!WARNING]
+> **封号风险:** 轮换或自动切换多个 Google 账号可能违反 Google 多账号规则，触发 `VERIFY` 验证或导致封号。请自行承担使用风险。
+
 ![在 agy-swap 中切换账号](../assets/switch.gif)
 
 ## 功能速览
@@ -64,7 +67,7 @@ agy-swap run --auto-swap      # 可选：启用受监管的自动配额切换运
 ## v3.0 重点更新
 
 - 全新重写的 112 列 Obsidian 终端控制台，整合多配额池仪表区与单行账号表格，支持窄窗口与 ASCII 回退、按 `L` 实时切换五种界面语言（EN/TH/JA/KO/ZH）以及默认空闲 `0fps` 与 `M` 动效开关。
-- 受监管 `auto-swap` 支持在 macOS 和 Linux 的交互会话中于回合边界（`turn-boundary`）提前压缩空闲上下文（若开始输入会立即中止，不清空输入内容），超时或 Windows 自动回退到响应式切换，并在 `~/.gemini/agy-swap/handoffs/` 生成 `0600` 权限的 48 KB 脱敏摘要加最高 192 KB 私有上下文。
+- 受监管 `auto-swap` 支持在 macOS 和 Linux 的交互会话中于回合边界（`turn-boundary`）提前压缩空闲上下文（若开始输入会立即中止，不清空输入内容），超时或 Windows 自动回退到响应式切换，并在 `~/.gemini/handoffs/` 生成 `0600` 权限的 48 KB 脱敏摘要加最高 192 KB 私有上下文。
 - 同账号临时错误恢复后自动使用 `--resume` 继续原会话；Pro/Ultra 付费账号支持按需开启跨账号 `--resume`，首轮失败时自动回退到已准备的脱敏摘要。
 - 强化账号安全与多终端稳定性：新增 `account protect`、遇到 `VERIFY` 或条款中断立即触发熔断、按账号隔离 HTTP 传输、异步 IDE hub 重载以及 `agy-swap sessions` / `auto-swap sessions`。
 

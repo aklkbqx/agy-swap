@@ -11,7 +11,7 @@ trap 'git -C "$root/site" worktree remove --force "$work/src" >/dev/null 2>&1 ||
 git -C "$root/site" worktree add --detach "$work/src" "v$version" >/dev/null
 (cd "$work/src" && bun install --frozen-lockfile >/dev/null && bun run build >/dev/null)
 waited=0
-until curl -fsS --max-time 10 "$base/" 2>/dev/null | grep -q "\"softwareVersion\": \"v$version\""; do
+until curl -fsS --max-time 10 "$base/?v=v$version" 2>/dev/null | grep -q "\"softwareVersion\": \"v$version\""; do
   if [ "$waited" -ge "$wait_seconds" ]; then
     echo "production never reported v$version within ${wait_seconds}s" >&2
     exit 1

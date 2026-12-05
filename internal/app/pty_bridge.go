@@ -1002,7 +1002,7 @@ func parsePTYBannerResetDuration(text string) time.Duration {
 		if len(matches[i]) < 2 {
 			continue
 		}
-		if dur, ok := parseDuration(matches[i][1]); ok && dur > 0 {
+		if dur, ok := parseDurationWithMax(matches[i][1], maxClassifyResetDuration); ok && dur > 0 {
 			return dur
 		}
 	}
@@ -1090,7 +1090,7 @@ func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
 		}
 		lower := strings.ToLower(blockText)
 		class := agyErrClassRateLimit
-		if strings.Contains(lower, "quota") || resetDur > 5*time.Minute {
+		if classifyAgyErrorMessage(lower) == agyErrClassQuota || (!strings.Contains(lower, "model_capacity_exhausted") && resetDur > longQuotaResetThreshold) {
 			class = agyErrClassQuota
 		}
 		info := agyErrorInfo{

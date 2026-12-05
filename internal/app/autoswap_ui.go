@@ -141,6 +141,8 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 		actionWord = "restarted on"
 	case "restored":
 		actionWord = "restored session"
+	case "model_switched":
+		actionWord = "switched model on"
 	}
 
 	details := make([]string, 0, 2)

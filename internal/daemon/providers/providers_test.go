@@ -394,3 +394,75 @@ func TestAgyEligibilityStateDeterministicSlotsAndGeminiHealthPreservation(t *tes
 		}
 	}
 }
+
+func TestClaudeSwapSwitchedFalseAndIsolatedDryRun(t *testing.T) {
+	home := t.TempDir()
+	runner := &fakeRunner{
+		bins: map[string]string{"cswap": "/usr/local/bin/cswap", "codex": "/usr/local/bin/codex"},
+		runFn: func(name string, args ...string) ([]byte, []byte, int, error) {
+			if strings.HasSuffix(name, "cswap") && len(args) > 0 && args[0] == "switch" {
+				return []byte(`{"switched":false,"reason":"cooldown"}`), nil, 0, nil
+			}
+			return nil, nil, 0, nil
+		},
+	}
+	claude := NewClaudeAdapter(runner)
+	if _, err := claude.Swap(context.Background(), SwapRequest{Provider: "claude", Account: "work"}); err == nil {
+		t.Fatalf("expected error when cswap switch exits 0 with switched:false")
+	}
+
+	// DryRun on isolated swaps must return Switched:false, Reason:"dry_run".
+	dryClaude, err := claude.Swap(context.Background(), SwapRequest{Provider: "claude", Account: "work", Mode: "isolated", DryRun: true})
+	if err != nil || dryClaude.Switched || dryClaude.Reason != "dry_run" {
+		t.Fatalf("claude isolated dry-run = %+v (err=%v), want Switched=false Reason=dry_run", dryClaude, err)
+	}
+
+	codex := NewCodexAdapter(home, runner)
+	_ = os.MkdirAll(filepath.Join(home, ".codex"), 0o700)
+	_ = os.WriteFile(filepath.Join(home, ".codex", "registry.json"), []byte(`{"accounts":[{"id":"work","active":true}]}`), 0o600)
+	dryCodex, err := codex.Swap(context.Background(), SwapRequest{Provider: "codex", Account: "work", Mode: "isolated", DryRun: true})
+	if err != nil || dryCodex.Switched || dryCodex.Reason != "dry_run" {
+		t.Fatalf("codex isolated dry-run = %+v (err=%v), want Switched=false Reason=dry_run", dryCodex, err)
+	}
+
+	gem := NewGeminiAdapter(home, nil, runner)
+	dryGem, err := gem.Swap(context.Background(), SwapRequest{Provider: "gemini", Account: "env:GEMINI_API_KEY", Mode: "isolated", DryRun: true})
+	if err != nil || dryGem.Switched || dryGem.Reason != "dry_run" {
+		t.Fatalf("gemini isolated dry-run = %+v (err=%v), want Switched=false Reason=dry_run", dryGem, err)
+	}
+
+	gen := NewGenericAdapter(GenericProviderSpec{ID: "kimi", Binary: "kimi"}, runner)
+	dryGen, err := gen.Swap(context.Background(), SwapRequest{Provider: "kimi", Account: "work", Mode: "isolated", DryRun: true})
+	if err != nil || dryGen.Switched || dryGen.Reason != "dry_run" {
+		t.Fatalf("generic isolated dry-run = %+v (err=%v), want Switched=false Reason=dry_run", dryGen, err)
+	}
+}
+
+func TestGeminiAPIKeyClearsOAuthActiveFlag(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(home, ".gemini"), 0o700)
+	_ = os.WriteFile(filepath.Join(home, ".gemini", "oauth_creds.json"), []byte(`{"access_token":"tok"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(home, ".gemini", "google_accounts.json"), []byte(`{"active":"oauth@example.com"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(cfgDir, "accounts.json"), []byte(`{"active":"oauth@example.com","accounts":{"oauth@example.com":{"email":"oauth@example.com"}}}`), 0o600)
+	t.Setenv("GEMINI_API_KEY", "test-key")
+
+	agy := NewAgyAdapter(nil, home, cfgDir, nil)
+	gem := NewGeminiAdapter(home, agy, nil)
+	snap, err := gem.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("gemini Snapshot: %v", err)
+	}
+	activeCount := 0
+	for _, acc := range snap.Accounts {
+		if acc.Active {
+			activeCount++
+			if acc.ID != "env:GEMINI_API_KEY" {
+				t.Fatalf("expected only env:GEMINI_API_KEY active, got %q", acc.ID)
+			}
+		}
+	}
+	if activeCount != 1 {
+		t.Fatalf("expected exactly 1 active account, got %d (%+v)", activeCount, snap.Accounts)
+	}
+}

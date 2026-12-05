@@ -210,8 +210,8 @@ func TestCircuitBreakerFailClosedToSVerifyAndSuspendedPreserved(t *testing.T) {
 			t.Fatalf("expected circuit_open decision, got %+v", dec)
 		}
 		st := a.loadAutoSwapState()
-		if !st.CircuitOpen || !strings.Contains(st.CircuitReason, "b@example.invalid") {
-			t.Fatalf("expected CircuitOpen=true persisted on reactive probe suspended discovery, got %+v", st)
+		if st.CircuitOpen {
+			t.Fatalf("expected read-only reactive probe not to persist CircuitOpen=true, got %+v", st)
 		}
 	})
 

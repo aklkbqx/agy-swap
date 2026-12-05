@@ -109,6 +109,7 @@ type SwapRequest struct {
 	NoRestartIDE bool   `json:"no_restart_ide,omitempty"`
 	Force        bool   `json:"force,omitempty"`
 	DryRun       bool   `json:"dry_run,omitempty"`
+	Automated    bool   `json:"automated,omitempty"`
 }
 
 // SwapResult summarizes the outcome of a switch or isolated launch preparation.
@@ -244,7 +245,7 @@ func RecommendStickyFillFirst(accounts []AccountSnapshot, stickyFloorPct float64
 		if !acc.Active || !acc.Eligible || acc.Disabled {
 			continue
 		}
-		if acc.RemainingPct != nil && *acc.RemainingPct >= stickyFloorPct {
+		if acc.RemainingPct == nil || *acc.RemainingPct >= stickyFloorPct {
 			return acc.ID
 		}
 	}

@@ -18,30 +18,31 @@ import (
 )
 
 type Application struct {
-	Version               string
-	demo                  bool
-	renderClock           func() time.Time
-	BuildID               string
-	In                    io.Reader
-	Out, Err              io.Writer
-	lineReader            *bufio.Reader
-	lineReaderMu          sync.Mutex
-	paths                 Paths
-	store                 *Store
-	credentials           *Credentials
-	vault                 AccountVault
-	http                  *HTTPService
-	quota                 *QuotaService
-	color                 bool
-	p                     palette
-	stdinTTY, stdoutTTY   bool
-	loginCommand          func(context.Context) *exec.Cmd
-	openURL               func(context.Context, string) error
-	loginTimeout          time.Duration
-	loginPollInterval     time.Duration
-	inTUISuspend          bool
-	reconciledAccounts    *Accounts
-	modelMismatchPrompter func(context.Context, modelMismatchSummary, time.Duration) (modelMismatchChoice, error)
+	Version                  string
+	demo                     bool
+	renderClock              func() time.Time
+	BuildID                  string
+	In                       io.Reader
+	Out, Err                 io.Writer
+	lineReader               *bufio.Reader
+	lineReaderMu             sync.Mutex
+	paths                    Paths
+	store                    *Store
+	credentials              *Credentials
+	vault                    AccountVault
+	http                     *HTTPService
+	quota                    *QuotaService
+	color                    bool
+	p                        palette
+	stdinTTY, stdoutTTY      bool
+	loginCommand             func(context.Context) *exec.Cmd
+	openURL                  func(context.Context, string) error
+	loginTimeout             time.Duration
+	loginPollInterval        time.Duration
+	inTUISuspend             bool
+	reconciledAccounts       *Accounts
+	modelMismatchPrompter    func(context.Context, modelMismatchSummary, time.Duration) (modelMismatchChoice, error)
+	sameAccountModelPrompter func(context.Context, sameAccountModelSummary, time.Duration) (sameAccountModelChoice, error)
 }
 
 const (
@@ -223,7 +224,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
                  doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
-                 history,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,install-agy,donate} ...
+                 history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,install-agy,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
 
@@ -254,6 +255,7 @@ extended commands:
   target              Check experimental CLI/IDE target adapters
   run                 Launch a configured CLI target (e.g. 'agy-swap run -c', '--auto-swap')
   sessions            List active/idle local agy sessions and macOS session budget
+  logs                Show recent supervisor diagnostic journal events
   auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
   serve               Run the loopback multi-provider swap daemon ('serve plist' prints LaunchAgent XML)
   install-agy         Download, verify, and install the Antigravity CLI (agy)

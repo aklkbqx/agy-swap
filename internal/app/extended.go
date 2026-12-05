@@ -38,7 +38,10 @@ type extendedOptions struct {
 	RunArgs         []string
 	Interval        time.Duration
 	Limit           int
+	LimitSet        bool
 	Threshold       int
+	PID             int
+	Stage           string
 }
 
 func isExtendedCommand(argv []string) bool {
@@ -55,7 +58,7 @@ func isExtendedCommand(argv []string) bool {
 			continue
 		}
 		switch arg {
-		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "install-agy", "install", "agy", "donate", "sponsor":
+		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "install-agy", "install", "agy", "donate", "sponsor":
 			return true
 		default:
 			return false
@@ -125,12 +128,19 @@ func applyExtendedValidatedFlag(arg string, value string, opts *extendedOptions)
 			return errors.New("limit must be between 1 and 10000")
 		}
 		opts.Limit = limit
+		opts.LimitSet = true
 	case "--threshold":
 		threshold, parseErr := strconv.Atoi(value)
 		if parseErr != nil || threshold < 0 || threshold > 100 {
 			return errors.New("threshold must be between 0 and 100")
 		}
 		opts.Threshold = threshold
+	case "--pid":
+		pid, parseErr := strconv.Atoi(value)
+		if parseErr != nil || pid < 1 {
+			return errors.New("pid must be a positive integer")
+		}
+		opts.PID = pid
 	}
 	return nil
 }
@@ -150,6 +160,7 @@ func applyExtendedValueFlag(arg string, take func() (string, error), opts *exten
 		"--tag":        {&opts.Tag, true},
 		"--mode":       {&opts.Mode, false},
 		"--policy":     {&opts.Policy, false},
+		"--stage":      {&opts.Stage, true},
 	}
 	if spec, ok := strFlags[arg]; ok {
 		value, err := take()
@@ -162,7 +173,7 @@ func applyExtendedValueFlag(arg string, take func() (string, error), opts *exten
 		*spec.dst = value
 		return true, nil
 	}
-	if !oneOf(arg, "--family", "--handoff", "--reserve", "--interval", "--limit", "--threshold") {
+	if !oneOf(arg, "--family", "--handoff", "--reserve", "--interval", "--limit", "--threshold", "--pid") {
 		return false, nil
 	}
 	value, err := take()
@@ -241,7 +252,7 @@ func normalizeExtendedArgv(argv []string) []string {
 
 func extendedOptionTakesValue(arg string) bool {
 	switch arg {
-	case "--passphrase", "--output", "--dir", "-d", "--account", "--target", "--profile", "--family", "--tag", "--mode", "--handoff", "--interval", "--limit", "--threshold", "--policy", "--reserve":
+	case "--passphrase", "--output", "--dir", "-d", "--account", "--target", "--profile", "--family", "--tag", "--mode", "--handoff", "--interval", "--limit", "--threshold", "--policy", "--reserve", "--pid", "--stage":
 		return true
 	default:
 		return false
@@ -293,7 +304,7 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		return 0
 	}
 	switch command {
-	case "completion", "doctor", "donate", "sponsor", "history", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
+	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
 	default:
 		a.reconcileActiveSession(ctx)
 	}
@@ -321,6 +332,8 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		code = a.cmdWatch(ctx, opts, positional)
 	case "history":
 		code = a.cmdHistory(opts, positional)
+	case "logs":
+		code = a.cmdLogs(opts, positional)
 	case "stats":
 		code = a.cmdHistoryStats(opts)
 	case "forecast":

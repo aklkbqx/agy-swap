@@ -80,6 +80,10 @@ type AutoSwapConfig struct {
 	// ModelPolicy controls how auto-swap handles accounts lacking the session's model
 	// or with an unknown catalog: "ask" (default), "same-model-only", or "allow-fallback".
 	ModelPolicy string `json:"model_policy,omitempty"`
+	// SameAccountModelPolicy controls how auto-swap handles pool exhaustion on
+	// the active account when another pool on that same account still has usable
+	// quota: "ask" (default), "auto", or "off".
+	SameAccountModelPolicy string `json:"same_account_model_policy,omitempty"`
 	// ModelPromptTimeoutSeconds bounds how long interactive model-mismatch prompts
 	// wait for a choice before falling back to the safe default (wait or stop).
 	ModelPromptTimeoutSeconds int `json:"model_prompt_timeout_seconds,omitempty"`
@@ -103,10 +107,10 @@ const (
 	maxMaxWaitSeconds         = 28800
 	minBootGateMinGapMs       = 0
 	maxBootGateMinGapMs       = 15000
-	defaultBootGateMinGapMs   = 2000
+	defaultBootGateMinGapMs   = 1000
 	minBootGateHoldCapMs      = 2000
 	maxBootGateHoldCapMs      = 30000
-	defaultBootGateHoldCapMs  = 8000
+	defaultBootGateHoldCapMs  = 3000
 	minSwarmDrainDeadlineSec  = 15
 	maxSwarmDrainDeadlineSec  = 600
 	defaultSwarmDrainDeadline = 120
@@ -233,6 +237,7 @@ func defaultSettings() AppSettings {
 			ReadinessDeadlineMs:            10000,
 			AccountCooldownAfter429Seconds: 900,
 			ModelPolicy:                    "ask",
+			SameAccountModelPolicy:         "ask",
 			ModelPromptTimeoutSeconds:      60,
 			BootGateEnabled:                boolPtr(true),
 			BootGateMinGapMs:               defaultBootGateMinGapMs,
@@ -489,6 +494,12 @@ func normalizeAutoSwapModelPolicy(c *AutoSwapConfig, defaults AutoSwapConfig) er
 	}
 	if !oneOf(c.ModelPolicy, "ask", "same-model-only", "allow-fallback") {
 		return errors.New("auto_swap model_policy must be ask, same-model-only, or allow-fallback")
+	}
+	if strings.TrimSpace(c.SameAccountModelPolicy) == "" {
+		c.SameAccountModelPolicy = defaults.SameAccountModelPolicy
+	}
+	if !oneOf(c.SameAccountModelPolicy, "ask", "auto", "off") {
+		return errors.New("auto_swap same_account_model_policy must be ask, auto, or off")
 	}
 	if c.ModelPromptTimeoutSeconds <= 0 {
 		c.ModelPromptTimeoutSeconds = defaults.ModelPromptTimeoutSeconds

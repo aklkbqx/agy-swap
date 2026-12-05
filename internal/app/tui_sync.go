@@ -365,8 +365,8 @@ func (s *tuiState) dueEmailsForMode(now time.Time, tried map[string]time.Time, b
 		if getString(account, "token_data") == "" && getString(account, "secret_ref") == "" {
 			continue // nothing to read with
 		}
-		if _, ineligible := accountEligibility(account); ineligible {
-			continue // never poll VERIFY or SUSPENDED accounts automatically
+		if _, ineligible := accountEligibility(account); ineligible || isAccountReauthRequired(account) {
+			continue // never poll VERIFY, SUSPENDED, or reauth_required accounts automatically
 		}
 		active := strings.EqualFold(email, s.active)
 		if active && activity && !backoff(email).After(now) {
@@ -410,7 +410,7 @@ func (s *tuiState) passiveLimitRefreshEmails(now time.Time, tried map[string]tim
 		if account == nil || (getString(account, "token_data") == "" && getString(account, "secret_ref") == "") {
 			return nil
 		}
-		if _, ineligible := accountEligibility(account); ineligible {
+		if _, ineligible := accountEligibility(account); ineligible || isAccountReauthRequired(account) {
 			return nil
 		}
 		if backoff != nil && backoff(email).After(now) {
@@ -459,6 +459,7 @@ type tuiRefreshCoordinator struct {
 	refreshQuiet bool
 	revision     uint64
 	cancelFn     context.CancelFunc
+	wg           sync.WaitGroup
 }
 
 func newTUIRefreshCoordinator(workerCtx context.Context, a *Application, state *tuiState, events chan<- tuiEvent, render, accountsChanged func()) *tuiRefreshCoordinator {
@@ -478,6 +479,10 @@ func (r *tuiRefreshCoordinator) setWorkerContext(ctx context.Context) {
 
 func (r *tuiRefreshCoordinator) busy() bool {
 	return r.refreshing
+}
+
+func (r *tuiRefreshCoordinator) wait() {
+	r.wg.Wait()
 }
 
 func (r *tuiRefreshCoordinator) cancelCurrent() {
@@ -517,7 +522,9 @@ func (r *tuiRefreshCoordinator) startFor(emails []string, force, quiet, syncLogs
 			r.render()
 		}
 	}
+	r.wg.Add(1)
 	go func() {
+		defer r.wg.Done()
 		defer cancel()
 		r.runRefreshWorker(reqCtx, revision, emails, force, syncLogs)
 	}()

@@ -637,7 +637,7 @@ func TestProactiveCompactorReachesVerifySwapReadyForUnhydratedTier3Backup(t *tes
 		t.Fatal("expected eligibleWithContext to pass so attemptOutcome runs verifySwapReady")
 	}
 	outcome := comp.attemptOutcome(context.Background(), make(chan struct{}), sess, plan)
-	if !verifyCalled || outcome != compactOutcomeSubmitted {
-		t.Fatalf("verifyCalled=%v outcome=%v, want true + compactOutcomeSubmitted (without injecting /compact)", verifyCalled, outcome)
+	if !verifyCalled || outcome != compactOutcomeBackoff {
+		t.Fatalf("verifyCalled=%v outcome=%v, want true + compactOutcomeBackoff (without injecting /compact)", verifyCalled, outcome)
 	}
 }

@@ -38,17 +38,14 @@ func TestLiveNativeTUISwitchAndCleanup(t *testing.T) {
 	}
 	defer func() { _ = conn.CloseNow() }()
 	seen := ""
-	for !strings.Contains(seen, "Alpha User") {
+	for !strings.Contains(seen, "Alpha User") || !strings.Contains(seen, "● active") || !strings.Contains(seen, "Quit") {
 		_, data, readErr := conn.Read(ctx)
 		if readErr != nil {
 			t.Fatalf("native initial frame: %v", readErr)
 		}
 		seen += string(data)
 	}
-	// Beta User (Ultra) sorts above Alpha User (Pro, active), so Up selects Beta.
-	if writeErr := conn.Write(ctx, websocket.MessageBinary, []byte("\x1b[A")); writeErr != nil {
-		t.Fatal(writeErr)
-	}
+	// Beta User (Ultra) sorts first (01 / 03) and is initially selected, so Enter opens Switch to Beta User.
 	if writeErr := conn.Write(ctx, websocket.MessageBinary, []byte("\r")); writeErr != nil {
 		t.Fatal(writeErr)
 	}

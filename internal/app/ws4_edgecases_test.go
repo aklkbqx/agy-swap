@@ -89,17 +89,17 @@ func TestZeroProgressBreakerUsesOrConditionAndDedupesSameAccount(t *testing.T) {
 	if tripped := st.recordZeroProgressSwap(0, 120*time.Second, false); tripped || st.ConsecutiveZeroProgress != 0 {
 		t.Fatalf("0 turns in 120s must not count as crash loop, got tripped=%v count=%d", tripped, st.ConsecutiveZeroProgress)
 	}
-	// 0 turns in 30s on acct-a -> count=1.
-	if tripped := st.recordZeroProgressSwapForAccount("acct-a@example.invalid", 0, 30*time.Second, false, now); tripped || st.ConsecutiveZeroProgress != 1 {
-		t.Fatalf("1st zero-progress on acct-a got tripped=%v count=%d, want false & 1", tripped, st.ConsecutiveZeroProgress)
+	// 0 turns in 30s on acct-a -> per-account count=1.
+	if tripped := st.recordZeroProgressSwapForAccount("acct-a@example.invalid", 0, 30*time.Second, false, now); tripped || st.AccountZeroProgress["acct-a@example.invalid"] != 1 || st.CircuitOpen {
+		t.Fatalf("1st zero-progress on acct-a got tripped=%v count=%d circuitOpen=%v", tripped, st.AccountZeroProgress["acct-a@example.invalid"], st.CircuitOpen)
 	}
-	// Sibling terminal failing on the SAME acct-a 5s later -> deduped, must NOT trip!
-	if tripped := st.recordZeroProgressSwapForAccount("acct-a@example.invalid", 0, 25*time.Second, false, now.Add(5*time.Second)); tripped || st.ConsecutiveZeroProgress != 1 || st.CircuitOpen {
+	// Sibling terminal failing on the SAME acct-a 5s later -> deduped, must NOT increment!
+	if tripped := st.recordZeroProgressSwapForAccount("acct-a@example.invalid", 0, 25*time.Second, false, now.Add(5*time.Second)); tripped || st.AccountZeroProgress["acct-a@example.invalid"] != 1 || st.CircuitOpen {
 		t.Fatalf("sibling terminal failure on same acct-a must be deduped, got tripped=%v state=%+v", tripped, st)
 	}
-	// Failure on DIFFERENT acct-b 20s later -> count=2, trips circuit!
-	if tripped := st.recordZeroProgressSwapForAccount("acct-b@example.invalid", 0, 20*time.Second, false, now.Add(20*time.Second)); !tripped || !st.CircuitOpen || st.ConsecutiveZeroProgress != 2 {
-		t.Fatalf("2nd distinct zero-progress on acct-b must trip circuit, got tripped=%v state=%+v", tripped, st)
+	// Failure on DIFFERENT acct-b 20s later -> per-account count=1 for acct-b, no global CircuitOpen!
+	if tripped := st.recordZeroProgressSwapForAccount("acct-b@example.invalid", 0, 20*time.Second, false, now.Add(20*time.Second)); tripped || st.CircuitOpen || st.AccountZeroProgress["acct-b@example.invalid"] != 1 {
+		t.Fatalf("zero-progress on acct-b must scope per-account without tripping global circuit, got tripped=%v state=%+v", tripped, st)
 	}
 }
 

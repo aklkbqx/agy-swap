@@ -28,8 +28,16 @@ const (
 
 const maxChainMetadataBytes = 1024 * 1024
 
+func handoffBaseDir(home string) string {
+	return filepath.Join(strings.TrimSpace(home), ".gemini", "handoffs")
+}
+
+func legacyHandoffBaseDir(home string) string {
+	return filepath.Join(strings.TrimSpace(home), ".gemini", "agy-swap", "handoffs")
+}
+
 // EnsureHandoffStagingDir creates a private 0700 staging directory under
-// ~/.gemini/agy-swap/handoffs/media/<slug>-<ts> shared by uploads, artifacts,
+// ~/.gemini/handoffs/media/<slug>-<ts> shared by uploads, artifacts,
 // and rescued worktree patches so pruneOldHandoffs manages their lifecycle together.
 func EnsureHandoffStagingDir(home, cwd string) (string, error) {
 	home = strings.TrimSpace(home)
@@ -37,7 +45,7 @@ func EnsureHandoffStagingDir(home, cwd string) (string, error) {
 		return "", fmt.Errorf("home directory is empty")
 	}
 	stagingID := fmt.Sprintf("%s-%d", handoffSlug(cwd), time.Now().UTC().UnixNano())
-	stagingDir := filepath.Join(home, ".gemini", "agy-swap", "handoffs", handoffMediaDirName, stagingID)
+	stagingDir := filepath.Join(handoffBaseDir(home), handoffMediaDirName, stagingID)
 	if err := ensurePrivateDir(stagingDir); err != nil {
 		return "", err
 	}
@@ -563,7 +571,7 @@ func writeHandoffBriefWithContextAndProtectedMedia(
 	if home == "" {
 		return "", "", fmt.Errorf("home directory is empty")
 	}
-	dir := filepath.Join(home, ".gemini", "agy-swap", "handoffs")
+	dir := handoffBaseDir(home)
 	if mkdirErr := ensurePrivateDir(dir); mkdirErr != nil {
 		return "", "", mkdirErr
 	}
@@ -591,6 +599,9 @@ func writeHandoffBriefWithContextAndProtectedMedia(
 		recordPinnedPathRef(p, mediaPrefix, protectBriefStems, protectMediaNames)
 	}
 	pruneOldHandoffsProtected(dir, maxRetainedHandoffs, maxHandoffTotalBytes, protectBriefStems, protectMediaNames)
+	if legacyDir := legacyHandoffBaseDir(home); legacyDir != dir {
+		pruneOldHandoffsProtected(legacyDir, maxRetainedHandoffs, maxHandoffTotalBytes, protectBriefStems, protectMediaNames)
+	}
 	return briefPath, contextPath, nil
 }
 
@@ -825,34 +836,39 @@ func dirSizeBytes(root string) int64 {
 func collectPinnedHandoffRefs(dir string) (pinnedBriefStems map[string]bool, pinnedMediaNames map[string]bool) {
 	pinnedBriefStems = map[string]bool{}
 	pinnedMediaNames = map[string]bool{}
-	chainsDir := filepath.Join(dir, handoffChainsDirName)
-	entries, err := os.ReadDir(chainsDir)
-	if err != nil {
-		return pinnedBriefStems, pinnedMediaNames
-	}
 	mediaPrefix := filepath.ToSlash(filepath.Clean(filepath.Join(dir, handoffMediaDirName))) + "/"
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+	chainDirs := []string{filepath.Join(dir, handoffChainsDirName)}
+	if legacyChains := filepath.Join(filepath.Dir(dir), "agy-swap", "handoffs", handoffChainsDirName); legacyChains != chainDirs[0] {
+		chainDirs = append(chainDirs, legacyChains)
+	}
+	for _, chainsDir := range chainDirs {
+		entries, err := os.ReadDir(chainsDir)
+		if err != nil {
 			continue
 		}
-		chainPath := filepath.Join(chainsDir, e.Name())
-		linfo, lerr := os.Lstat(chainPath)
-		if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || linfo.Size() <= 0 || linfo.Size() > maxChainMetadataBytes {
-			continue
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
+				continue
+			}
+			chainPath := filepath.Join(chainsDir, e.Name())
+			linfo, lerr := os.Lstat(chainPath)
+			if lerr != nil || linfo.Mode()&os.ModeSymlink != 0 || linfo.Size() <= 0 || linfo.Size() > maxChainMetadataBytes {
+				continue
+			}
+			raw, readErr := os.ReadFile(chainPath)
+			if readErr != nil || len(raw) == 0 {
+				continue
+			}
+			var doc map[string]any
+			if json.Unmarshal(raw, &doc) != nil || doc == nil {
+				continue
+			}
+			pid := extractPositiveIntArg(doc, "supervisor_pid", "supervisorPid", "pid")
+			if pid <= 0 || !isProcessAlive(pid) {
+				continue
+			}
+			extractPinnedRefsFromValue(doc, mediaPrefix, pinnedBriefStems, pinnedMediaNames)
 		}
-		raw, readErr := os.ReadFile(chainPath)
-		if readErr != nil || len(raw) == 0 {
-			continue
-		}
-		var doc map[string]any
-		if json.Unmarshal(raw, &doc) != nil || doc == nil {
-			continue
-		}
-		pid := extractPositiveIntArg(doc, "supervisor_pid", "supervisorPid", "pid")
-		if pid <= 0 || !isProcessAlive(pid) {
-			continue
-		}
-		extractPinnedRefsFromValue(doc, mediaPrefix, pinnedBriefStems, pinnedMediaNames)
 	}
 	return pinnedBriefStems, pinnedMediaNames
 }

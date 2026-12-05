@@ -379,14 +379,15 @@ func replacePackageLockVersion(path, oldVer, newVer string) error {
 		return err
 	}
 	lines := strings.Split(string(data), "\n")
-	limit := 20
-	if len(lines) < limit {
-		limit = len(lines)
+	oldField := `"version": "` + oldVer + `"`
+	newField := `"version": "` + newVer + `"`
+	for i, line := range lines {
+		if strings.Contains(line, `"node_modules/`) || strings.Contains(line, `"dependencies":`) {
+			break
+		}
+		lines[i] = strings.ReplaceAll(line, oldField, newField)
 	}
-	header := strings.Join(lines[:limit], "\n")
-	rest := strings.Join(lines[limit:], "\n")
-	header = strings.ReplaceAll(header, `"version": "`+oldVer+`"`, `"version": "`+newVer+`"`)
-	return os.WriteFile(path, []byte(header+"\n"+rest), 0o644)
+	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
 }
 
 func updateChangelog(path, oldVer, newVer string) error {
@@ -402,14 +403,16 @@ func updateChangelog(path, oldVer, newVer string) error {
 		return nil
 	}
 	target := "## " + oldVer
+	offset := 0
 	if !strings.Contains(content, target) {
 		target = "\n## "
 		if !strings.Contains(content, target) {
 			return fmt.Errorf("cannot find insertion point in %s", path)
 		}
+		offset = 1
 	}
 	entry := fmt.Sprintf("## %s\n\n", newVer)
-	idx := strings.Index(content, target)
+	idx := strings.Index(content, target) + offset
 	content = content[:idx] + entry + content[idx:]
 	return os.WriteFile(path, []byte(content), 0o644)
 }

@@ -315,3 +315,112 @@ func TestGovernorMemoryPressureAndResumeWaveCoordination(t *testing.T) {
 		t.Fatalf("expected saturated hc-auto-resume wave to defer boot")
 	}
 }
+
+func TestEvaluateOnceMultiPaneNotBlockedByBootGateMinGap(t *testing.T) {
+	reg := providers.NewRegistry()
+	codex := &mockProvider{
+		id: "codex",
+		snap: providers.ProviderSnapshot{
+			ID: "codex", Available: true, RecommendedID: "work",
+			Accounts: []providers.AccountSnapshot{
+				{ID: "personal", Eligible: true, Health: providers.HealthLimited, RemainingPct: providers.FloatPtr(2)},
+				{ID: "work", Eligible: true, Health: providers.HealthReady, RemainingPct: providers.FloatPtr(95)},
+			},
+		},
+	}
+	reg.Register(codex)
+
+	hc := &mockHC{
+		avail: true,
+		terms: []HCTerminal{
+			{
+				Address: "t-1", State: "live", CWD: "/tmp/p1",
+				Foreground: HCForeground{Name: "zsh"},
+				Status:     HCStatus{State: "idle", App: "codex"},
+				Labels:     map[string]string{"herdr.provider": "codex", "herdr.account": "personal", "herdr.auto_swap": "on"},
+			},
+			{
+				Address: "t-2", State: "live", CWD: "/tmp/p2",
+				Foreground: HCForeground{Name: "zsh"},
+				Status:     HCStatus{State: "idle", App: "codex"},
+				Labels:     map[string]string{"herdr.provider": "codex", "herdr.account": "personal", "herdr.auto_swap": "on"},
+			},
+		},
+	}
+	gov := NewGovernor(t.TempDir()) // default 2s bootGateMinGap must NOT block pane 2
+	sup := NewSupervisor(hc, reg, gov, nil, false)
+
+	res := sup.EvaluateOnce(context.Background(), Snapshot{
+		Providers: []providers.ProviderSnapshot{codex.snap},
+	})
+	if len(res) != 2 {
+		t.Fatalf("expected both panes to swap in same tick despite default bootGateMinGap, got %d", len(res))
+	}
+}
+
+func TestEvaluatePaneIsolatedProviderDoesNotTripHost(t *testing.T) {
+	reg := providers.NewRegistry()
+	codex := &mockProvider{
+		id: "codex",
+		snap: providers.ProviderSnapshot{
+			ID: "codex", Available: true,
+			Accounts: []providers.AccountSnapshot{
+				{ID: "bad-acct", Eligible: false, Health: providers.HealthSuspended},
+			},
+		},
+	}
+	reg.Register(codex)
+
+	hc := &mockHC{
+		avail: true,
+		terms: []HCTerminal{
+			{
+				Address: "t-codex", State: "live", CWD: "/tmp/c",
+				Status: HCStatus{State: "idle", App: "codex"},
+				Labels: map[string]string{"herdr.provider": "codex", "herdr.account": "bad-acct", "herdr.auto_swap": "on"},
+			},
+		},
+	}
+	gov := NewGovernor(t.TempDir())
+	sup := NewSupervisor(hc, reg, gov, nil, false)
+	sup.EvaluateOnce(context.Background(), Snapshot{Providers: []providers.ProviderSnapshot{codex.snap}})
+	if gov.State().HostOpen {
+		t.Fatalf("pane-isolated codex must NOT trip HostOpen")
+	}
+	if !gov.State().ByProvider["codex"].Open {
+		t.Fatalf("expected codex provider breaker to be tripped")
+	}
+}
+
+func TestExecuteHandoffPassesLaunchEnvAndAcquiresPaneLock(t *testing.T) {
+	reg := providers.NewRegistry()
+	reg.Register(providers.NewGeminiAdapter(t.TempDir(), nil, nil))
+	hc := &mockHC{
+		avail:       true,
+		runBgTermID: "t-bg-1",
+		terms:       []HCTerminal{{Address: "t-1", State: "live", Foreground: HCForeground{Name: "zsh"}}},
+	}
+	sup := NewSupervisor(hc, reg, NewGovernor(t.TempDir()), nil, false)
+
+	// LaunchEnv must be injected via `env GEMINI_PROFILE=work ...` in RunBackground.
+	res, err := sup.ExecuteHandoff(context.Background(), HandoffRequest{
+		CWD: "/tmp/proj", SourceProvider: "agy", TargetProvider: "gemini", TargetAccount: "profile:work", Placement: "tab",
+	})
+	if err != nil || !res.Executed {
+		t.Fatalf("ExecuteHandoff failed: err=%v res=%+v", err, res)
+	}
+	if res.LaunchEnv["GEMINI_PROFILE"] != "work" {
+		t.Fatalf("expected LaunchEnv GEMINI_PROFILE=work, got %+v", res.LaunchEnv)
+	}
+
+	// Holding beginPaneAction must reject concurrent ExecuteHandoff on the same pane.
+	if !sup.beginPaneAction("t-1") {
+		t.Fatalf("expected beginPaneAction(t-1) to succeed")
+	}
+	defer sup.endPaneAction("t-1")
+	if _, err := sup.ExecuteHandoff(context.Background(), HandoffRequest{
+		TerminalID: "t-1", CWD: "/tmp/proj", SourceProvider: "agy", TargetProvider: "gemini", TargetAccount: "profile:work", Placement: "in-place",
+	}); err == nil {
+		t.Fatalf("expected concurrent ExecuteHandoff on locked pane to fail")
+	}
+}

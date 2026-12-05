@@ -1,10 +1,12 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -141,26 +143,98 @@ func (a *Application) trimHistoryUnlocked(maxBytes, retentionDays int) error {
 }
 
 func (a *Application) readHistory(limit int) ([]historyEvent, error) {
-	if limit <= 0 {
-		limit = maxHistoryBytes
-	}
-	data, err := readLimited(a.paths.History, 256*1024*1024)
+	f, err := os.Open(a.paths.History)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	lines := strings.Split(string(data), "\n")
-	events := make([]historyEvent, 0, len(lines))
-	for i := len(lines) - 1; i >= 0 && len(events) < limit; i-- {
-		if lines[i] == "" {
-			continue
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	size := info.Size()
+	if size <= 0 {
+		return nil, nil
+	}
+	const maxReadBytes = int64(256 * 1024 * 1024)
+	const chunkSize = int64(64 * 1024)
+	minOffset := int64(0)
+	if size > maxReadBytes {
+		minOffset = size - maxReadBytes
+	}
+	capHint := 256
+	if limit > 0 && limit < capHint {
+		capHint = limit
+	}
+	events := make([]historyEvent, 0, capHint)
+	var carry []byte
+	offset := size
+
+	parseBlock := func(block []byte) bool {
+		end := len(block)
+		for end > 0 {
+			nl := bytes.LastIndexByte(block[:end], '\n')
+			var line []byte
+			if nl >= 0 {
+				line = block[nl+1 : end]
+				end = nl
+			} else {
+				line = block[:end]
+				end = 0
+			}
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			var event historyEvent
+			if json.Unmarshal(line, &event) == nil {
+				events = append(events, event)
+				if limit > 0 && len(events) >= limit {
+					return true
+				}
+			}
 		}
-		var event historyEvent
-		if json.Unmarshal([]byte(lines[i]), &event) == nil {
-			events = append(events, event)
+		return false
+	}
+
+	for offset > minOffset {
+		start := offset - chunkSize
+		if start < minOffset {
+			start = minOffset
 		}
+		n := int(offset - start)
+		chunk := make([]byte, n)
+		if _, err := f.ReadAt(chunk, start); err != nil && !errors.Is(err, io.EOF) {
+			return nil, err
+		}
+		offset = start
+		var buf []byte
+		if len(carry) > 0 {
+			buf = make([]byte, len(chunk)+len(carry))
+			copy(buf, chunk)
+			copy(buf[len(chunk):], carry)
+			carry = nil
+		} else {
+			buf = chunk
+		}
+		if offset > minOffset {
+			nl := bytes.IndexByte(buf, '\n')
+			if nl < 0 {
+				carry = buf
+				continue
+			}
+			carry = append([]byte(nil), buf[:nl]...)
+			buf = buf[nl+1:]
+		}
+		if parseBlock(buf) {
+			return events, nil
+		}
+	}
+	if len(carry) > 0 && minOffset == 0 {
+		parseBlock(carry)
 	}
 	return events, nil
 }
@@ -195,7 +269,7 @@ func (a *Application) cmdHistory(opts extendedOptions, positional []string) int 
 		}
 		return 0
 	case "export":
-		events, err := a.readHistory(maxHistoryBytes)
+		events, err := a.readHistory(0)
 		if err != nil {
 			return a.extendedError("history export", opts, err)
 		}
@@ -227,7 +301,7 @@ func (a *Application) cmdHistory(opts extendedOptions, positional []string) int 
 }
 
 func (a *Application) cmdHistoryStats(opts extendedOptions) int {
-	events, err := a.readHistory(maxHistoryBytes)
+	events, err := a.readHistory(0)
 	if err != nil {
 		return a.extendedError("stats", opts, err)
 	}
@@ -364,9 +438,14 @@ func (a *Application) loadNotificationState() runtimeNotificationState {
 	return state
 }
 func (a *Application) mergeRuntimeState(sentUpdates map[string]string, lastUpdates map[string]float64, autoSwap *AutoSwapState, preserveExistingNotify bool) {
-	if lock, err := acquireFileLock(a.paths.RuntimeState + ".lock"); err == nil {
-		defer func() { _ = lock.Close() }()
+	if a.paths.RuntimeState == "" {
+		return
 	}
+	lock, err := acquireFileLock(a.paths.RuntimeState + ".lock")
+	if err != nil {
+		return
+	}
+	defer func() { _ = lock.Close() }()
 	raw := map[string]json.RawMessage{}
 	if data, err := os.ReadFile(a.paths.RuntimeState); err == nil {
 		if json.Unmarshal(data, &raw) != nil || raw == nil {
@@ -560,7 +639,9 @@ func (a *Application) watchAccountSummary(email string, account Account, setting
 			summary["stale"] = true
 			a.notifyIfDue(state, key+":stale", "agy-swap quota stale", fmt.Sprintf("%s: %s data is %s old", email, group, formatDuration(age.Seconds())), cooldown)
 		}
-		_ = a.appendHistory("quota", email, map[string]any{"remaining_pct": remaining, "group": group, "reset_at": isoTime(reset)})
+		if !previouslyKnown || previous != remaining {
+			_ = a.appendHistory("quota", email, map[string]any{"remaining_pct": remaining, "group": group, "reset_at": isoTime(reset)})
+		}
 		if settings.Notifications.Enabled && remaining <= float64(threshold) {
 			a.notifyIfDue(state, key+":low", "agy-swap quota warning", fmt.Sprintf("%s: %.1f%% remaining", email, remaining), cooldown)
 		}
@@ -844,9 +925,19 @@ func (a *Application) applyAccount(ctx context.Context, token, email string) boo
 }
 
 func (a *Application) applyAccountWithMode(ctx context.Context, token, email, overrideMode string) bool {
+	return a.applyAccountWithModeManual(ctx, token, email, overrideMode, true)
+}
+
+func (a *Application) applyAccountWithModeManual(ctx context.Context, token, email, overrideMode string, recordManual bool) bool {
 	ok, plan := a.applyAccountCore(ctx, token, email, overrideMode)
-	if !ok || plan == nil {
-		return ok
+	if !ok {
+		return false
+	}
+	if recordManual {
+		a.recordManualSwitch(email)
+	}
+	if plan == nil {
+		return true
 	}
 	a.reloadIDEForSwitch(ctx, plan.mode, plan.waitTimeout, plan.email, plan.isGCPTos)
 	return true

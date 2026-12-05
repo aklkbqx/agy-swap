@@ -408,6 +408,31 @@ func oauthAuthMethod(decoded map[string]any) string {
 	return "consumer"
 }
 
+func summarizeOAuthErrorBody(body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return ""
+	}
+	var parsed map[string]any
+	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
+		errCode := strings.TrimSpace(getString(parsed, "error"))
+		errDesc := strings.TrimSpace(getString(parsed, "error_description"))
+		switch {
+		case errCode != "" && errDesc != "":
+			return errCode + ": " + errDesc
+		case errCode != "":
+			return errCode
+		case errDesc != "":
+			return errDesc
+		}
+	}
+	collapsed := strings.Join(strings.Fields(trimmed), " ")
+	if len(collapsed) > 200 {
+		return collapsed[:200]
+	}
+	return collapsed
+}
+
 func oauthClientID(decoded map[string]any) string {
 	var idToken string
 	if decoded != nil {
@@ -466,8 +491,7 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 	}
 	if access := getString(inner, "access_token"); access != "" {
 		if expiry, ok := tokenExpiry(inner); ok {
-			skew := h.clockSkew()
-			if time.Until(expiry) > 60*time.Second && (skew <= 0 || expiry.Sub(time.Now().Add(skew)) > 60*time.Second) {
+			if expiry.Sub(time.Now().UTC().Add(h.clockSkew())) > 60*time.Second {
 				return access, tokenData, nil
 			}
 		}
@@ -488,6 +512,7 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 		return "", tokenData, err
 	}
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("User-Agent", cloudUserAgent())
 	requestCtx, cancel := context.WithTimeout(request.Context(), 15*time.Second)
 	defer cancel()
 	response, err := h.do(request.WithContext(requestCtx))
@@ -497,12 +522,17 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 	defer func() { _ = response.Body.Close() }()
 	retryNow := h.observeResponseDate(response)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
+		errBody, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
 		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), retryNow)
-		return "", tokenData, fmt.Errorf("OAuth refresh failed (%w)", &httpStatusError{
+		detail := summarizeOAuthErrorBody(errBody)
+		statusErr := &httpStatusError{
 			Status:     response.StatusCode,
 			RetryAfter: retryAfter,
-		})
+		}
+		if detail != "" {
+			return "", tokenData, fmt.Errorf("OAuth refresh failed (%w): %s", statusErr, detail)
+		}
+		return "", tokenData, fmt.Errorf("OAuth refresh failed (%w)", statusErr)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
 	if err != nil {
@@ -609,7 +639,7 @@ func (h *HTTPService) cloudGetFor(ctx context.Context, access, authMethod, opera
 }
 
 func (h *HTTPService) userInfo(ctx context.Context, access string) map[string]any {
-	result, _, err := h.jsonRequest(ctx, http.MethodGet, h.userInfoURL, map[string]string{"Authorization": "Bearer " + access}, nil, 5*time.Second, 4*1024*1024)
+	result, _, err := h.jsonRequest(ctx, http.MethodGet, h.userInfoURL, map[string]string{"Authorization": "Bearer " + access, "User-Agent": cloudUserAgent()}, nil, 5*time.Second, 4*1024*1024)
 	if err != nil {
 		return nil
 	}

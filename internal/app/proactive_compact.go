@@ -26,7 +26,7 @@ const (
 	// proactiveCompactCommand is sent without arguments: arguments make agy run
 	// an extra planner turn and break the prompt cache.
 	proactiveCompactCommand        = "/compact"
-	proactiveSwarmDrainPrompt      = "Account quota is nearly exhausted and agy-swap is preparing to switch accounts. Do not spawn new workers; wait for or summarize in-flight worker tasks on the board, and do not kill workers whose branches or edits are not landed."
+	proactiveSwarmDrainPrompt      = "Context budget is nearly exhausted and this session is preparing to checkpoint. Do not spawn new workers; wait for or summarize in-flight worker tasks on the board, and do not kill workers whose branches or edits are not landed."
 	proactivePreCompactJitterMinMs = 500
 	proactivePreCompactJitterMaxMs = 1500
 	defaultProactiveMaxPreemptions = 2
@@ -94,6 +94,8 @@ type compactPlan struct {
 	attemptIdx                   int
 	swarmSnap                    SwarmActivitySnapshot
 	skipCompact                  bool
+	origSkipCompact              bool
+	sameAccountPrompt            bool
 }
 
 type compactAttemptOutcome uint8
@@ -148,11 +150,10 @@ func newProactiveQuotaPoller(
 	}
 }
 
-func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family string) (float64, bool) {
+func (q *proactiveQuotaPoller) fetchSnapshot(ctx context.Context, email string) (map[string]any, bool) {
 	email = normalizeEmail(email)
-	family = strings.ToLower(strings.TrimSpace(family))
-	if q == nil || email == "" || family == "" {
-		return 0, false
+	if q == nil || email == "" {
+		return nil, false
 	}
 	nowFn := q.now
 	if nowFn == nil {
@@ -196,8 +197,20 @@ func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family s
 		}
 		q.mu.Unlock()
 	}
+	return snap, snap != nil
+}
 
-	if snap != nil {
+func (q *proactiveQuotaPoller) snapshot(ctx context.Context, email string) (map[string]any, bool) {
+	return q.fetchSnapshot(ctx, email)
+}
+
+func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family string) (float64, bool) {
+	email = normalizeEmail(email)
+	family = strings.ToLower(strings.TrimSpace(family))
+	if q == nil || email == "" || family == "" {
+		return 0, false
+	}
+	if snap, ok := q.fetchSnapshot(ctx, email); ok {
 		if pct, known := accountFamilyRemainingPct(Account{"email": email, "quota_snapshot": snap}, family); known {
 			return pct, true
 		}
@@ -229,6 +242,8 @@ type proactiveCompactor struct {
 	quotaPoller           *proactiveQuotaPoller
 	contextSize           func(convID string) (int, bool)
 	swapPossible          func(email string, need autoSwapNeed) bool
+	sameAccountPossible   func(ctx context.Context, email string, need autoSwapNeed) bool
+	verifySameAccount     func(ctx context.Context, email string, need autoSwapNeed) bool
 	verifySwapReady       func(ctx context.Context, email string, need autoSwapNeed) bool
 	reverifyBeforeSwap    func(ctx context.Context, email string, need autoSwapNeed) bool
 	poolWatch             *MultiFileWatch
@@ -347,7 +362,7 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 		if err != nil {
 			return false
 		}
-		if profile != "" || need.Family != "" || need.Model != "" {
+		if profile != "" || need.Family != "" || need.ActiveModelFamily != "" || need.Model != "" {
 			return a.ensureProactiveSwapReadyFor(ctx, nil, settings, email, profile, need, autoSwapNow())
 		}
 		return a.ensureProactiveSwapReady(ctx, nil, settings, email, autoSwapNow())
@@ -363,6 +378,9 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 		poolWatch = NewMultiFileWatch(watchPaths...)
 		poolWatch.Changed() // prime baseline fingerprints
 	}
+	quotaPoller := newProactiveQuotaPoller(home, minGap, fetchLocalHubQuota, quotaReader.familyRemainingPct)
+	lockedFamily := strings.TrimSpace(s.opts.Family) != ""
+	interactiveTTY := s.interactiveTTY
 	return &proactiveCompactor{
 		cfg:                cfg,
 		poll:               proactiveCompactPoll,
@@ -372,6 +390,12 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 		SwarmDrainDeadline: time.Duration(drainSec) * time.Second,
 		swarmProbe:         probe,
 		onSwarmDrain: func(email, stage string, snap SwarmActivitySnapshot) {
+			a.traceJournal("proactive", "swarm_drain", email, "", stage, 0, 0, map[string]any{
+				"active_workers":   snap.ActiveWorkers,
+				"active_subagents": snap.ActiveSubagents,
+				"paused_workers":   snap.PausedWorkers,
+				"has_swarm":        snap.HasSwarm,
+			})
 			_ = a.AppendEnduranceEvent(EnduranceEventSwarmDrain, email, map[string]any{
 				"stage":            stage,
 				"active_workers":   snap.ActiveWorkers,
@@ -381,14 +405,37 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 			})
 		},
 		onCompactDone: func(email string) {
+			a.traceJournal("proactive", "compact_done", email, "", cfg.Mode, 0, 0, nil)
 			_ = a.AppendEnduranceEvent(EnduranceEventProactiveCompact, email, map[string]any{
 				"mode": cfg.Mode,
 			})
 		},
-		quotaPoller: newProactiveQuotaPoller(home, minGap, fetchLocalHubQuota, quotaReader.familyRemainingPct),
+		quotaPoller: quotaPoller,
 		contextSize: func(convID string) (int, bool) { return tokenReader.ReadForConversation(home, convID) },
 		swapPossible: func(email string, need autoSwapNeed) bool {
 			return a.proactiveSwapPossible(email, profile, need, autoSwapNow())
+		},
+		sameAccountPossible: func(ctx context.Context, email string, need autoSwapNeed) bool {
+			settings, err := a.loadSettings()
+			if err != nil {
+				return false
+			}
+			need.LockedFamily = lockedFamily
+			liveSnap, _ := quotaPoller.snapshot(ctx, email)
+			return a.sameAccountDryRunPossible(ctx, settings, email, need, interactiveTTY, liveSnap, autoSwapNow())
+		},
+		verifySameAccount: func(ctx context.Context, email string, need autoSwapNeed) bool {
+			settings, err := a.loadSettings()
+			if err != nil {
+				return false
+			}
+			need.LockedFamily = lockedFamily
+			liveSnap, _ := quotaPoller.snapshot(ctx, email)
+			if !a.sameAccountCrossPoolFeasible(ctx, settings, nil, email, need, interactiveTTY, liveSnap, autoSwapNow()) {
+				return false
+			}
+			accs, err := a.store.Load(false)
+			return err == nil && a.sameAccountOwnsDisk(ctx, accs, email)
 		},
 		verifySwapReady:    verifyFn,
 		reverifyBeforeSwap: verifyFn,
@@ -518,19 +565,24 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 	if pct > float64(maxPossibleThreshold) {
 		return compactPlan{}, false
 	}
+	need := autoSwapNeed{Family: family, ActiveModelFamily: family, Model: label, Class: string(agyErrClassProactive)}
+	sameAccountReady := p.sameAccountPossible != nil && p.sameAccountPossible(ctx, email, need)
 	convID := p.convID(sess)
-	if convID == "" {
+	if convID == "" && !(sameAccountReady && ((p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)) || pct <= 0)) {
 		return compactPlan{}, false
 	}
-	if p.isManualCompactBlocking(convID, now) {
+	if convID != "" && p.isManualCompactBlocking(convID, now) {
 		return compactPlan{}, false
 	}
-	snap := p.swarmActivityFor(convID)
+	var snap SwarmActivitySnapshot
+	if convID != "" {
+		snap = p.swarmActivityFor(convID)
+	}
 	threshold := max(computeSwarmDrainThresholdPct(p.cfg.PreCompactPct, snap), p.cfg.SwitchOutPct)
 	if pct > float64(threshold) {
 		return compactPlan{}, false
 	}
-	if p.convOwner != nil {
+	if convID != "" && p.convOwner != nil {
 		if owner := strings.TrimSpace(p.convOwner(convID)); owner != "" && !strings.EqualFold(owner, email) {
 			return compactPlan{}, false
 		}
@@ -554,10 +606,25 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 	case pct <= 0:
 		skipCompact = true
 	}
-	if !p.swapPossible(email, autoSwapNeed{Family: family, Model: label}) {
+	backupReady := p.swapPossible != nil && p.swapPossible(email, need)
+	if !backupReady && !sameAccountReady {
 		return compactPlan{}, false
 	}
-	return compactPlan{email: email, convID: convID, label: label, family: family, attemptIdx: attemptIdx, swarmSnap: snap, skipCompact: skipCompact}, true
+	origSkipCompact := skipCompact
+	if sameAccountReady {
+		skipCompact = true
+	}
+	return compactPlan{
+		email:             email,
+		convID:            convID,
+		label:             label,
+		family:            family,
+		attemptIdx:        attemptIdx,
+		swarmSnap:         snap,
+		skipCompact:       skipCompact,
+		origSkipCompact:   origSkipCompact,
+		sameAccountPrompt: sameAccountReady,
+	}, true
 }
 
 // attemptOutcome sends /compact once, confirms agy received it, waits for a
@@ -570,9 +637,16 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 	if p.isManualCompactBlocking(plan.convID, p.nowUTC()) {
 		return compactOutcomePreempted
 	}
-	if p.verifySwapReady != nil && !p.verifySwapReady(ctx, plan.email, autoSwapNeed{Family: plan.family, Model: plan.label}) {
-		p.setVerifyBackoff(plan.email, p.nowUTC())
-		return compactOutcomeSubmitted
+	need := autoSwapNeed{Family: plan.family, ActiveModelFamily: plan.family, Model: plan.label, Class: string(agyErrClassProactive)}
+	sameReady := plan.sameAccountPrompt && p.verifySameAccount != nil && p.verifySameAccount(ctx, plan.email, need)
+	if !sameReady {
+		if p.verifySwapReady != nil && !p.verifySwapReady(ctx, plan.email, need) {
+			p.setVerifyBackoff(plan.email, p.nowUTC())
+			return compactOutcomeBackoff
+		}
+		if plan.sameAccountPrompt {
+			plan.skipCompact = plan.origSkipCompact
+		}
 	}
 	p.clearVerifyBackoff(plan.email)
 	sleepPace := p.paceSleep
@@ -602,7 +676,7 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 			p.setVerifyBackoff(plan.email, p.nowUTC())
 			return compactOutcomeBackoff
 		}
-		info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family}
+		info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family, ActiveModelFamily: plan.family}
 		if !sess.requestSwap(info, plan.label, plan.family) {
 			p.setVerifyBackoff(plan.email, p.nowUTC())
 			return compactOutcomeBackoff
@@ -693,7 +767,7 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 		return compactOutcomeBackoff
 	}
 	p.recordCheckpoint(compactCheckpointResult{Email: plan.email, ConvID: plan.convID, Checkpoint: cp})
-	info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family}
+	info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family, ActiveModelFamily: plan.family}
 	if !sess.requestSwap(info, plan.label, plan.family) {
 		_, _ = p.takeCheckpoint(plan.email)
 		p.setVerifyBackoff(plan.email, p.nowUTC())
@@ -977,7 +1051,10 @@ func (p *proactiveCompactor) refreshPoolWatch() {
 }
 
 func (p *proactiveCompactor) canStillSwapBeforeDrain(ctx context.Context, plan compactPlan) bool {
-	need := autoSwapNeed{Family: plan.family, Model: plan.label}
+	need := autoSwapNeed{Family: plan.family, ActiveModelFamily: plan.family, Model: plan.label, Class: string(agyErrClassProactive)}
+	if plan.sameAccountPrompt && p.verifySameAccount != nil && p.verifySameAccount(ctx, plan.email, need) {
+		return true
+	}
 	if p.reverifyBeforeSwap != nil {
 		return p.reverifyBeforeSwap(ctx, plan.email, need)
 	}

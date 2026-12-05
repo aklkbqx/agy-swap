@@ -352,6 +352,17 @@ func CanaryScanRendered(text string, set HandoffRedactionSet) (clean string, lea
 		out = handoffCanaryRefreshRE.ReplaceAllString(out, "${1}[redacted-secret]")
 	}
 
+	// 5b. Verify zero surviving JSON conversation/trajectory UUIDs or cryptographic signatures.
+	if handoffConvJSONUUIDRE.MatchString(out) {
+		addLeak("redaction_set_uuid")
+		out = handoffConvJSONUUIDRE.ReplaceAllString(out, "${1}[redacted-session]${3}")
+	}
+	if handoffThoughtSigRE.MatchString(out) || handoffCryptoSigRE.MatchString(out) {
+		addLeak("cryptographic_signature")
+		out = handoffThoughtSigRE.ReplaceAllString(out, "${1}[redacted-signature]${3}")
+		out = handoffCryptoSigRE.ReplaceAllString(out, "${1}[redacted-signature]${3}")
+	}
+
 	// 6. Verify zero surviving consumer or non-allowlisted emails.
 	explicitSet := buildExplicitEmailSet(set.Emails)
 	if handoffEmailRE.MatchString(out) {

@@ -384,7 +384,7 @@ func renderBriefHeaderWithSet(cleanCwd, gitBranch string, set HandoffRedactionSe
 	if activeWork {
 		header.WriteString("Continue the active in-progress task cleanly without repeating completed steps. Verify any truncated details from the referenced context bundle line ranges or workspace files instead of guessing.\n")
 	} else {
-		header.WriteString("Continue the current task cleanly in this fresh session. Previous account and trajectory metadata have been omitted.\n")
+		header.WriteString("Continue the current task cleanly in this fresh session.\n")
 	}
 	if cleanCwd != "" {
 		header.WriteString("\n## Workspace\n")

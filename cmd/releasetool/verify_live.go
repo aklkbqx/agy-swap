@@ -54,22 +54,41 @@ func verifyLive(releaseVersion, dist, baseURL string, client *http.Client) error
 		}
 		return body
 	}
+	expectFresh := func(path string, want int, valid func([]byte) bool) []byte {
+		status, body, header, err := fetch(client, baseURL+path)
+		if err == nil && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") && (status != want || !valid(body)) {
+			status, body, _, err = fetch(client, baseURL+path+"?v=v"+releaseVersion)
+		}
+		if err != nil {
+			fault("%s: %v", path, err)
+			return nil
+		}
+		if status != want {
+			fault("%s returned %d, want %d", path, status, want)
+		}
+		return body
+	}
 
 	expect("/healthz", http.StatusOK)
 	for _, path := range []string{"/install.html", "/robots.txt", "/sitemap.xml", "/llms.txt"} {
 		expect(path, http.StatusOK)
 	}
-	if ver := expect("/version.json", http.StatusOK); len(ver) > 0 {
+	versionMatches := func(ver []byte) bool {
+		if len(ver) == 0 {
+			return false
+		}
 		var payload struct {
 			Version string `json:"version"`
 		}
-		if err := json.Unmarshal(ver, &payload); err != nil || strings.TrimPrefix(strings.TrimSpace(payload.Version), "v") != releaseVersion {
-			fault("/version.json does not report %s", releaseVersion)
-		}
-	} else {
+		return json.Unmarshal(ver, &payload) == nil && strings.TrimPrefix(strings.TrimSpace(payload.Version), "v") == releaseVersion
+	}
+	if ver := expectFresh("/version.json", http.StatusOK, versionMatches); !versionMatches(ver) {
 		fault("/version.json does not report %s", releaseVersion)
 	}
-	if home := expect("/", http.StatusOK); !bytes.Contains(home, []byte(`"softwareVersion": "v`+releaseVersion+`"`)) {
+	homeHasVersion := func(home []byte) bool {
+		return bytes.Contains(home, []byte(`"softwareVersion": "v`+releaseVersion+`"`))
+	}
+	if home := expectFresh("/", http.StatusOK, homeHasVersion); !homeHasVersion(home) {
 		fault("homepage softwareVersion is not v%s", releaseVersion)
 	}
 	expect("/demo/ws", http.StatusNotFound)
@@ -135,7 +154,10 @@ func verifyLive(releaseVersion, dist, baseURL string, client *http.Client) error
 		if readErr != nil {
 			return
 		}
-		status, live, _, fetchErr := fetch(client, baseURL+path)
+		status, live, header, fetchErr := fetch(client, baseURL+path)
+		if fetchErr == nil && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") && (status != want || !bytes.Equal(edgeAnalyticsBeacon.ReplaceAll(live, nil), built)) {
+			status, live, _, fetchErr = fetch(client, baseURL+path+"?v=v"+releaseVersion)
+		}
 		switch {
 		case fetchErr != nil:
 			fault("%s: %v", label, fetchErr)
