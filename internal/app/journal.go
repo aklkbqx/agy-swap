@@ -231,9 +231,9 @@ func (a *Application) traceJournal(stage, event, account, target, outcome string
 	})
 }
 
-// ReadSupervisorJournal reads rotated and active supervisor journal files in
+// readSupervisorJournal reads rotated and active supervisor journal files in
 // chronological order and returns up to filter.Limit matching tail events.
-func ReadSupervisorJournal(paths Paths, filter journalFilter) ([]journalEvent, error) {
+func readSupervisorJournal(paths Paths, filter journalFilter) ([]journalEvent, error) {
 	dir := paths.JournalDirPath()
 	if dir == "" {
 		return nil, nil
@@ -312,7 +312,7 @@ func (a *Application) cmdLogs(opts extendedOptions, positional []string) int {
 		filter.Limit = n
 	}
 
-	events, err := ReadSupervisorJournal(a.paths, filter)
+	events, err := readSupervisorJournal(a.paths, filter)
 	if err != nil {
 		return a.extendedError("logs", opts, err)
 	}

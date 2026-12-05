@@ -381,8 +381,8 @@ func TestModelMismatchPromptInterruptsOnCompatibleAccountAdd(t *testing.T) {
 	}
 
 	pr, pw := io.Pipe()
-	defer pw.Close()
-	defer pr.Close()
+	defer func() { _ = pw.Close() }()
+	defer func() { _ = pr.Close() }()
 	a.In = pr
 
 	need := autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}

@@ -114,9 +114,9 @@ func TestJournalConcurrentWritesAndLogsCommandFilter(t *testing.T) {
 		"family": "gemini",
 	})
 
-	events, err := ReadSupervisorJournal(f.paths, journalFilter{Stage: "boot_gate", Limit: 50})
+	events, err := readSupervisorJournal(f.paths, journalFilter{Stage: "boot_gate", Limit: 50})
 	if err != nil {
-		t.Fatalf("ReadSupervisorJournal failed: %v", err)
+		t.Fatalf("readSupervisorJournal failed: %v", err)
 	}
 	if len(events) != 8 {
 		t.Fatalf("expected 8 boot_gate events, got %d", len(events))
@@ -205,9 +205,9 @@ func TestResolveLogsCandidateRejectionsAndCircuitTrip(t *testing.T) {
 	st := a.loadAutoSwapState()
 	a.tripAutoSwapCircuit(&st, now, "test breaker")
 
-	events, err := ReadSupervisorJournal(a.paths, journalFilter{Limit: 20})
+	events, err := readSupervisorJournal(a.paths, journalFilter{Limit: 20})
 	if err != nil {
-		t.Fatalf("ReadSupervisorJournal failed: %v", err)
+		t.Fatalf("readSupervisorJournal failed: %v", err)
 	}
 	sawResolve, sawCircuit := false, false
 	for _, ev := range events {

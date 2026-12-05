@@ -210,20 +210,21 @@ func (a *Application) finalizeAddedAccountSession(ctx context.Context, savedEmai
 	}
 	activeEmail := firstString(savedEmail, a.activeEmail(ctx, savedAccounts, savedToken))
 	if inelig, hasInelig := accountEligibility(savedAccounts.ByEmail[activeEmail]); hasInelig {
-		if diskCleared && previousToken != "" && restoreFn != nil {
+		switch {
+		case diskCleared && previousToken != "" && restoreFn != nil:
 			restoreFn()
 			if inelig.Suspended {
 				fmt.Fprintf(a.Out, "%sKept your previous active session because %s appears suspended.%s\n", a.p.Gray, activeEmail, a.p.Reset)
 			} else {
 				fmt.Fprintf(a.Out, "%sKept your previous active session while %s awaits Google verification.%s\n", a.p.Gray, activeEmail, a.p.Reset)
 			}
-		} else if !diskCleared {
+		case !diskCleared:
 			if inelig.Suspended {
 				fmt.Fprintf(a.Out, "%sKept your current active session because %s appears suspended.%s\n", a.p.Gray, activeEmail, a.p.Reset)
 			} else {
 				fmt.Fprintf(a.Out, "%sKept your current active session while %s awaits Google verification.%s\n", a.p.Gray, activeEmail, a.p.Reset)
 			}
-		} else {
+		default:
 			fmt.Fprintf(a.Out, "%sNote: %s is the active session, and Antigravity cannot use it until verification finishes.%s\n", a.p.Yellow, activeEmail, a.p.Reset)
 		}
 		return

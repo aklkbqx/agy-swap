@@ -277,7 +277,7 @@ func TestMCPTokenGuardPreservesLKGOnPartialEntryDropAndSurfacesHealthWarning(t *
 	// 1. Live retains rotated Tuhmo RTR token (never rolled back).
 	// 2. LKG backup retains both Notion and Tuhmo (never downgraded to 1 entry).
 	partialRotated := []byte(`{"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b2","refresh_token":"rt-tuhmo-2"}}`)
-	if err := os.WriteFile(livePath, partialRotated, 0o600); err != nil {
+	if err = os.WriteFile(livePath, partialRotated, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)
@@ -311,7 +311,7 @@ func TestMCPTokenGuardPreservesLKGOnPartialEntryDropAndSurfacesHealthWarning(t *
 
 	// Equal key count with a missing backup key ({notion, tuhmo} -> {tuhmo, other}) must also preserve LKG.
 	replaced := []byte(`{"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b3"},"https://mcp.other.example/mcp":{"access_token":"secret-other-c1"}}`)
-	if err := os.WriteFile(livePath, replaced, 0o600); err != nil {
+	if err = os.WriteFile(livePath, replaced, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)
@@ -329,7 +329,7 @@ func TestMCPTokenGuardPreservesLKGOnPartialEntryDropAndSurfacesHealthWarning(t *
 
 	// Re-authenticating Notion so live restores all backup keys advances LKG backup cleanly.
 	reauthed := []byte(`{"https://mcp.notion.com/mcp":{"access_token":"secret-notion-a2","refresh_token":"rt-notion-2"},"https://mcp.tuhmo.com/mcp":{"access_token":"secret-tuhmo-b3","refresh_token":"rt-tuhmo-3"},"https://mcp.other.example/mcp":{"access_token":"secret-other-c1"}}`)
-	if err := os.WriteFile(livePath, reauthed, 0o600); err != nil {
+	if err = os.WriteFile(livePath, reauthed, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	res, err = SnapshotOrRestoreMCPOAuthTokens(paths, false)

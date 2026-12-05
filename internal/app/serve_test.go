@@ -85,7 +85,7 @@ func TestAppAgyBridgeAndDaemonRoundTrip(t *testing.T) {
 			} `json:"providers"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err = json.NewDecoder(resp.Body).Decode(&env); err != nil {
 		t.Fatalf("decode snapshot: %v", err)
 	}
 	if !env.OK {

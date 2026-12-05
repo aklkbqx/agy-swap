@@ -33,10 +33,6 @@ type modelMismatchChoice struct {
 	FallbackEmail string
 }
 
-func modelMismatchCandidateFor(email string, acc Account, family string, match modelMatch, wait time.Duration) modelMismatchCandidate {
-	return modelMismatchCandidateForAt(email, acc, family, match, wait, autoSwapNow())
-}
-
 func modelMismatchCandidateForAt(email string, acc Account, family string, match modelMatch, wait time.Duration, now time.Time) modelMismatchCandidate {
 	pct, known := accountFamilyRemainingPctAt(acc, family, now)
 	return modelMismatchCandidate{
@@ -177,10 +173,6 @@ func parseModelMismatchInput(raw string, summary modelMismatchSummary, hasWait b
 }
 
 var promptWakePollInterval = time.Second
-
-func (a *Application) promptModelMismatch(ctx context.Context, s *runNowSession, summary modelMismatchSummary, hasWait bool) (modelMismatchChoice, error) {
-	return a.promptModelMismatchWithWake(ctx, s, summary, hasWait, nil)
-}
 
 func (a *Application) promptModelMismatchWithWake(ctx context.Context, s *runNowSession, summary modelMismatchSummary, hasWait bool, wakeCheck func() bool) (modelMismatchChoice, error) {
 	timeoutSec := s.settings.AutoSwap.ModelPromptTimeoutSeconds

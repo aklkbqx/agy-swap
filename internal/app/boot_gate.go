@@ -28,7 +28,7 @@ const (
 	defaultBootGateLeaderSettle   = 2000 * time.Millisecond
 	defaultBootGateFollowerSettle = 1200 * time.Millisecond
 	defaultBootGateQuiesceWindow  = 600 * time.Millisecond
-	defaultBootGatePollMin        = 75 * time.Millisecond
+	defaultBootGatePollFloor      = 75 * time.Millisecond
 	defaultBootGatePollMax        = 150 * time.Millisecond
 	defaultBootGateQuiescePoll    = 100 * time.Millisecond
 	bootGateBurstWindow           = 30 * time.Second
@@ -96,7 +96,7 @@ var (
 	bootGatePeerMaxGapMs        = defaultBootGatePeerMaxGapMs
 	bootGateWarnMinDwellMs      = defaultBootGateWarnMinDwellMs
 	bootGateWarnMaxDwellMs      = defaultBootGateWarnMaxDwellMs
-	bootGatePollMin             = defaultBootGatePollMin
+	bootGatePollFloor           = defaultBootGatePollFloor
 	bootGatePollMax             = defaultBootGatePollMax
 	bootGateQuiescePollInterval = defaultBootGateQuiescePoll
 	bootGateQuiesceWindow       = defaultBootGateQuiesceWindow
@@ -416,7 +416,7 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 				opts.OnWait(bootGateNowFunc().Sub(waitStart))
 			}
 			sleepStart := bootGateNowFunc()
-			if sleepErr := sleepWithContext(ctx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
+			if sleepErr := sleepWithContext(ctx, jitterDuration(bootGatePollFloor, bootGatePollMax)); sleepErr != nil {
 				return nil, sleepErr
 			}
 			lockDur += bootGateNowFunc().Sub(sleepStart)
@@ -686,7 +686,7 @@ func WaitBootGateIdle(ctx context.Context, paths Paths, capDuration time.Duratio
 		if !errors.Is(err, store.ErrLockBusy) {
 			return err
 		}
-		if sleepErr := sleepWithContext(waitCtx, jitterDuration(bootGatePollMin, bootGatePollMax)); sleepErr != nil {
+		if sleepErr := sleepWithContext(waitCtx, jitterDuration(bootGatePollFloor, bootGatePollMax)); sleepErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}

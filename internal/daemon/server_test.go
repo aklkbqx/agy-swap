@@ -282,11 +282,17 @@ func TestWebSocketAuthModesOriginRejectionAndCoalescing(t *testing.T) {
 	if err == nil || resp == nil || resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for cross-origin WS, got resp=%v err=%v", resp, err)
 	}
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 
 	// 2. X-Swap-Token header auth -> receives initial snapshot immediately.
-	c1, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+	c1, c1Resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"X-Swap-Token": {srv.Token()}},
 	})
+	if c1Resp != nil && c1Resp.Body != nil {
+		_ = c1Resp.Body.Close()
+	}
 	if err != nil {
 		t.Fatalf("header-auth WS dial failed: %v", err)
 	}
@@ -301,13 +307,16 @@ func TestWebSocketAuthModesOriginRejectionAndCoalescing(t *testing.T) {
 	}
 
 	// 3. First-frame JSON auth (no header, matching QuickJS WebSocket constraints).
-	c2, _, err := websocket.Dial(ctx, wsURL, nil)
+	c2, c2Resp, err := websocket.Dial(ctx, wsURL, nil)
+	if c2Resp != nil && c2Resp.Body != nil {
+		_ = c2Resp.Body.Close()
+	}
 	if err != nil {
 		t.Fatalf("first-frame WS dial failed: %v", err)
 	}
 	defer func() { _ = c2.Close(websocket.StatusNormalClosure, "") }()
 	authFrame, _ := json.Marshal(map[string]string{"type": "auth", "token": srv.Token()})
-	if err := c2.Write(ctx, websocket.MessageText, authFrame); err != nil {
+	if err = c2.Write(ctx, websocket.MessageText, authFrame); err != nil {
 		t.Fatalf("write auth frame: %v", err)
 	}
 	_, raw2, err := c2.Read(ctx)
@@ -319,7 +328,10 @@ func TestWebSocketAuthModesOriginRejectionAndCoalescing(t *testing.T) {
 	}
 
 	// 4. Bad first-frame token closes with PolicyViolation (1008).
-	cBad, _, err := websocket.Dial(ctx, wsURL, nil)
+	cBad, cBadResp, err := websocket.Dial(ctx, wsURL, nil)
+	if cBadResp != nil && cBadResp.Body != nil {
+		_ = cBadResp.Body.Close()
+	}
 	if err != nil {
 		t.Fatalf("bad-auth dial: %v", err)
 	}
@@ -423,9 +435,12 @@ func TestWSHubRejectsServeAfterClose(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+	conn, resp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
 		HTTPHeader: http.Header{"X-Swap-Token": []string{"tok"}, "Origin": []string{"http://127.0.0.1"}},
 	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err == nil {
 		_, _, readErr := conn.Read(ctx)
 		_ = conn.CloseNow()

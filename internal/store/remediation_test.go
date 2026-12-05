@@ -14,13 +14,13 @@ func TestAcquireFileLockAndTryAcquire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireFileLock failed: %v", err)
 	}
-	if _, err := os.Stat(lockPath); err != nil {
+	if _, err = os.Stat(lockPath); err != nil {
 		t.Fatalf("expected lock file to exist: %v", err)
 	}
-	if _, err := TryAcquireFileLock(lockPath); err != ErrLockBusy {
+	if _, err = TryAcquireFileLock(lockPath); err != ErrLockBusy {
 		t.Fatalf("expected ErrLockBusy while lock held, got %v", err)
 	}
-	if err := lock.Close(); err != nil {
+	if err = lock.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
 

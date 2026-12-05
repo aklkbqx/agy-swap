@@ -180,7 +180,7 @@ func TestSaveTokenAccountDetailClearsReauthAndHandlesTransientFailureAndConflict
 	acc := accs.ByEmail["reauth@example.invalid"]
 	acc["token_status"] = tokenStatusReauthRequired
 	acc["backoff_until"] = isoTime(time.Now().UTC().Add(30 * time.Minute))
-	if err := f.a.store.Save(accs); err != nil {
+	if err = f.a.store.Save(accs); err != nil {
 		t.Fatal(err)
 	}
 

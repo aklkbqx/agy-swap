@@ -205,7 +205,7 @@ func TestQuotaServiceProbeForAddPopulatesInMemoryWithoutDiskMutation(t *testing.
 	acc["token_status"] = tokenStatusReauthRequired
 	acc["backoff_until"] = isoTime(now.Add(10 * time.Minute))
 
-	if err := a.quota.ProbeForAdd(context.Background(), &acc); err != nil {
+	if err = a.quota.ProbeForAdd(context.Background(), &acc); err != nil {
 		t.Fatalf("ProbeForAdd failed: %v", err)
 	}
 	if getMap(acc["quota_snapshot"]) == nil {

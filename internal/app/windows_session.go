@@ -14,15 +14,6 @@ import (
 // CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes (wincred.h).
 const windowsCredentialBlobLimit = 2560
 
-// windowsCredentialTargetNames lists the Windows Credential Manager target names
-// written by Antigravity CLI/IDE builds, with the canonical go-keyring target first.
-var windowsCredentialTargetNames = []string{
-	"gemini:antigravity",
-	"gemini/antigravity",
-	"antigravity:antigravity",
-	"antigravity-cli:antigravity",
-}
-
 // decodeWindowsCredentialBlob normalizes raw bytes read from Windows Credential
 // Manager into a trimmed UTF-8 string. It handles plain UTF-8, UTF-8 with BOM or
 // trailing NUL bytes, and UTF-16LE blobs (with or without BOM) written by Win32,

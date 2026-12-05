@@ -116,11 +116,6 @@ func (r *transcriptTokenReader) reset() {
 	r.lastReadBytes = 0
 }
 
-func parseTranscriptUsageTokens(line string) (int, bool) {
-	tokens, _, ok := parseTranscriptUsageTokensWithStep(line)
-	return tokens, ok
-}
-
 func parseTranscriptUsageTokensWithStep(line string) (tokens, stepIndex int, ok bool) {
 	if !strings.Contains(line, "input_tokens") {
 		return 0, 0, false
@@ -253,11 +248,6 @@ func (r *transcriptTokenReader) ReadTokens(path string) (int, bool) {
 	r.cachedLatest = effectiveLatest
 	r.lastReadBytes = totalRead
 	return effectiveLatest, effectiveLatest > 0
-}
-
-func scanTranscriptTokensFrom(f *os.File, startOffset int64, completeLatest int) (nextOffset int64, newComplete, effectiveLatest int, totalRead int64) {
-	nextOffset, newComplete, _, effectiveLatest, totalRead = scanTranscriptTokensFromWithStep(f, startOffset, completeLatest, 0)
-	return nextOffset, newComplete, effectiveLatest, totalRead
 }
 
 func scanTranscriptTokensFromWithStep(f *os.File, startOffset int64, completeLatest, completeStep int) (nextOffset int64, newComplete, newCompleteStep, effectiveLatest int, totalRead int64) {

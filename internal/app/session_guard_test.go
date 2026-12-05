@@ -739,9 +739,6 @@ func TestReconcileActiveSessionSkipsWhileLoginInProgress(t *testing.T) {
 }
 
 func TestEnsureAgyLauncherGuardPassesHelpAndVersionAfterFlags(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX wrapper test")
-	}
 	dir := t.TempDir()
 	realLog := filepath.Join(dir, "real.log")
 	swapLog := filepath.Join(dir, "swap.log")

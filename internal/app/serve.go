@@ -225,7 +225,8 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 			entry.RemainingPct, entry.EarliestResetAt = providers.FinalizePools(entry.Pools)
 			entry.Health = providers.HealthFromRemaining(entry.RemainingPct)
 		}
-		if suspended {
+		switch {
+		case suspended:
 			entry.Health = providers.HealthSuspended
 			entry.Warnings = append(entry.Warnings, "account suspended")
 			if entry.Active && settings.AutoSwap.HaltOnTosViolation {
@@ -234,7 +235,7 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 					snap.BreakerReason = "suspended account detected for active account: " + entry.ID
 				}
 			}
-		} else if isIneligible && elig != nil {
+		case isIneligible && elig != nil:
 			entry.Health = providers.HealthVerify
 			entry.Warnings = append(entry.Warnings, "verification required")
 			if entry.Active {
@@ -243,7 +244,7 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 					snap.BreakerReason = "verification required for active account: " + entry.ID
 				}
 			}
-		} else if reauth {
+		case reauth:
 			entry.Health = providers.HealthReauth
 			entry.Warnings = append(entry.Warnings, "reauth required")
 		}

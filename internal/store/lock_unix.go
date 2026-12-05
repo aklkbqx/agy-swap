@@ -29,7 +29,7 @@ func openLockFile(path string) (*os.File, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := EnsurePrivateDir(filepathDir(path)); err != nil {
+	if err = EnsurePrivateDir(filepathDir(path)); err != nil {
 		return nil, err
 	}
 	file, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)

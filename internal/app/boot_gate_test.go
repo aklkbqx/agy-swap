@@ -14,7 +14,7 @@ import (
 
 func overrideBootGateTimingsForTest(t *testing.T) {
 	t.Helper()
-	origPollMin := bootGatePollMin
+	origPollMin := bootGatePollFloor
 	origPollMax := bootGatePollMax
 	origQuiescePoll := bootGateQuiescePollInterval
 	origQuiesceWin := bootGateQuiesceWindow
@@ -24,7 +24,7 @@ func overrideBootGateTimingsForTest(t *testing.T) {
 	origCritCap := bootGateCriticalCap
 	origProbeMem := probeHostMemoryFunc
 	t.Cleanup(func() {
-		bootGatePollMin = origPollMin
+		bootGatePollFloor = origPollMin
 		bootGatePollMax = origPollMax
 		bootGateQuiescePollInterval = origQuiescePoll
 		bootGateQuiesceWindow = origQuiesceWin
@@ -34,7 +34,7 @@ func overrideBootGateTimingsForTest(t *testing.T) {
 		bootGateCriticalCap = origCritCap
 		probeHostMemoryFunc = origProbeMem
 	})
-	bootGatePollMin = 10 * time.Millisecond
+	bootGatePollFloor = 10 * time.Millisecond
 	bootGatePollMax = 20 * time.Millisecond
 	bootGateQuiescePollInterval = 15 * time.Millisecond
 	bootGateQuiesceWindow = 60 * time.Millisecond

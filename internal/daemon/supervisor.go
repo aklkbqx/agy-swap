@@ -832,8 +832,7 @@ func shQuote(s string) string {
 	}
 	safe := true
 	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '=' || c == ':') {
+		if !isShellSafeByte(s[i]) {
 			safe = false
 			break
 		}
@@ -842,4 +841,9 @@ func shQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// isShellSafeByte reports whether c can appear unquoted in a POSIX shell word.
+func isShellSafeByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '=' || c == ':'
 }

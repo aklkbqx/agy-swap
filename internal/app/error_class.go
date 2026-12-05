@@ -312,7 +312,7 @@ func classifyAgyErrorLine(line string) agyErrorInfo {
 	if m := agyLogLinePattern.FindStringSubmatch(msg); m != nil {
 		severity = m[1]
 		source = m[2]
-		if severity != "E" && severity != "F" && !(severity == "W" && source == "errorreport.go") {
+		if severity != "E" && severity != "F" && (severity != "W" || source != "errorreport.go") {
 			return agyErrorInfo{}
 		}
 		if agyExternalNoiseSources[source] {

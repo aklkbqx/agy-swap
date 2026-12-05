@@ -866,9 +866,7 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 		if group == nil {
 			continue
 		}
-		if fam := strings.TrimSpace(family); fam != "" && !strings.EqualFold(getString(group, "id"), fam) {
-			// Check buckets anyway if group id doesn't match family name directly.
-		}
+		// Check buckets regardless of whether the group id matches the family name directly.
 		for _, rawBucket := range getSlice(group["buckets"]) {
 			bucket := getMap(rawBucket)
 			if bucket == nil {
@@ -997,7 +995,7 @@ func (a *Application) cmdAutoSwap(_ context.Context, opts extendedOptions, posit
 	case "status":
 		return a.cmdAutoSwapStatus(opts, settings, state, swaps1h, swaps24h, protectedEmails, suspendedEmails, now)
 	case "reset":
-		return a.cmdAutoSwapReset(opts, state, swaps1h, swaps24h, suspendedEmails)
+		return a.cmdAutoSwapReset(opts, suspendedEmails)
 	default:
 		return a.extendedError("auto-swap", opts, errors.New("usage: auto-swap <enable|disable|status|sessions|reset>"))
 	}
@@ -1134,7 +1132,7 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 	return 0
 }
 
-func (a *Application) cmdAutoSwapReset(opts extendedOptions, state AutoSwapState, swaps1h, swaps24h int, suspendedEmails []string) int {
+func (a *Application) cmdAutoSwapReset(opts extendedOptions, suspendedEmails []string) int {
 	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
 		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
 			if lock, err := acquireFileLock(lockPath); err == nil {
@@ -1142,10 +1140,9 @@ func (a *Application) cmdAutoSwapReset(opts extendedOptions, state AutoSwapState
 			}
 		}
 	}
-	state = a.loadAutoSwapState()
-	kept, s1h, s24h := pruneRollingTimestamps(state.SwapTimestamps, time.Now().UTC())
+	state := a.loadAutoSwapState()
+	kept, swaps1h, swaps24h := pruneRollingTimestamps(state.SwapTimestamps, time.Now().UTC())
 	state.SwapTimestamps = kept
-	swaps1h, swaps24h = s1h, s24h
 	wasOpen := state.CircuitOpen
 	state.CircuitOpen = false
 	state.CircuitReason = ""

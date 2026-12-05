@@ -157,33 +157,33 @@ type tuiState struct {
 	// the account the selection band last covered. hits are the pointer
 	// targets of the last frame, hover the one under the pointer and shape
 	// the pointer shape last asked of the terminal.
-	scrolls       map[string]*tuiScroll
-	bandEmail     string
-	hits          []tuiHit
-	paletteRows   []int
-	hover         tuiHit
-	shape         string
-	stackRule     int
-	stackRuleBase int
-	listHits      []string // email per list row of the last wide dashboard, "" for dividers and markers
-	listFirstRow  int      // body index of the first list row
-	bodyTop       int      // line index of the first body line in the last frame
-	bodySplit     int      // column of the list/detail divider in the last dashboard body, 0 when single-column
-	profileNames  []string
-	profileIndex  int
-	history       []historyEvent
-	historyIndex  int
-	doctorChecks  []doctorCheck
-	doctorHealthy bool
-	backupPath    string
-	quitRequested bool
-	vault             AccountVault
-	vaultCache        map[string]bool
+	scrolls              map[string]*tuiScroll
+	bandEmail            string
+	hits                 []tuiHit
+	paletteRows          []int
+	hover                tuiHit
+	shape                string
+	stackRule            int
+	stackRuleBase        int
+	listHits             []string // email per list row of the last wide dashboard, "" for dividers and markers
+	listFirstRow         int      // body index of the first list row
+	bodyTop              int      // line index of the first body line in the last frame
+	bodySplit            int      // column of the list/detail divider in the last dashboard body, 0 when single-column
+	profileNames         []string
+	profileIndex         int
+	history              []historyEvent
+	historyIndex         int
+	doctorChecks         []doctorCheck
+	doctorHealthy        bool
+	backupPath           string
+	quitRequested        bool
+	vault                AccountVault
+	vaultCache           map[string]bool
 	vaultCacheWarming    bool
 	circuitOpen          bool
 	circuitOpenCheckedAt time.Time
-	preWarmTried      map[string]time.Time
-	frameViews    map[string]tuiAccountView
+	preWarmTried         map[string]time.Time
+	frameViews           map[string]tuiAccountView
 }
 
 func newTUIState(accounts *Accounts, current string) *tuiState {

@@ -15,13 +15,6 @@ import (
 	"golang.org/x/term"
 )
 
-// readPromptLineWithTimeout reads a line from in without leaking a goroutine
-// blocked on os.Stdin when timeout or ctx expires.
-func readPromptLineWithTimeout(ctx context.Context, in io.Reader, timeout time.Duration) (string, bool, error) {
-	line, timedOut, _, err := readPromptLineWithWake(ctx, in, timeout, nil)
-	return line, timedOut, err
-}
-
 // readPromptLineWithWake reads a line from in, polling wakeCheck periodically
 // so an external pool change (e.g. newly added compatible account) can interrupt
 // the interactive prompt cleanly.

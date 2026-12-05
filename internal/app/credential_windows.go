@@ -18,6 +18,15 @@ const (
 
 var lastCredNoLogonSession atomic.Bool
 
+// windowsCredentialTargetNames lists the Windows Credential Manager target names
+// written by Antigravity CLI/IDE builds, with the canonical go-keyring target first.
+var windowsCredentialTargetNames = []string{
+	"gemini:antigravity",
+	"gemini/antigravity",
+	"antigravity:antigravity",
+	"antigravity-cli:antigravity",
+}
+
 func (osCredentialBackend) NoLogonSession() bool {
 	return lastCredNoLogonSession.Load()
 }

@@ -16,11 +16,6 @@ type promptReadResult struct {
 	err  error
 }
 
-func readPromptLineWithTimeout(ctx context.Context, in io.Reader, timeout time.Duration) (string, bool, error) {
-	line, timedOut, _, err := readPromptLineWithWake(ctx, in, timeout, nil)
-	return line, timedOut, err
-}
-
 func readPromptLineWithWake(ctx context.Context, in io.Reader, timeout time.Duration, wakeCheck func() bool) (string, bool, bool, error) {
 	if in == nil {
 		return "", true, false, nil

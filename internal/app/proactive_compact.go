@@ -30,7 +30,7 @@ const (
 	proactivePreCompactJitterMinMs = 500
 	proactivePreCompactJitterMaxMs = 1500
 	defaultProactiveMaxPreemptions = 2
-	proactiveVerifyBackoffMin      = 2 * time.Minute
+	proactiveVerifyBackoffFloor    = 2 * time.Minute
 	proactiveVerifyBackoffMax      = 5 * time.Minute
 )
 
@@ -47,11 +47,11 @@ type SwarmActivitySnapshot struct {
 // transient verifySwapReady == false so the compactor stays alive without
 // hammering Google or burning the attempt.
 func proactiveVerifyBackoffDelay() time.Duration {
-	span := proactiveVerifyBackoffMax - proactiveVerifyBackoffMin
+	span := proactiveVerifyBackoffMax - proactiveVerifyBackoffFloor
 	if span <= 0 {
-		return proactiveVerifyBackoffMin
+		return proactiveVerifyBackoffFloor
 	}
-	return proactiveVerifyBackoffMin + time.Duration(rand.IntN(int(span/time.Second)+1))*time.Second
+	return proactiveVerifyBackoffFloor + time.Duration(rand.IntN(int(span/time.Second)+1))*time.Second
 }
 
 func compactAttemptKey(email string, attemptIdx int) string {
@@ -1188,7 +1188,6 @@ func (p *proactiveCompactor) observeManualCompact(sess *monitorSession) {
 
 		chunk, nextOff := readLogChunkFrom(sess.logPath, off, 512*1024)
 		if nextOff < off {
-			off = nextOff
 			partial = ""
 		}
 		if len(chunk) > 0 {

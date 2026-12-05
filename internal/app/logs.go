@@ -67,12 +67,12 @@ type persistentLogCache struct {
 const logDiscoverCacheTTL = 5 * time.Second
 
 type LogScanner struct {
-	paths           Paths
-	mu              sync.Mutex
-	scanMu          sync.Mutex
-	memCache        persistentLogCache
-	memCacheMtime   int64
-	discoverPaths   []string
+	paths            Paths
+	mu               sync.Mutex
+	scanMu           sync.Mutex
+	memCache         persistentLogCache
+	memCacheMtime    int64
+	discoverPaths    []string
 	discoverCachedAt time.Time
 }
 

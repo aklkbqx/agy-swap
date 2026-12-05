@@ -185,10 +185,6 @@ func earliestPoolRecoveryFor(accounts *Accounts, settings AppSettings, activeEma
 	return best
 }
 
-func accountPoolRecoveryWait(acc Account, family string, switchIn float64, now time.Time) (time.Duration, time.Time, bool) {
-	return accountPoolRecoveryWaitForMode(acc, family, switchIn, switchIn, false, now)
-}
-
 func accountPoolRecoveryWaitForMode(acc Account, family string, switchIn, sameAccountFloor float64, isActive bool, now time.Time) (time.Duration, time.Time, bool) {
 	states := effectivePoolResetStates(acc, now)
 	anyFamily := strings.TrimSpace(family) == ""
@@ -271,10 +267,6 @@ func accountPoolRecoveryWaitForMode(acc Account, family string, switchIn, sameAc
 		return 0, time.Time{}, false
 	}
 	return accWait, accResetAt, true
-}
-
-func recoveryResetTimeForPool(st effectivePoolState, switchIn float64) time.Time {
-	return recoveryResetTimeForPoolMode(st, switchIn, switchIn, false)
 }
 
 func recoveryResetTimeForPoolMode(st effectivePoolState, switchIn, sameAccountFloor float64, isActive bool) time.Time {

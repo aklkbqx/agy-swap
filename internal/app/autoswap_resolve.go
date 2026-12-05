@@ -254,10 +254,6 @@ func (a *Application) isAdoptableAccount(ctx context.Context, settings AppSettin
 	return a.isAdoptableAccountWithPolicy(ctx, settings, accounts, email, need, false, now)
 }
 
-func (a *Application) isAdoptableFallbackAccount(ctx context.Context, settings AppSettings, accounts *Accounts, email string, need autoSwapNeed, now time.Time) bool {
-	return a.isAdoptableAccountWithPolicy(ctx, settings, accounts, email, need, true, now)
-}
-
 func (a *Application) isAdoptableAccountWithPolicy(ctx context.Context, settings AppSettings, accounts *Accounts, email string, need autoSwapNeed, allowModelFallback bool, now time.Time) bool {
 	return a.isAdoptableAccountForSession(ctx, settings, accounts, email, "", "", need, allowModelFallback, now)
 }
@@ -355,14 +351,6 @@ func (a *Application) isAdoptableAccountForSessionWithFloor(ctx context.Context,
 		}
 	}
 	return accountHasDualFamilyHeadroomWithFloor(acc, settings.AutoSwap, need, floor, now)
-}
-
-func (a *Application) tryRestoreLastSwapEmail(ctx context.Context, settings AppSettings, accounts *Accounts, state AutoSwapState, sessionEmail, diskActive string, need autoSwapNeed, now time.Time) (autoSwapOutcome, bool) {
-	return a.tryRestoreLastSwapEmailForSession(ctx, settings, accounts, state, sessionEmail, diskActive, "", need, false, now)
-}
-
-func (a *Application) tryRestoreLastSwapEmailWithFallback(ctx context.Context, settings AppSettings, accounts *Accounts, state AutoSwapState, sessionEmail, diskActive string, need autoSwapNeed, allowModelFallback bool, now time.Time) (autoSwapOutcome, bool) {
-	return a.tryRestoreLastSwapEmailForSession(ctx, settings, accounts, state, sessionEmail, diskActive, "", need, allowModelFallback, now)
 }
 
 func (a *Application) tryRestoreLastSwapEmailForSession(ctx context.Context, settings AppSettings, accounts *Accounts, state AutoSwapState, sessionEmail, diskActive, profileName string, need autoSwapNeed, allowModelFallback bool, now time.Time) (autoSwapOutcome, bool) {
