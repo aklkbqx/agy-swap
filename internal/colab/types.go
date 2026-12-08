@@ -2,6 +2,7 @@ package colab
 
 import (
 	"context"
+	"math"
 	"strings"
 	"time"
 )
@@ -41,6 +42,17 @@ var forbiddenSecretKeys = map[string]bool{
 	"authorization": true,
 	"bearer":        true,
 	"private_key":   true,
+	"accesstoken":   true,
+	"refreshtoken":  true,
+	"idtoken":       true,
+	"clientsecret":  true,
+	"oauth_token":   true,
+	"session_token": true,
+	"xsrf_token":    true,
+	"secret":        true,
+	"password":      true,
+	"cookie":        true,
+	"set-cookie":    true,
 }
 
 // Config controls paths, timeouts, and optional overrides for Colab monitoring.
@@ -127,14 +139,14 @@ func (g GPURental) StableKey() string {
 	return g.Slot + "::" + g.SessionName
 }
 
-// IsActiveGPU reports whether this rental counts as an active GPU assignment (excluding CPU and ledger-only ghosts).
+// IsActiveGPU reports whether this rental counts as an active GPU assignment (excluding CPU, TPU, empty, and ledger-only ghosts).
 func (g GPURental) IsActiveGPU() bool {
-	if g.Source == "ledger_only" {
+	if strings.EqualFold(strings.TrimSpace(g.Source), "ledger_only") {
 		return false
 	}
 	gpu := strings.ToUpper(strings.TrimSpace(g.GPUType))
 	variant := strings.ToUpper(strings.TrimSpace(g.Variant))
-	if gpu == "CPU" || gpu == "NONE" || variant == "CPU" || variant == "DEFAULT" {
+	if (gpu == "" && variant == "") || gpu == "CPU" || gpu == "NONE" || gpu == "TPU" || variant == "CPU" || variant == "DEFAULT" || variant == "TPU" {
 		return false
 	}
 	return true
@@ -198,6 +210,7 @@ func (s *Snapshot) ComputeSummary() Summary {
 	}
 	seenBalance := make(map[string]bool)
 	seenRate := make(map[string]bool)
+	seenEndpoints := make(map[string]bool)
 	var totalUnits float64
 	var hasUnits bool
 	var totalRate float64
@@ -227,6 +240,13 @@ func (s *Snapshot) ComputeSummary() Summary {
 		for _, g := range slot.GPUs {
 			if !g.IsActiveGPU() {
 				continue
+			}
+			epKey := strings.TrimSpace(g.EndpointID)
+			if epKey != "" {
+				if seenEndpoints[epKey] {
+					continue
+				}
+				seenEndpoints[epKey] = true
 			}
 			out.TotalRentedGPUs++
 			if g.IsForeign {
@@ -293,6 +313,15 @@ func ScrubSecrets(val any) any {
 			cleaned[k] = ScrubSecrets(v)
 		}
 		return cleaned
+	case map[string]string:
+		cleaned := make(map[string]string, len(typed))
+		for k, v := range typed {
+			if forbiddenSecretKeys[strings.ToLower(strings.TrimSpace(k))] {
+				continue
+			}
+			cleaned[k] = v
+		}
+		return cleaned
 	case []any:
 		out := make([]any, len(typed))
 		for i, item := range typed {
@@ -305,10 +334,10 @@ func ScrubSecrets(val any) any {
 }
 
 func round2(v float64) float64 {
-	if v >= 0 {
-		return float64(int64(v*100+0.5)) / 100
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
 	}
-	return float64(int64(v*100-0.5)) / 100
+	return math.Round(v*100) / 100
 }
 
 // ParseTimestampUTC parses RFC3339/ISO-8601 or space-separated timestamps to UTC.
@@ -321,6 +350,8 @@ func ParseTimestampUTC(raw string, assumeLocal bool) (time.Time, bool) {
 	layoutsWithZone := []string{
 		time.RFC3339Nano,
 		time.RFC3339,
+		"2006-01-02 15:04:05.999999999 UTC",
+		"2006-01-02 15:04:05 UTC",
 		"2006-01-02 15:04:05.999999999Z07:00",
 		"2006-01-02 15:04:05Z07:00",
 		"2006-01-02T15:04:05.999999999-0700",
