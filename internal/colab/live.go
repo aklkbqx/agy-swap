@@ -64,12 +64,16 @@ func RunColabCommand(ctx context.Context, cfg Config, slot SlotInfo, subcommand 
 	}
 
 	primaryEnv := buildProbeEnv(baseEnv, adcPath, "")
-	stdout, stderr, exitCode, runErr := invokeRunner(ctx, resolved, args, primaryEnv, runner)
+	primaryCtx, primaryCancel := context.WithTimeout(ctx, resolved.LiveTimeout)
+	stdout, stderr, exitCode, runErr := invokeRunner(primaryCtx, resolved, args, primaryEnv, runner)
+	primaryCancel()
 
 	currentProxy := firstEnvValue(baseEnv, "HTTPS_PROXY", "https_proxy")
-	if resolved.FallbackProxy != "" && resolved.FallbackProxy != currentProxy && isRetryableProxyFailure(stdout, stderr, exitCode, runErr) {
+	if ctx.Err() == nil && resolved.FallbackProxy != "" && resolved.FallbackProxy != currentProxy && isRetryableProxyFailure(stdout, stderr, exitCode, runErr) {
 		retryEnv := buildProbeEnv(baseEnv, adcPath, resolved.FallbackProxy)
-		rOut, rErrOut, rCode, rErr := invokeRunner(ctx, resolved, args, retryEnv, runner)
+		retryCtx, retryCancel := context.WithTimeout(ctx, resolved.LiveTimeout)
+		rOut, rErrOut, rCode, rErr := invokeRunner(retryCtx, resolved, args, retryEnv, runner)
+		retryCancel()
 		return rOut, rErrOut, rCode, rErr
 	}
 
@@ -123,10 +127,11 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 			slot := snap.Slots[sIdx]
 			res := probeOutcome{slotIdx: sIdx}
 
-			probeCtx, cancel := context.WithTimeout(ctx, resolved.LiveTimeout)
-			defer cancel()
+			runSub := func(sub string) (string, string, int, error) {
+				return RunColabCommand(ctx, resolved, slot, sub, runner)
+			}
 
-			wOut, wErrOut, wCode, wErr := RunColabCommand(probeCtx, resolved, slot, "whoami", runner)
+			wOut, wErrOut, wCode, wErr := runSub("whoami")
 			if wErr == nil && wCode == 0 {
 				if email, ok := ParseWhoamiOutput(wOut); ok {
 					res.email = email
@@ -136,7 +141,7 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 				res.probeErrs = append(res.probeErrs, formatProbeErr("whoami", wOut, wErrOut, wCode, wErr))
 			}
 
-			uOut, uErrOut, uCode, uErr := RunColabCommand(probeCtx, resolved, slot, "usage", runner)
+			uOut, uErrOut, uCode, uErr := runSub("usage")
 			if uErr == nil && uCode == 0 {
 				if usage, ok := ParseUsageOutput(uOut, now); ok {
 					res.usage = usage
@@ -146,7 +151,7 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 				res.probeErrs = append(res.probeErrs, formatProbeErr("usage", uOut, uErrOut, uCode, uErr))
 			}
 
-			sOut, sErrOut, sCode, sErr := RunColabCommand(probeCtx, resolved, slot, "sessions", runner)
+			sOut, sErrOut, sCode, sErr := runSub("sessions")
 			if sErr == nil && sCode == 0 {
 				if rentals, ok := ParseSessionsOutput(sOut); ok {
 					res.sessions = rentals
@@ -354,6 +359,9 @@ func invokeRunner(ctx context.Context, cfg Config, args []string, env []string, 
 			exitCode = exitErr.ExitCode()
 		} else {
 			exitCode = -1
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			runErr = fmt.Errorf("%w (%w)", ctxErr, runErr)
 		}
 	}
 	return stdoutBuf.String(), stderrBuf.String(), exitCode, runErr

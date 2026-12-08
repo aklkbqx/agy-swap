@@ -384,7 +384,8 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				}
 			}
 
-			if opts.JSON {
+			switch {
+			case opts.JSON:
 				if !opts.EventsOnly {
 					if recErr := writeWatchJSONRecord(opts.Out, "snapshot", curr.GeneratedAtUTC, &curr, nil); recErr != nil {
 						return recErr
@@ -396,13 +397,13 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 						return evErr
 					}
 				}
-			} else if opts.EventsOnly {
+			case opts.EventsOnly:
 				for _, ev := range diff {
 					if _, lineErr := io.WriteString(opts.Out, RenderEventLine(ev, opts.Color)+"\n"); lineErr != nil {
 						return lineErr
 					}
 				}
-			} else {
+			default:
 				if useAltScreen {
 					fmt.Fprint(opts.Out, "\x1b[2J\x1b[H")
 				}

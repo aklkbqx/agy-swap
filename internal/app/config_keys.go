@@ -68,10 +68,19 @@ func enumSetting(message string, normalize bool, options []string, field func(*A
 	}
 }
 
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func pathSetting(field func(*AppSettings) *string) configSetter {
 	return func(settings *AppSettings, value string) error {
-		if strings.ContainsAny(value, "\x00\r\n") {
-			return errors.New("path cannot contain null bytes or newlines")
+		if containsControlChar(value) {
+			return errors.New("path cannot contain control characters")
 		}
 		*field(settings) = strings.TrimSpace(value)
 		return nil
@@ -85,7 +94,7 @@ func proxyURLSetting(field func(*AppSettings) *string) configSetter {
 			*field(settings) = ""
 			return nil
 		}
-		if strings.ContainsAny(trimmed, "\x00\r\n") {
+		if containsControlChar(trimmed) {
 			return errors.New("proxy URL cannot contain control characters")
 		}
 		u, parseErr := url.Parse(trimmed)
@@ -97,8 +106,11 @@ func proxyURLSetting(field func(*AppSettings) *string) configSetter {
 		default:
 			return fmt.Errorf("proxy URL scheme must be http, https, socks5, or socks5h (got %q)", u.Scheme)
 		}
-		if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" {
-			return errors.New("proxy URL must include a non-empty host")
+		if u.User != nil {
+			return errors.New("proxy URL cannot include embedded credentials")
+		}
+		if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+			return errors.New("proxy URL must include a valid host")
 		}
 		*field(settings) = trimmed
 		return nil

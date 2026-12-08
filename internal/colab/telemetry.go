@@ -616,33 +616,33 @@ func mapCSVByFields(line string, fields []string) map[string]any {
 		if raw == "" || strings.EqualFold(raw, "[N/A]") || strings.EqualFold(raw, "N/A") {
 			continue
 		}
-		switch {
-		case field == "name" || field == "gpu_name":
+		switch field {
+		case "name", "gpu_name":
 			out["gpu_model"] = raw
-		case field == "utilization.gpu":
+		case "utilization.gpu":
 			if f, ok := parseNumberToken(raw, "%"); ok {
 				out["gpu_util_pct"] = f
 			}
-		case field == "memory.used":
+		case "memory.used":
 			if f, ok := parseMemoryMiB(raw); ok {
 				memUsed = f
 				hasUsed = true
 			}
-		case field == "memory.free":
+		case "memory.free":
 			if f, ok := parseMemoryMiB(raw); ok {
 				memFree = f
 				hasFree = true
 			}
-		case field == "memory.total":
+		case "memory.total":
 			if f, ok := parseMemoryMiB(raw); ok {
 				memTotal = f
 				hasTotal = true
 			}
-		case field == "temperature.gpu":
+		case "temperature.gpu":
 			if f, ok := parseNumberToken(raw, "c"); ok {
 				out["temp_c"] = f
 			}
-		case field == "power.draw" || field == "power.draw.instant":
+		case "power.draw", "power.draw.instant":
 			if f, ok := parseNumberToken(raw, "w"); ok {
 				out["power_w"] = f
 			}

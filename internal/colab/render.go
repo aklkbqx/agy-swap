@@ -592,15 +592,16 @@ func renderHeaderBox(snap Snapshot, now time.Time, width int, color bool) []stri
 	}
 
 	var syncPart string
-	if snap.LiveProbed {
+	switch {
+	case snap.LiveProbed:
 		syncPart = paint(color, ansiGreen, "live") + " · " + formatRelativeAge(now, now)
-	} else if hasCachedUsage(snap) {
+	case hasCachedUsage(snap):
 		obsTS, ok := latestUsageObservedTime(snap)
 		if !ok {
 			obsTS = now
 		}
 		syncPart = paint(color, ansiYellow, "cache") + " · " + formatRelativeAge(now, obsTS)
-	} else {
+	default:
 		syncPart = paint(color, ansiDim, "offline") + " · " + formatRelativeAge(now, now)
 	}
 

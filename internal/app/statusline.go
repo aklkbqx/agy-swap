@@ -479,7 +479,7 @@ func (a *Application) cmdStatusline(ctx context.Context, opts extendedOptions, p
 		}
 		line := a.statuslineFromInput(value)
 		if opts.Colab {
-			if seg := a.colabStatuslineSegment(); seg != "" {
+			if seg := a.colabStatuslineSegment(ctx); seg != "" {
 				line += " · " + seg
 			}
 		}

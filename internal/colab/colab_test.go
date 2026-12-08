@@ -672,6 +672,39 @@ func TestRunColabCommandAllowlistEphemeralConfigAndProxyRetry(t *testing.T) {
 	}
 }
 
+func TestRunColabCommandFallbackAfterPrimaryTimeout(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:9000")
+	slot := SlotInfo{Slot: "slot2", AuthType: "adc", ConfigDir: t.TempDir()}
+
+	var attempts int
+	runner := func(attemptCtx context.Context, _ string, _ []string, _ []string) (string, string, int, error) {
+		attempts++
+		if attempts == 1 {
+			<-attemptCtx.Done()
+			return "", "", -1, fmt.Errorf("%w (signal: killed)", attemptCtx.Err())
+		}
+		if attemptCtx.Err() != nil {
+			t.Fatalf("fallback attempt received already-expired context: %v", attemptCtx.Err())
+		}
+		return "Email: recovered@example.com\n", "", 0, nil
+	}
+
+	cfg := Config{
+		FallbackProxy: "http://127.0.0.1:8888",
+		LiveTimeout:   30 * time.Millisecond,
+	}
+	out, _, code, runErr := RunColabCommand(context.Background(), cfg, slot, "whoami", runner)
+	if runErr != nil || code != 0 {
+		t.Fatalf("expected fallback after primary timeout to succeed, got code=%d err=%v", code, runErr)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts)
+	}
+	if email, ok := ParseWhoamiOutput(out); !ok || email != "recovered@example.com" {
+		t.Fatalf("unexpected whoami output: %q", out)
+	}
+}
+
 func TestProbeLiveConcurrentRaceForeignAndSummary(t *testing.T) {
 	tmp := t.TempDir()
 	accountsDir := filepath.Join(tmp, "accounts")

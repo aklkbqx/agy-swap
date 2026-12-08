@@ -463,8 +463,11 @@ func TestColabConfigKeysCompletionAndNonRegression(t *testing.T) {
 	for _, bad := range [][]string{
 		{"config", "set", "colab.fallback_proxy", "ftp://127.0.0.1:8080"},
 		{"config", "set", "colab.fallback_proxy", "http://:8080"},
+		{"config", "set", "colab.fallback_proxy", "http://127.0.0.1:"},
+		{"config", "set", "colab.fallback_proxy", "http://user:pass@127.0.0.1:8080"},
 		{"config", "set", "colab.fallback_proxy", "not-a-proxy"},
 		{"config", "set", "colab.accounts_dir", "/tmp/bad\nline"},
+		{"config", "set", "colab.accounts_dir", "/tmp/bad\tpath"},
 		{"config", "set", "colab.ledger_path", "/tmp/bad\rpath"},
 		{"config", "set", "colab.live_timeout_seconds", "1"},
 		{"config", "set", "colab.stale_after_seconds", "10"},
@@ -472,6 +475,25 @@ func TestColabConfigKeysCompletionAndNonRegression(t *testing.T) {
 		if code := f.run("", bad...); code == 0 {
 			t.Fatalf("%v unexpectedly succeeded", bad)
 		}
+	}
+
+	// Account filter must narrow both bound slots and unbound accounts.
+	snap := colab.Snapshot{
+		Slots: []colab.SlotInfo{
+			{Slot: "default", Email: "alpha@example.com", AuthStatus: "ready"},
+			{Slot: "slot2", Email: "beta@example.com", AuthStatus: "ready"},
+		},
+		Unbound: []colab.AccountRef{
+			{Email: "alpha@example.com"},
+			{Email: "gamma@example.com"},
+		},
+	}
+	filtered := filterColabSnapshotByEmail(snap, "alpha@example.com")
+	if len(filtered.Slots) != 1 || filtered.Slots[0].Slot != "default" {
+		t.Fatalf("expected only alpha slot, got %+v", filtered.Slots)
+	}
+	if len(filtered.Unbound) != 1 || filtered.Unbound[0].Email != "alpha@example.com" {
+		t.Fatalf("expected only alpha unbound account, got %+v", filtered.Unbound)
 	}
 
 	// Completion bash and powershell include colab.

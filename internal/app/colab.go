@@ -119,19 +119,26 @@ func filterColabSnapshotByEmail(snap colab.Snapshot, email string) colab.Snapsho
 			filteredAlerts = append(filteredAlerts, alert)
 		}
 	}
+	filteredUnbound := make([]colab.AccountRef, 0, len(snap.Unbound))
+	for _, ref := range snap.Unbound {
+		if strings.EqualFold(strings.TrimSpace(ref.Email), email) {
+			filteredUnbound = append(filteredUnbound, ref)
+		}
+	}
 	snap.Slots = matchedSlots
 	snap.Alerts = filteredAlerts
+	snap.Unbound = filteredUnbound
 	snap.Summary = snap.ComputeSummary()
 	return snap
 }
 
-func (a *Application) colabStatuslineSegment() string {
+func (a *Application) colabStatuslineSegment(ctx context.Context) string {
 	settings, err := a.loadSettings()
 	if err != nil {
 		settings = defaultSettings()
 	}
 	cfg := colabConfigFromSettings(settings, extendedOptions{})
-	snap := a.buildColabSnapshot(context.Background(), cfg, extendedOptions{}, false)
+	snap := a.buildColabSnapshot(ctx, cfg, extendedOptions{}, false)
 	return colab.RenderStatuslineSegment(snap)
 }
 

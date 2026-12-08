@@ -231,11 +231,13 @@ func TestRenderFullBoxWidthsAndZeroDebugNoise(t *testing.T) {
 			}
 			// Verify ACCOUNT header aligns with email column (after "★ " / "  " prefix).
 			for _, ln := range strings.Split(plain, "\n") {
-				if strings.Contains(ln, "SLOT") && strings.Contains(ln, "ACCOUNT") {
-					acctCol := displayWidth(ln[:strings.Index(ln, "ACCOUNT")])
+				acctIdx := strings.Index(ln, "ACCOUNT")
+				if strings.Contains(ln, "SLOT") && acctIdx >= 0 {
+					acctCol := displayWidth(ln[:acctIdx])
 					for _, rowLn := range strings.Split(plain, "\n") {
-						if strings.Contains(rowLn, "★ primary@example.com") {
-							emailCol := displayWidth(rowLn[:strings.Index(rowLn, "primary@example.com")])
+						emailIdx := strings.Index(rowLn, "primary@example.com")
+						if strings.Contains(rowLn, "★ primary@example.com") && emailIdx >= 0 {
+							emailCol := displayWidth(rowLn[:emailIdx])
 							if acctCol != emailCol {
 								t.Errorf("width=%d ACCOUNT header col (%d) != email col (%d)", w, acctCol, emailCol)
 							}
@@ -293,11 +295,13 @@ func TestRenderFullBadgesEmptyAndOfflineStates(t *testing.T) {
 		t.Errorf("expected empty GPU state, got:\n%s", out)
 	}
 	for _, ln := range strings.Split(out, "\n") {
-		if strings.Contains(ln, "SLOT") && strings.Contains(ln, "ACCOUNT") {
-			acctCol := displayWidth(ln[:strings.Index(ln, "ACCOUNT")])
+		acctIdx := strings.Index(ln, "ACCOUNT")
+		if strings.Contains(ln, "SLOT") && acctIdx >= 0 {
+			acctCol := displayWidth(ln[:acctIdx])
 			for _, rowLn := range strings.Split(out, "\n") {
-				if strings.Contains(rowLn, "user@example.com") {
-					emailCol := displayWidth(rowLn[:strings.Index(rowLn, "user@example.com")])
+				emailIdx := strings.Index(rowLn, "user@example.com")
+				if emailIdx >= 0 {
+					emailCol := displayWidth(rowLn[:emailIdx])
 					if acctCol != emailCol {
 						t.Errorf("expected ACCOUNT header col (%d) == user@example.com col (%d) when no slot is active:\n%s",
 							acctCol, emailCol, out)
