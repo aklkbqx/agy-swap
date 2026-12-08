@@ -16,12 +16,17 @@ const (
 	stateSchema      = 1
 	historySchema    = 1
 	maxHistoryBytes  = 8 * 1024 * 1024
-	quotaCache       = config.QuotaCache
-	tuiAutoRefresh   = config.TUIAutoRefresh
-	cloudCodeAPI     = config.CloudCodeAPI
-	gcpCloudCodeAPI  = config.GCPCloudCodeAPI
-	oauthTokenURL    = config.OAuthTokenURL
-	githubRepo       = config.GithubRepo
+
+	minColabLiveTimeoutSeconds = 2
+	maxColabLiveTimeoutSeconds = 120
+	minColabStaleAfterSeconds  = 30
+	maxColabStaleAfterSeconds  = 86400
+	quotaCache                 = config.QuotaCache
+	tuiAutoRefresh             = config.TUIAutoRefresh
+	cloudCodeAPI               = config.CloudCodeAPI
+	gcpCloudCodeAPI            = config.GCPCloudCodeAPI
+	oauthTokenURL              = config.OAuthTokenURL
+	githubRepo                 = config.GithubRepo
 )
 
 const (

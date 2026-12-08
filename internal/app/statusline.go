@@ -478,6 +478,11 @@ func (a *Application) cmdStatusline(ctx context.Context, opts extendedOptions, p
 			}
 		}
 		line := a.statuslineFromInput(value)
+		if opts.Colab {
+			if seg := a.colabStatuslineSegment(); seg != "" {
+				line += " · " + seg
+			}
+		}
 		if opts.JSON {
 			return a.extendedResult("statusline render", opts, map[string]string{"text": line}, nil)
 		}

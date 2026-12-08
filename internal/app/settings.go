@@ -28,6 +28,7 @@ type AppSettings struct {
 	Quota         QuotaConfig             `json:"quota,omitempty"`
 	IDE           IDEConfig               `json:"ide,omitempty"`
 	AutoSwap      AutoSwapConfig          `json:"auto_swap,omitempty"`
+	Colab         ColabConfig             `json:"colab,omitempty,omitzero"`
 	UpdatedAt     string                  `json:"updated_at,omitempty"`
 	revision      string
 	loaded        bool
@@ -44,6 +45,15 @@ type QuotaConfig struct {
 type IDEConfig struct {
 	ReloadMode           string `json:"reload_mode,omitempty"` // hub-restart, app-restart, manual, rpc-fast
 	WaitForIdleTimeoutMs int    `json:"wait_for_idle_timeout_ms,omitempty"`
+}
+
+// ColabConfig holds optional overrides for `agy-swap colab` paths, proxy fallback, and timeouts.
+type ColabConfig struct {
+	AccountsDir        string `json:"accounts_dir,omitempty"`
+	LedgerPath         string `json:"ledger_path,omitempty"`
+	FallbackProxy      string `json:"fallback_proxy,omitempty"`
+	LiveTimeoutSeconds int    `json:"live_timeout_seconds,omitempty"`
+	StaleAfterSeconds  int    `json:"stale_after_seconds,omitempty"`
 }
 
 type AutoSwapConfig struct {
@@ -327,6 +337,7 @@ func normalizeSettings(s AppSettings) (AppSettings, error) {
 	if err := normalizeTargets(s.Targets); err != nil {
 		return AppSettings{}, err
 	}
+	normalizeColabConfig(&s.Colab)
 	return s, nil
 }
 
@@ -646,4 +657,16 @@ func (s *Store) UpdateSettings(fn func(*AppSettings) error) (AppSettings, error)
 		return AppSettings{}, err
 	}
 	return s.readSettingsUnlocked()
+}
+
+func normalizeColabConfig(c *ColabConfig) {
+	c.AccountsDir = strings.TrimSpace(c.AccountsDir)
+	c.LedgerPath = strings.TrimSpace(c.LedgerPath)
+	c.FallbackProxy = strings.TrimSpace(c.FallbackProxy)
+	if c.LiveTimeoutSeconds > 0 {
+		c.LiveTimeoutSeconds = clampOrDefault(c.LiveTimeoutSeconds, c.LiveTimeoutSeconds, minColabLiveTimeoutSeconds, maxColabLiveTimeoutSeconds)
+	}
+	if c.StaleAfterSeconds > 0 {
+		c.StaleAfterSeconds = clampOrDefault(c.StaleAfterSeconds, c.StaleAfterSeconds, minColabStaleAfterSeconds, maxColabStaleAfterSeconds)
+	}
 }
