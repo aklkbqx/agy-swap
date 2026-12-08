@@ -302,6 +302,7 @@ Inspect local Google Colab CLI credentials (`~/.config/colab-cli/` and `~/.confi
 # Passive local inventory (slots, joined agy-swap accounts, rented GPUs, load telemetry)
 agy-swap colab
 agy-swap colab status --slot slot2 --json
+agy-swap colab --verbose   # or -v for endpoint, project/lease, and last activity details
 
 # Run read-only live probes (whoami, sessions, usage) with ephemeral config isolation
 agy-swap colab --live

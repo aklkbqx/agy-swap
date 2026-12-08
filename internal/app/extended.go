@@ -39,6 +39,7 @@ type extendedOptions struct {
 	Colab           bool
 	IntervalSet     bool
 	NoColor         bool
+	Verbose         bool
 	EventsOnly      bool
 	Slot            string
 	Width           int
@@ -97,6 +98,8 @@ func applyExtendedBoolFlag(arg string, opts *extendedOptions) bool {
 		"--live":             &opts.Live,
 		"--colab":            &opts.Colab,
 		"--no-color":         &opts.NoColor,
+		"-v":                 &opts.Verbose,
+		"--verbose":          &opts.Verbose,
 		"--events-only":      &opts.EventsOnly,
 	}
 	if ptr, ok := targets[arg]; ok {

@@ -78,7 +78,7 @@ func (a *Application) colabWidth(opts extendedOptions) int {
 			}
 		}
 	}
-	return 96
+	return 104
 }
 
 func (a *Application) colabColor(opts extendedOptions) bool {
@@ -181,7 +181,11 @@ func (a *Application) cmdColabStatus(ctx context.Context, opts extendedOptions, 
 	if opts.JSON {
 		return a.extendedResult("colab status", opts, snap, nil)
 	}
-	fmt.Fprint(a.Out, colab.RenderFull(snap, a.colabColor(opts), a.colabWidth(opts)))
+	fmt.Fprint(a.Out, colab.RenderFullWithOptions(snap, colab.RenderOptions{
+		Width:   a.colabWidth(opts),
+		Color:   a.colabColor(opts),
+		Verbose: opts.Verbose,
+	}))
 	return 0
 }
 
@@ -205,6 +209,7 @@ func (a *Application) cmdColabWatch(ctx context.Context, opts extendedOptions, p
 		JSON:       opts.JSON,
 		EventsOnly: opts.EventsOnly,
 		Color:      a.colabColor(opts),
+		Verbose:    opts.Verbose,
 		Width:      a.colabWidth(opts),
 		IsTTY:      a.stdoutTTY,
 		Out:        a.Out,
@@ -261,6 +266,7 @@ options:
   --once             Run a single watch tick and exit (watch)
   --interval DUR     Watch polling interval (default 2s)
   --events-only      Emit only state-change events (watch)
-  --width N          Override render width (76..116)
+  -v, --verbose      Show endpoint, project/lease, and last activity details
+  --width N          Override render width (60..108)
   --no-color         Disable ANSI color output`)
 }

@@ -171,43 +171,38 @@ func buildTestRichSnapshot(now time.Time) Snapshot {
 	return snap
 }
 
-func assertAllRoundedBoxesAligned(t *testing.T, rendered string, wantWidth int) {
+func assertMinimalistLayoutAligned(t *testing.T, rendered string, wantWidth int) {
 	t.Helper()
-	lines := strings.Split(rendered, "\n")
-	boxCount := 0
+	lines := strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
+	wantRule := strings.Repeat("─", wantWidth)
+	sawRule := false
 	for idx, line := range lines {
 		plain := stripANSI(line)
-		if strings.HasPrefix(plain, "╭") || strings.HasPrefix(plain, "│") || strings.HasPrefix(plain, "╰") {
-			boxCount++
-			gotW := displayWidth(line)
-			if gotW != wantWidth {
-				t.Errorf("line %d box width mismatch: got %d, want %d\nline=%q", idx+1, gotW, wantWidth, plain)
-			}
-			if strings.HasPrefix(plain, "╭") && !strings.HasSuffix(plain, "╮") {
-				t.Errorf("line %d malformed top box border: %q", idx+1, plain)
-			}
-			if strings.HasPrefix(plain, "│") && !strings.HasSuffix(plain, "│") {
-				t.Errorf("line %d malformed middle box border: %q", idx+1, plain)
-			}
-			if strings.HasPrefix(plain, "╰") && !strings.HasSuffix(plain, "╯") {
-				t.Errorf("line %d malformed bottom box border: %q", idx+1, plain)
-			}
+		if strings.HasPrefix(plain, "╭") || strings.HasPrefix(plain, "╰") || strings.HasPrefix(plain, "│") {
+			t.Errorf("line %d unexpectedly contains heavy box border: %q", idx+1, plain)
+		}
+		gotW := displayWidth(line)
+		if gotW > wantWidth {
+			t.Errorf("line %d exceeds max width %d (got %d): %q", idx+1, wantWidth, gotW, plain)
+		}
+		if plain == wantRule {
+			sawRule = true
 		}
 	}
-	if boxCount == 0 {
-		t.Fatalf("expected rounded box lines in rendered output, got 0")
+	if !sawRule {
+		t.Fatalf("expected hairline rule of width %d in output:\n%s", wantWidth, stripANSI(rendered))
 	}
 }
 
-func TestRenderFullBoxWidthsAndZeroDebugNoise(t *testing.T) {
+func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 	now := time.Date(2026, 12, 8, 8, 30, 0, 0, time.UTC)
 	snap := buildTestRichSnapshot(now)
 
-	widths := []int{76, 96, 100, 116}
+	widths := []int{60, 72, 86, 96, 104, 108}
 	for _, w := range widths {
 		for _, color := range []bool{false, true} {
 			out := RenderFull(snap, color, w)
-			assertAllRoundedBoxesAligned(t, out, w)
+			assertMinimalistLayoutAligned(t, out, w)
 
 			plain := stripANSI(out)
 			if !color && out != plain {
@@ -217,59 +212,88 @@ func TestRenderFullBoxWidthsAndZeroDebugNoise(t *testing.T) {
 				t.Errorf("color=true did not emit ANSI escape sequences at width=%d", w)
 			}
 
-			for _, forbidden := range []string{"email_src=", "src=cache", "src=local", "ledger=active", "/home/"} {
+			for _, forbidden := range []string{"email_src=", "src=cache", "src=local", "ledger=active", "/home/", "shared", "—", "ago"} {
 				if strings.Contains(plain, forbidden) {
-					t.Errorf("width=%d color=%v leaked debug noise %q in output:\n%s", w, color, forbidden, plain)
+					t.Errorf("width=%d color=%v leaked forbidden token %q in output:\n%s", w, color, forbidden, plain)
 				}
+			}
+			if strings.Contains(plain, "↳") {
+				t.Errorf("width=%d non-verbose mode unexpectedly rendered verbose sub-line:\n%s", w, plain)
 			}
 
-			if !strings.Contains(plain, "★ primary@example.com") {
-				t.Errorf("missing active star badge on primary account at width=%d:\n%s", w, plain)
-			}
-			if !strings.Contains(plain, "STATE    ") {
-				t.Errorf("missing aligned ACCOUNT header at width=%d", w)
-			}
-			// Verify ACCOUNT header aligns with email column (after "★ " / "  " prefix).
-			for _, ln := range strings.Split(plain, "\n") {
-				acctIdx := strings.Index(ln, "ACCOUNT")
-				if strings.Contains(ln, "SLOT") && acctIdx >= 0 {
-					acctCol := displayWidth(ln[:acctIdx])
-					for _, rowLn := range strings.Split(plain, "\n") {
-						emailIdx := strings.Index(rowLn, "primary@example.com")
-						if strings.Contains(rowLn, "★ primary@example.com") && emailIdx >= 0 {
-							emailCol := displayWidth(rowLn[:emailIdx])
-							if acctCol != emailCol {
-								t.Errorf("width=%d ACCOUNT header col (%d) != email col (%d)", w, acctCol, emailCol)
-							}
-						}
-					}
+			for _, want := range []string{
+				"COLAB FLEET",
+				"2/4 ready · 2 GPUs (1×A100, 1×G4) · 3,325.8 CU",
+				"default",
+				"primary@example.com",
+				"slot2",
+				"worker2@example.com",
+				"slot3",
+				"pending@example.com",
+				"slot4",
+				"unidentified",
+				"A100",
+				"G4[?]",
+				"24.2/40G",
+				"18.2/96G",
+				"foreign",
+				"ledger!",
+				"Pro",
+				"Ultra",
+				"Free",
+				"UNBOUND",
+				"★ unbound1@example.com",
+				"ALERTS",
+			} {
+				if !strings.Contains(plain, want) {
+					t.Errorf("width=%d missing %q in output:\n%s", w, want, plain)
 				}
 			}
-			if !strings.Contains(plain, "3,325.77 CU (-19.26/hr)") {
-				t.Errorf("missing comma-formatted KPI units at width=%d:\n%s", w, plain)
+			if w >= 96 && (!strings.Contains(plain, "foreign") || !strings.Contains(plain, "ledger!")) {
+				t.Errorf("width=%d missing priority tags foreign/ledger! in output:\n%s", w, plain)
 			}
-			if !strings.Contains(plain, "1 Foreign [?]") {
-				t.Errorf("missing foreign GPU count in header at width=%d", w)
-			}
-			if !strings.Contains(plain, "A100-40GB") || !strings.Contains(plain, "G4 · RTX PRO 6000") {
-				t.Errorf("missing short GPU model labels at width=%d", w)
-			}
-			if !strings.Contains(plain, "[BUSY 84%]") || !strings.Contains(plain, "[FOREIGN ?]") {
-				t.Errorf("missing expected GPU load badges at width=%d", w)
-			}
-			if !strings.Contains(plain, "AI Pro") || !strings.Contains(plain, "AI Ultra") {
-				t.Errorf("missing compacted tier names at width=%d", w)
+
+			if w >= 86 {
+				if !strings.Contains(plain, "GPU ━━━━━━━─  84%") {
+					t.Errorf("width=%d missing 8-cell sleek GPU bar in output:\n%s", w, plain)
+				}
+			} else {
+				if !strings.Contains(plain, "          GPU ━━━━━─  84%") {
+					t.Errorf("width=%d missing indented 2-line 6-cell GPU bar in output:\n%s", w, plain)
+				}
 			}
 		}
 	}
 
-	// Default width when <= 0 is 96, clamping below 76 and above 116.
-	assertAllRoundedBoxesAligned(t, RenderFull(snap, false, 0), 96)
-	assertAllRoundedBoxesAligned(t, RenderFull(snap, false, 40), 76)
-	assertAllRoundedBoxesAligned(t, RenderFull(snap, false, 180), 116)
+	// Verify a non-foreign locked GPU displays the compact "locked" trailing tag.
+	lockedSnap := snap
+	lockedSnap.Slots = append([]SlotInfo(nil), snap.Slots...)
+	lockedSnap.Slots[0].GPUs = append([]GPURental(nil), snap.Slots[0].GPUs...)
+	lockedSnap.Slots[0].GPUs[0].SharingPolicy = "locked"
+	lockedOut := RenderFullWithOptions(lockedSnap, RenderOptions{Width: 104, Color: false})
+	if !strings.Contains(lockedOut, "locked") {
+		t.Errorf("expected non-foreign locked GPU to show locked tag:\n%s", lockedOut)
+	}
+
+	// Verbose mode adds ↳ sub-lines with endpoint, project/lease, last activity, and purpose.
+	verboseOut := RenderFullWithOptions(snap, RenderOptions{Width: 104, Color: false, Verbose: true})
+	assertMinimalistLayoutAligned(t, verboseOut, 104)
+	for _, want := range []string{
+		"↳ m-s-abcdef1234567890 · orcasim/shared · python ~/work/train.py",
+		"↳ m-s-g4xyz9876543210 · formo3d/locked · render_batch · Blender Cycles bake",
+	} {
+		if !strings.Contains(verboseOut, want) {
+			t.Errorf("verbose output missing %q:\n%s", want, verboseOut)
+		}
+	}
+
+	// Default width when <= 0 is 104, clamping below 60 and above 108.
+	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 0), 104)
+	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 40), 60)
+	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 180), 108)
 }
 
-func TestRenderFullBadgesEmptyAndOfflineStates(t *testing.T) {
+func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
 	now := time.Date(2026, 12, 8, 8, 30, 0, 0, time.UTC)
 
 	emptySnap := Snapshot{
@@ -282,36 +306,44 @@ func TestRenderFullBadgesEmptyAndOfflineStates(t *testing.T) {
 				Email:      "user@example.com",
 				Account:    &AccountRef{Email: "user@example.com", Active: false},
 			},
+			{
+				Slot:       "slot2",
+				AuthStatus: "pending_auth",
+			},
+		},
+		Alerts: []AlertItem{
+			{
+				Level:       "warn",
+				Code:        "ledger_drift",
+				Slot:        "default",
+				SessionName: "orcasim-w42r6-t4-de3a",
+				Message:     `ledger active session "orcasim-w42r6-t4-de3a" missing from local sessions.json`,
+			},
 		},
 	}
 	emptySnap.Summary = emptySnap.ComputeSummary()
 
-	out := RenderFull(emptySnap, false, 96)
-	assertAllRoundedBoxesAligned(t, out, 96)
-	if !strings.Contains(out, "offline · run --live") {
-		t.Errorf("expected offline units prompt, got:\n%s", out)
-	}
-	if !strings.Contains(out, "No GPUs currently rented.") {
-		t.Errorf("expected empty GPU state, got:\n%s", out)
-	}
-	for _, ln := range strings.Split(out, "\n") {
-		acctIdx := strings.Index(ln, "ACCOUNT")
-		if strings.Contains(ln, "SLOT") && acctIdx >= 0 {
-			acctCol := displayWidth(ln[:acctIdx])
-			for _, rowLn := range strings.Split(out, "\n") {
-				emailIdx := strings.Index(rowLn, "user@example.com")
-				if emailIdx >= 0 {
-					emailCol := displayWidth(rowLn[:emailIdx])
-					if acctCol != emailCol {
-						t.Errorf("expected ACCOUNT header col (%d) == user@example.com col (%d) when no slot is active:\n%s",
-							acctCol, emailCol, out)
-					}
-				}
-			}
+	out := RenderFull(emptySnap, false, 104)
+	assertMinimalistLayoutAligned(t, out, 104)
+	for _, want := range []string{
+		"1/2 ready · 0 GPUs",
+		"local · ",
+		"pending auth",
+		"▲ default: orcasim-w42r6-t4-de3a active in ledger, missing locally",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in empty/drift output, got:\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "—") {
+		t.Errorf("unexpected em-dash placeholder in empty output:\n%s", out)
+	}
+	// Tight spacing between consecutive 0-GPU slots (no blank line between default and slot2).
+	if strings.Contains(out, "user@example.com\n\nslot2") {
+		t.Errorf("expected consecutive 0-GPU slots without blank line:\n%s", out)
+	}
 
-	// Test WARM, ACTIVE, IDLE, STALE, NO TELEMETRY badges and L4/T4 labels.
+	// Test WARM, ACTIVE, IDLE, STALE, NO TELEMETRY states and compact VRAM/age formatting.
 	badgeSnap := Snapshot{
 		SchemaVersion:  SchemaVersion,
 		GeneratedAtUTC: now.UTC().Format(time.RFC3339),
@@ -342,7 +374,9 @@ func TestRenderFullBadgesEmptyAndOfflineStates(t *testing.T) {
 						Source:      "local",
 						Load: GPULoadInfo{
 							Status:        "active",
-							ObservedAtUTC: now.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+							VRAMUsedMiB:   float64Ptr(1228.8),
+							VRAMTotalMiB:  float64Ptr(23040),
+							ObservedAtUTC: now.Add(-14 * time.Second).UTC().Format(time.RFC3339),
 						},
 					},
 					{
@@ -380,17 +414,18 @@ func TestRenderFullBadgesEmptyAndOfflineStates(t *testing.T) {
 		},
 	}
 	badgeSnap.Summary = badgeSnap.ComputeSummary()
-	badgeOut := RenderFull(badgeSnap, false, 96)
-	assertAllRoundedBoxesAligned(t, badgeOut, 96)
+	badgeOut := RenderFull(badgeSnap, false, 104)
+	assertMinimalistLayoutAligned(t, badgeOut, 104)
 	for _, want := range []string{
-		"L4-24GB",
-		"T4-16GB",
-		"[WARM · 18.2G]",
-		"[ACTIVE · 1m ago]",
-		"[IDLE · 2m ago]",
-		"[STALE · 27m ago]",
-		"[NO TELEMETRY]",
-		"live · just now",
+		"1 ready · 5 GPUs (2×A100, 1×L4, 2×T4)",
+		"18.2/24G",
+		"1.2/22.5G",
+		"14s",
+		"1m",
+		"2m",
+		"27m",
+		" ········  --%",
+		"live · ",
 	} {
 		if !strings.Contains(badgeOut, want) {
 			t.Errorf("expected %q in rendered output:\n%s", want, badgeOut)
@@ -454,8 +489,8 @@ func TestRenderStatuslineSegmentAndDoctor(t *testing.T) {
 		Snapshot: Snapshot{Summary: Summary{TotalSlots: 2, ReadySlots: 2}},
 	}
 	okOut := RenderDoctor(okReport, false, 96)
-	assertAllRoundedBoxesAligned(t, okOut, 96)
-	if !strings.Contains(okOut, "[OK]") || !strings.Contains(okOut, "Health: OK") {
+	assertMinimalistLayoutAligned(t, okOut, 96)
+	if !strings.Contains(okOut, "COLAB DOCTOR") || !strings.Contains(okOut, "[OK]") || !strings.Contains(okOut, "Health: OK") {
 		t.Errorf("unexpected ok doctor output:\n%s", okOut)
 	}
 
@@ -470,7 +505,7 @@ func TestRenderStatuslineSegmentAndDoctor(t *testing.T) {
 		Snapshot: Snapshot{Summary: Summary{TotalSlots: 2, ReadySlots: 1}},
 	}
 	warnOut := RenderDoctor(warnReport, true, 80)
-	assertAllRoundedBoxesAligned(t, warnOut, 80)
+	assertMinimalistLayoutAligned(t, warnOut, 80)
 	plainWarn := stripANSI(warnOut)
 	if !strings.Contains(plainWarn, "[WARN]") || !strings.Contains(plainWarn, "[ERR]") {
 		t.Errorf("missing warn/err badges in doctor output:\n%s", plainWarn)
@@ -683,7 +718,7 @@ func TestRenderWatchScreenLast6Events(t *testing.T) {
 		})
 	}
 	screen := RenderWatchScreen(snap, events, true, false, 96)
-	assertAllRoundedBoxesAligned(t, screen, 96)
+	assertMinimalistLayoutAligned(t, screen, 96)
 	if strings.Contains(screen, "event-marker-1") || strings.Contains(screen, "event-marker-2") {
 		t.Errorf("expected only last 6 events in watch screen, found older events:\n%s", screen)
 	}
@@ -755,9 +790,24 @@ func TestRunWatchOnceJSONAndEventsOnly(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RunWatch --once text failed: %v", err)
 	}
-	assertAllRoundedBoxesAligned(t, textBuf.String(), 96)
+	assertMinimalistLayoutAligned(t, textBuf.String(), 96)
 	if calls != 2 {
 		t.Errorf("expected 2 snapshot calls across once tests, got %d", calls)
+	}
+
+	// --once with Verbose: true renders ↳ verbose lines.
+	var verboseBuf bytes.Buffer
+	if err := RunWatch(context.Background(), WatchOptions{
+		Once:       true,
+		Verbose:    true,
+		Width:      104,
+		Out:        &verboseBuf,
+		SnapshotFn: fn,
+	}); err != nil {
+		t.Fatalf("RunWatch --once --verbose failed: %v", err)
+	}
+	if !strings.Contains(verboseBuf.String(), "↳ ") {
+		t.Errorf("expected verbose sub-line in RunWatch --once --verbose:\n%s", verboseBuf.String())
 	}
 }
 

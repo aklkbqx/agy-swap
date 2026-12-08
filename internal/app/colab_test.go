@@ -200,19 +200,35 @@ func TestColabStatusTextJSONSlotFilterAndLiveProbe(t *testing.T) {
 	f.a.renderClock = func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) }
 	seedColabAccountsAndActive(t, f, "beta@example.com")
 
-	// 1. Default `agy-swap colab` text output.
+	// 1. Default `agy-swap colab` text output (non-verbose hides ↳ details).
 	if code := f.run("", "colab", "--width", "96"); code != 0 {
 		t.Fatalf("colab failed: code=%d err=%s", code, f.errOut.String())
 	}
 	out := f.out.String()
-	for _, want := range []string{"COLAB SLOTS", "default", "slot2", "A100", "L4", "UNBOUND ACCOUNTS (1)", "gamma@example.com"} {
+	for _, want := range []string{"COLAB FLEET", "default", "slot2", "A100", "L4", "UNBOUND", "gamma@example.com", "locked"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("colab output missing %q:\n%s", want, out)
 		}
 	}
+	if strings.Contains(out, "↳") {
+		t.Fatalf("default colab output unexpectedly included verbose ↳ sub-line:\n%s", out)
+	}
 	for _, leak := range []string{"secret_default_jwt", "secret_slot2_jwt", "top-secret-adc"} {
 		if strings.Contains(out, leak) {
 			t.Fatalf("colab output leaked secret %q", leak)
+		}
+	}
+
+	// 1b. `agy-swap colab --verbose` and `-v` include ↳ sub-lines.
+	for _, flag := range []string{"--verbose", "-v"} {
+		if code := f.run("", "colab", flag, "--width", "104"); code != 0 {
+			t.Fatalf("colab %s failed: code=%d err=%s", flag, code, f.errOut.String())
+		}
+		vOut := f.out.String()
+		for _, want := range []string{"↳", "pretrain/locked", "vision-eval", "training", "benchmark"} {
+			if !strings.Contains(vOut, want) {
+				t.Fatalf("colab %s output missing %q:\n%s", flag, want, vOut)
+			}
 		}
 	}
 
@@ -332,8 +348,14 @@ func TestColabWatchOnceDoctorAndHelp(t *testing.T) {
 	if code := f.run("", "colab", "watch", "--once"); code != 0 {
 		t.Fatalf("colab watch --once failed: code=%d err=%s", code, f.errOut.String())
 	}
-	if !strings.Contains(f.out.String(), "RENTED GPUS & LIVE LOAD") {
-		t.Fatalf("watch --once missing GPU section:\n%s", f.out.String())
+	if !strings.Contains(f.out.String(), "COLAB FLEET") || !strings.Contains(f.out.String(), "train-a100") {
+		t.Fatalf("watch --once missing fleet/GPU rows:\n%s", f.out.String())
+	}
+	if code := f.run("", "colab", "watch", "--once", "-v"); code != 0 {
+		t.Fatalf("colab watch --once -v failed: code=%d err=%s", code, f.errOut.String())
+	}
+	if !strings.Contains(f.out.String(), "↳") {
+		t.Fatalf("watch --once -v missing verbose sub-line:\n%s", f.out.String())
 	}
 
 	// `colab doctor` healthy text and JSON.

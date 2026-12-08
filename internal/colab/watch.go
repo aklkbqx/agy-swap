@@ -22,6 +22,7 @@ type WatchOptions struct {
 	JSON         bool
 	EventsOnly   bool
 	Color        bool
+	Verbose      bool
 	Width        int
 	IsTTY        bool
 	Out          io.Writer
@@ -325,7 +326,11 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 		if opts.JSON {
 			return writeWatchJSONRecord(opts.Out, "snapshot", snap.GeneratedAtUTC, &snap, nil)
 		}
-		_, writeErr := io.WriteString(opts.Out, RenderFull(snap, opts.Color, opts.Width))
+		_, writeErr := io.WriteString(opts.Out, RenderFullWithOptions(snap, RenderOptions{
+			Width:   opts.Width,
+			Color:   opts.Color,
+			Verbose: opts.Verbose,
+		}))
 		return writeErr
 	}
 
@@ -353,7 +358,11 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 		if useAltScreen {
 			fmt.Fprint(opts.Out, "\x1b[2J\x1b[H")
 		}
-		if _, writeErr := io.WriteString(opts.Out, RenderWatchScreen(prev, nil, opts.Live, opts.Color, opts.Width)); writeErr != nil {
+		if _, writeErr := io.WriteString(opts.Out, RenderWatchScreenWithOptions(prev, nil, opts.Live, RenderOptions{
+			Width:   opts.Width,
+			Color:   opts.Color,
+			Verbose: opts.Verbose,
+		})); writeErr != nil {
 			return writeErr
 		}
 	}
@@ -407,7 +416,11 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				if useAltScreen {
 					fmt.Fprint(opts.Out, "\x1b[2J\x1b[H")
 				}
-				if _, screenErr := io.WriteString(opts.Out, RenderWatchScreen(curr, recentEvents, opts.Live, opts.Color, opts.Width)); screenErr != nil {
+				if _, screenErr := io.WriteString(opts.Out, RenderWatchScreenWithOptions(curr, recentEvents, opts.Live, RenderOptions{
+					Width:   opts.Width,
+					Color:   opts.Color,
+					Verbose: opts.Verbose,
+				})); screenErr != nil {
 					return screenErr
 				}
 			}

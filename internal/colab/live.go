@@ -88,6 +88,9 @@ func RunColabCommand(ctx context.Context, cfg Config, slot SlotInfo, subcommand 
 
 // ProbeLive concurrently queries ready Colab slots using read-only CLI probes and merges results into snap.
 func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRunner) Snapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	resolved := ResolveConfig(cfg)
 	now := resolved.Clock().UTC()
 	snap.LiveProbed = true
@@ -205,12 +208,13 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 				cache.Slots = make(map[string]cachedSlotMeta)
 			}
 			entry := cache.Slots[slot.Slot]
-			if entry.Fingerprint != fp {
+			rotated := entry.Fingerprint != fp
+			if rotated {
 				entry = cachedSlotMeta{}
 			}
 			if res.hasEmail {
 				entry.Email = slot.Email
-			} else if entry.Email == "" {
+			} else if entry.Email == "" && !rotated {
 				entry.Email = slot.Email
 			}
 			if res.hasUsage {
@@ -391,7 +395,7 @@ func buildProbeEnv(baseEnv []string, adcPath string, fallbackProxy string) []str
 		key := kv[:eq]
 		val := kv[eq+1:]
 
-		if adcPath != "" && key == "GOOGLE_APPLICATION_CREDENTIALS" {
+		if key == "GOOGLE_APPLICATION_CREDENTIALS" {
 			continue
 		}
 		if fallbackProxy != "" {
