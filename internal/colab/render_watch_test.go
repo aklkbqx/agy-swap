@@ -197,6 +197,8 @@ func assertMinimalistLayoutAligned(t *testing.T, rendered string, wantWidth int)
 }
 
 func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("AGY_SWAP_ANSI_16", "")
 	now := time.Date(2026, 12, 8, 8, 30, 0, 0, time.UTC)
 	snap := buildTestRichSnapshot(now)
 
@@ -224,12 +226,17 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 			}
 
 			for _, want := range []string{
-				"COLAB FLEET",
-				"2/4 ready · 2 GPUs (1×A100, 1×G4) · 3,325.8 CU",
-				"default  ●  ★ primary@example.com",
-				"slot2    ●  worker2@example.com",
-				"slot3    ◌  pending@example.com",
-				"slot4    ▲  unidentified",
+				"▌ COLAB FLEET",
+				"SLOT / GPU",
+				"SESSION / ACCOUNT",
+				"default  ●",
+				"★ primary@example.com",
+				"slot2    ●",
+				"worker2@example.com",
+				"slot3    ◌",
+				"pending@example.com",
+				"slot4    ▲",
+				"unidentified",
 				"└─ A100",
 				"├─ G4[?]",
 				"└─ T4",
@@ -237,9 +244,6 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 				"18.2/96G",
 				"foreign",
 				"ledger!",
-				"Pro",
-				"Ultra",
-				"Free",
 				"UNBOUND",
 				"★ unbound1@example.com",
 				"ALERTS",
@@ -248,31 +252,66 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 					t.Errorf("width=%d missing %q in output:\n%s", w, want, plain)
 				}
 			}
+			if w >= 72 {
+				for _, want := range []string{
+					"2/4 ready · 2 GPUs (1×A100, 1×G4)",
+					"Pro",
+					"Ultra",
+					"Free",
+				} {
+					if !strings.Contains(plain, want) {
+						t.Errorf("width=%d missing %q in output:\n%s", w, want, plain)
+					}
+				}
+			}
+			if w >= 86 && !strings.Contains(plain, "2/4 ready · 2 GPUs (1×A100, 1×G4) · 3,325.8 CU") {
+				t.Errorf("width=%d missing full CU KPI in output:\n%s", w, plain)
+			}
 			if color {
-				if !strings.Contains(out, ansiBoldMag+"A100"+ansiReset) {
-					t.Errorf("width=%d expected bold magenta busy A100 badge in colored output", w)
+				if !strings.Contains(out, "\x1b[48;2;30;41;59m") {
+					t.Errorf("width=%d expected elevated BG_HEADER #1E293B in colored output", w)
 				}
-				if !strings.Contains(out, ansiBoldYel+"G4[?]"+ansiReset) {
-					t.Errorf("width=%d expected bold yellow foreign G4[?] badge in colored output", w)
+				if !strings.Contains(out, "\x1b[38;2;34;197;94m▌") {
+					t.Errorf("width=%d expected emerald header accent in colored output", w)
 				}
-				if !strings.Contains(out, ansiDimRed+"T4"+ansiReset) {
-					t.Errorf("width=%d expected dim red ledger_only T4 badge in colored output", w)
+				if !strings.Contains(out, "\x1b[1;38;2;167;139;250mA100"+ansiReset) {
+					t.Errorf("width=%d expected violet busy A100 badge in colored output", w)
+				}
+				if !strings.Contains(out, "\x1b[1;38;2;245;158;11mG4[?]"+ansiReset) {
+					t.Errorf("width=%d expected amber foreign G4[?] badge in colored output", w)
+				}
+				if !strings.Contains(out, "\x1b[38;2;244;63;94mT4"+ansiReset) {
+					t.Errorf("width=%d expected rose ledger_only T4 badge in colored output", w)
+				}
+				if !strings.Contains(out, "\x1b[38;2;253;224;71;48;2;66;32;6m foreign "+ansiReset) {
+					t.Errorf("width=%d expected OLED foreign micro-pill in colored output", w)
 				}
 			}
 			if strings.Contains(plain, "● A100") || strings.Contains(plain, "● G4") {
 				t.Errorf("width=%d unexpectedly emitted legacy floating GPU dot:\n%s", w, plain)
 			}
-			if w >= 96 && (!strings.Contains(plain, "foreign") || !strings.Contains(plain, "ledger!")) {
-				t.Errorf("width=%d missing priority tags foreign/ledger! in output:\n%s", w, plain)
-			}
-
-			if w >= 86 {
-				if !strings.Contains(plain, "GPU ━━━━━━━─  84%") {
-					t.Errorf("width=%d missing 8-cell sleek GPU bar in output:\n%s", w, plain)
+			if w >= 88 {
+				for _, hdr := range []string{"COMPUTE", "MEMORY", "INFO"} {
+					if !strings.Contains(plain, hdr) {
+						t.Errorf("width=%d missing wide column header %q:\n%s", w, hdr, plain)
+					}
+				}
+				if strings.Contains(plain, "GPU █") || strings.Contains(plain, "GPU ░") || strings.Contains(plain, "GPU ·") || strings.Contains(plain, "VRAM ") {
+					t.Errorf("width=%d wide mode unexpectedly repeated GPU/VRAM label:\n%s", w, plain)
+				}
+				wantBar := "██████▊░  84%"
+				if w >= 100 {
+					wantBar = "████████▍░  84%"
+				}
+				if !strings.Contains(plain, wantBar) {
+					t.Errorf("width=%d missing bullet bar %q in output:\n%s", w, wantBar, plain)
 				}
 			} else {
-				if !strings.Contains(plain, "          GPU ━━━━━─  84%") {
-					t.Errorf("width=%d missing indented 2-line 6-cell GPU bar in output:\n%s", w, plain)
+				if !strings.Contains(plain, "BALANCE / INFO") {
+					t.Errorf("width=%d missing narrow BALANCE / INFO header:\n%s", w, plain)
+				}
+				if !strings.Contains(plain, "██████▊░  84%") {
+					t.Errorf("width=%d missing 8-cell narrow bullet bar in output:\n%s", w, plain)
 				}
 			}
 		}
@@ -293,7 +332,7 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 	assertMinimalistLayoutAligned(t, verboseOut, 104)
 	for _, want := range []string{
 		"↳ m-s-abcdef1234567890 · orcasim/shared · python ~/work/train.py",
-		"↳ m-s-g4xyz9876543210 · formo3d/locked · render_batch · Blender Cycles bake",
+		"│           ↳ m-s-g4xyz9876543210 · formo3d/locked · render_batch · Blender Cycles bake",
 	} {
 		if !strings.Contains(verboseOut, want) {
 			t.Errorf("verbose output missing %q:\n%s", want, verboseOut)
@@ -352,7 +391,7 @@ func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
 		t.Errorf("unexpected em-dash placeholder in empty output:\n%s", out)
 	}
 	// Tight spacing between consecutive 0-GPU slots (no blank line between default and slot2).
-	if strings.Contains(out, "user@example.com\n\nslot2") {
+	if strings.Contains(out, "user@example.com\n\n") {
 		t.Errorf("expected consecutive 0-GPU slots without blank line:\n%s", out)
 	}
 
@@ -437,7 +476,7 @@ func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
 		"1m",
 		"2m",
 		"27m",
-		" ········  --%",
+		" ··········  --%",
 		"live · ",
 	} {
 		if !strings.Contains(badgeOut, want) {
@@ -1002,6 +1041,8 @@ func minInt(a int, b int) int {
 }
 
 func TestRenderV21TreeRailsAlignmentSubcellAndNominalVRAM(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("AGY_SWAP_ANSI_16", "")
 	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
 
 	snap := Snapshot{
@@ -1081,31 +1122,46 @@ func TestRenderV21TreeRailsAlignmentSubcellAndNominalVRAM(t *testing.T) {
 	out := RenderFull(snap, false, 104)
 	assertMinimalistLayoutAligned(t, out, 104)
 
-	// Right-to-right CU & burn alignment + active bound ★ + tree rails + sub-cell ╸ + nominal L4 VRAM + right-aligned VRAM.
+	// Right-to-right CU & burn alignment + active bound ★ + tree rails + 1/8-block bullet bars + sub-cell ▏ + nominal L4 VRAM + right-aligned VRAM.
 	for _, want := range []string{
-		"default  ●  ★ one@example.com",
+		"default  ●    ★ one@example.com",
 		"425.1 CU   -2.7/h",
 		"880.2 CU   -9.7/h",
 		"1,981.8 CU  -12.3/h",
-		"  ├─ L4    l4-partial-vram",
-		"  └─ A100  a100-tiny-vram",
-		"VRAM ━━────── 4.3/22.5G",
-		"VRAM ╸───────   0.5/40G",
-		"VRAM ━━━━────  17.8/40G",
-		"GPU ────────   0%",
+		"  ├─ L4         l4-partial-vram",
+		"  └─ A100       a100-tiny-vram",
+		"█▉░░░░░░░░ 4.3/22.5G",
+		"▏░░░░░░░░░   0.5/40G",
+		"████▌░░░░░  17.8/40G",
+		"░░░░░░░░░░   0%",
 	} {
 		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in v2.1 output:\n%s", want, out)
+			t.Errorf("missing %q in v3.0 output:\n%s", want, out)
 		}
 	}
 
-	// Verify colored idle badge uses dim cyan and sub-cell ╸ uses cyan.
+	// Verify colored idle badge uses SKY and sub-cell ▏ uses SKY.
 	colored := RenderFull(snap, true, 104)
-	if !strings.Contains(colored, ansiDimCyn+"A100"+ansiReset) {
-		t.Errorf("expected dim cyan idle A100 badge in colored output")
+	if !strings.Contains(colored, "\x1b[38;2;56;189;248mA100"+ansiReset) {
+		t.Errorf("expected SKY idle A100 badge in colored output")
 	}
-	if !strings.Contains(colored, ansiCyan+"╸"+ansiReset) {
-		t.Errorf("expected cyan sub-cell ╸ indicator in colored output")
+	if !strings.Contains(colored, "\x1b[38;2;56;189;248m▏"+ansiReset) {
+		t.Errorf("expected SKY sub-cell ▏ indicator in colored output")
+	}
+
+	// Verify 16-color fallback via AGY_SWAP_ANSI_16=1 and TERM=dumb.
+	for _, envPair := range [][2]string{{"AGY_SWAP_ANSI_16", "1"}, {"TERM", "dumb"}} {
+		t.Setenv(envPair[0], envPair[1])
+		fb := RenderFull(snap, true, 104)
+		if !strings.Contains(fb, "\x1b[") {
+			t.Errorf("%s=%s expected 16-color ANSI escapes", envPair[0], envPair[1])
+		}
+		if strings.Contains(fb, "\x1b[38;2;") || strings.Contains(fb, "\x1b[48;2;") {
+			t.Errorf("%s=%s unexpectedly emitted 24-bit TrueColor escape", envPair[0], envPair[1])
+		}
+		if !strings.Contains(fb, ansiCyan+"A100"+ansiReset) {
+			t.Errorf("%s=%s expected 16-color cyan idle A100 badge", envPair[0], envPair[1])
+		}
 	}
 
 	// Verify nominal VRAM helper across all documented Colab GPU types.
@@ -1196,9 +1252,9 @@ func TestRenderHardeningWidth86SanitizationAndDoctorWrap(t *testing.T) {
 		t.Fatalf("rendered output with UTF-8 endpoint is invalid UTF-8")
 	}
 
-	// Verify slotColW is capped at 20 so footer is not crushed.
-	if !strings.Contains(denseOut, "UNBOUND               unbound @example.com") {
-		t.Errorf("expected slotColW capped at 20 in UNBOUND footer:\n%s", denseOut)
+	// Verify col1W is capped at 20 so footer is not crushed.
+	if !strings.Contains(denseOut, "  UNBOUND               unbound @example.com") {
+		t.Errorf("expected col1W capped at 20 in UNBOUND footer:\n%s", denseOut)
 	}
 
 	// 2. Regex punctuation preservation, -0.04 -> "0", NaN/Inf safety.

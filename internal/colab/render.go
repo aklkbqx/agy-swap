@@ -3,6 +3,7 @@ package colab
 import (
 	"fmt"
 	"math"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,13 +21,11 @@ const (
 
 const (
 	ansiReset   = "\x1b[0m"
-	ansiBold    = "\x1b[1m"
 	ansiDim     = "\x1b[2m"
 	ansiBoldDim = "\x1b[1;2m"
 	ansiRed     = "\x1b[31m"
 	ansiGreen   = "\x1b[32m"
 	ansiYellow  = "\x1b[33m"
-	ansiBlue    = "\x1b[34m"
 	ansiMagenta = "\x1b[35m"
 	ansiCyan    = "\x1b[36m"
 	ansiBoldRed = "\x1b[1;31m"
@@ -34,14 +33,137 @@ const (
 	ansiBoldYel = "\x1b[1;33m"
 	ansiBoldMag = "\x1b[1;35m"
 	ansiBoldCyn = "\x1b[1;36m"
-	ansiDimRed  = "\x1b[2;31m"
-	ansiDimCyn  = "\x1b[2;36m"
 )
 
 var (
 	unixHomePathRe = regexp.MustCompile("/(?:Users|home)/[^/\\s\"'`,;:()\\[\\]{}]+")
 	winHomePathRe  = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s]+`)
 )
+
+type oledPalette struct {
+	color         bool
+	trueColor     bool
+	fgPrimary     string
+	fgPrimaryBold string
+	fgSecondary   string
+	fgMuted       string
+	fgMutedBold   string
+	fgSubtle      string
+	fgTrack       string
+	bgHeader      string
+	emerald       string
+	emeraldBold   string
+	sky           string
+	skyBold       string
+	violet        string
+	violetBold    string
+	amber         string
+	amberBold     string
+	rose          string
+	roseBold      string
+}
+
+func shouldUseTrueColor() bool {
+	if os.Getenv("AGY_SWAP_ANSI_16") == "1" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("TERM")), "dumb") {
+		return false
+	}
+	return true
+}
+
+func newOLEDPalette(color bool) oledPalette {
+	if !color {
+		return oledPalette{}
+	}
+	if !shouldUseTrueColor() {
+		return oledPalette{
+			color:         true,
+			trueColor:     false,
+			fgPrimary:     "\x1b[97m",
+			fgPrimaryBold: "\x1b[1;97m",
+			fgSecondary:   "\x1b[37m",
+			fgMuted:       ansiDim,
+			fgMutedBold:   ansiBoldDim,
+			fgSubtle:      ansiDim,
+			fgTrack:       ansiDim,
+			bgHeader:      "\x1b[40m",
+			emerald:       ansiGreen,
+			emeraldBold:   ansiBoldGrn,
+			sky:           ansiCyan,
+			skyBold:       ansiBoldCyn,
+			violet:        ansiMagenta,
+			violetBold:    ansiBoldMag,
+			amber:         ansiYellow,
+			amberBold:     ansiBoldYel,
+			rose:          ansiRed,
+			roseBold:      ansiBoldRed,
+		}
+	}
+	return oledPalette{
+		color:         true,
+		trueColor:     true,
+		fgPrimary:     "\x1b[38;2;248;250;252m",
+		fgPrimaryBold: "\x1b[1;38;2;248;250;252m",
+		fgSecondary:   "\x1b[38;2;203;213;225m",
+		fgMuted:       "\x1b[38;2;148;163;184m",
+		fgMutedBold:   "\x1b[1;38;2;148;163;184m",
+		fgSubtle:      "\x1b[38;2;71;85;105m",
+		fgTrack:       "\x1b[38;2;51;65;85m",
+		bgHeader:      "\x1b[48;2;30;41;59m",
+		emerald:       "\x1b[38;2;34;197;94m",
+		emeraldBold:   "\x1b[1;38;2;34;197;94m",
+		sky:           "\x1b[38;2;56;189;248m",
+		skyBold:       "\x1b[1;38;2;56;189;248m",
+		violet:        "\x1b[38;2;167;139;250m",
+		violetBold:    "\x1b[1;38;2;167;139;250m",
+		amber:         "\x1b[38;2;245;158;11m",
+		amberBold:     "\x1b[1;38;2;245;158;11m",
+		rose:          "\x1b[38;2;244;63;94m",
+		roseBold:      "\x1b[1;38;2;244;63;94m",
+	}
+}
+
+func renderMicroPill(kind string, label string, pal oledPalette) string {
+	if !pal.color {
+		return label
+	}
+	if !pal.trueColor {
+		switch kind {
+		case "ultra":
+			return "\x1b[35m" + label + ansiReset
+		case "pro":
+			return "\x1b[36m" + label + ansiReset
+		case "free":
+			return pal.fgMuted + label + ansiReset
+		case "locked":
+			return "\x1b[33m" + label + ansiReset
+		case "foreign":
+			return "\x1b[1;33m" + label + ansiReset
+		case "ledger":
+			return "\x1b[1;31m" + label + ansiReset
+		default:
+			return pal.fgMuted + label + ansiReset
+		}
+	}
+	switch kind {
+	case "ultra":
+		return "\x1b[38;2;196;181;253;48;2;46;16;101m " + label + " " + ansiReset
+	case "pro":
+		return "\x1b[38;2;125;211;252;48;2;12;74;110m " + label + " " + ansiReset
+	case "free":
+		return pal.fgMuted + label + ansiReset
+	case "locked":
+		return "\x1b[38;2;252;211;77;48;2;69;26;3m " + label + " " + ansiReset
+	case "foreign":
+		return "\x1b[38;2;253;224;71;48;2;66;32;6m " + label + " " + ansiReset
+	case "ledger":
+		return "\x1b[38;2;253;164;175;48;2;76;5;25m " + label + " " + ansiReset
+	default:
+		return pal.fgMuted + label + ansiReset
+	}
+}
 
 // RenderOptions configures terminal rendering for Colab fleet views.
 type RenderOptions struct {
@@ -445,12 +567,14 @@ func shouldDisplayGPU(g GPURental) bool {
 	return true
 }
 
-func renderSleekBar(pct float64, known bool, cells int, isVRAM bool, color bool) string {
+var bulletSubBlocks = [8]string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}
+
+func renderBulletBar(pct float64, known bool, cells int, isVRAM bool, pal oledPalette) string {
 	if cells <= 0 {
 		return ""
 	}
 	if !known {
-		return paint(color, ansiDim, strings.Repeat("·", cells))
+		return paint(pal.color, pal.fgSubtle, strings.Repeat("·", cells))
 	}
 	if pct < 0 {
 		pct = 0
@@ -458,47 +582,54 @@ func renderSleekBar(pct float64, known bool, cells int, isVRAM bool, color bool)
 	if pct > 100 {
 		pct = 100
 	}
-	filled := int(math.Round((pct / 100.0) * float64(cells)))
-	if filled < 0 {
-		filled = 0
-	}
-	if filled > cells {
-		filled = cells
-	}
+
 	var fillColor string
 	if isVRAM {
 		switch {
 		case pct >= 90:
-			fillColor = ansiRed
+			fillColor = pal.rose
 		case pct >= 70:
-			fillColor = ansiYellow
+			fillColor = pal.amber
 		default:
-			fillColor = ansiCyan
+			fillColor = pal.sky
 		}
 	} else {
 		switch {
 		case pct >= 85:
-			fillColor = ansiRed
+			fillColor = pal.rose
 		case pct >= 50:
-			fillColor = ansiYellow
+			fillColor = pal.amber
 		default:
-			fillColor = ansiGreen
+			fillColor = pal.emerald
 		}
 	}
-	if pct > 0 && filled == 0 {
-		var b strings.Builder
-		b.WriteString(paint(color, fillColor, "╸"))
-		if cells > 1 {
-			b.WriteString(paint(color, ansiDim, strings.Repeat("─", cells-1)))
-		}
-		return b.String()
+
+	totalSteps := cells * 8
+	steps := int(math.Round((pct / 100.0) * float64(totalSteps)))
+	if steps < 0 {
+		steps = 0
 	}
+	if steps > totalSteps {
+		steps = totalSteps
+	}
+	if pct > 0 && steps == 0 {
+		steps = 1
+	}
+
+	full := steps / 8
+	rem := steps % 8
+	empty := cells - full
+	if rem > 0 {
+		empty--
+	}
+
 	var b strings.Builder
-	if filled > 0 {
-		b.WriteString(paint(color, fillColor, strings.Repeat("━", filled)))
+	if full > 0 || rem > 0 {
+		filledStr := strings.Repeat("█", full) + bulletSubBlocks[rem]
+		b.WriteString(paint(pal.color, fillColor, filledStr))
 	}
-	if cells-filled > 0 {
-		b.WriteString(paint(color, ansiDim, strings.Repeat("─", cells-filled)))
+	if empty > 0 {
+		b.WriteString(paint(pal.color, pal.fgTrack, strings.Repeat("░", empty)))
 	}
 	return b.String()
 }
@@ -604,6 +735,18 @@ func formatTempPower(g GPURental) string {
 	}
 }
 
+func gpuThermalColor(g GPURental, pal oledPalette) string {
+	if g.Load.TempC != nil {
+		switch {
+		case *g.Load.TempC >= 85:
+			return pal.rose
+		case *g.Load.TempC >= 75:
+			return pal.amber
+		}
+	}
+	return pal.fgMuted
+}
+
 func gpuSessionLabel(g GPURental) string {
 	if s := sanitizeDisplayText(g.SessionName); s != "" {
 		return s
@@ -614,21 +757,156 @@ func gpuSessionLabel(g GPURental) string {
 	return "-"
 }
 
-func gpuTrailingTags(g GPURental, color bool) string {
+func gpuTrailingTags(g GPURental, pal oledPalette) string {
 	switch {
 	case strings.EqualFold(strings.TrimSpace(g.Source), "ledger_only"):
-		return paint(color, ansiRed, "ledger!")
+		return renderMicroPill("ledger", "ledger!", pal)
 	case g.IsForeign:
-		return paint(color, ansiYellow, "foreign")
+		return renderMicroPill("foreign", "foreign", pal)
 	case strings.EqualFold(strings.TrimSpace(g.SharingPolicy), "locked"):
-		return paint(color, ansiYellow, "locked")
+		return renderMicroPill("locked", "locked", pal)
 	default:
 		return ""
 	}
 }
 
-func renderFleetHeader(snap Snapshot, now time.Time, width int, color bool) []string {
-	title := paint(color, ansiBold, "COLAB FLEET")
+type bannerSeg struct {
+	fg   string
+	bold bool
+	text string
+}
+
+func bannerSegsWidth(segs []bannerSeg) int {
+	w := 0
+	for _, seg := range segs {
+		w += displayWidth(seg.text)
+	}
+	return w
+}
+
+func writeBannerSegs(b *strings.Builder, segs []bannerSeg, maxW int, pal oledPalette) int {
+	if maxW <= 0 {
+		return 0
+	}
+	totalW := bannerSegsWidth(segs)
+	truncate := totalW > maxW
+	budget := maxW
+	if truncate {
+		budget = maxW - 1
+	}
+	written := 0
+	for _, seg := range segs {
+		if seg.text == "" {
+			continue
+		}
+		text := seg.text
+		tw := displayWidth(text)
+		if written+tw > budget {
+			rem := budget - written
+			if rem > 0 {
+				var cut strings.Builder
+				cur := 0
+				for _, r := range text {
+					rw := runeWidth(r)
+					if cur+rw > rem {
+						break
+					}
+					cut.WriteRune(r)
+					cur += rw
+				}
+				text = cut.String()
+				tw = cur
+			} else {
+				text = ""
+				tw = 0
+			}
+		}
+		if text != "" {
+			if pal.color {
+				if seg.bold {
+					b.WriteString("\x1b[1m")
+				}
+				b.WriteString(seg.fg)
+				b.WriteString(text)
+				if seg.bold {
+					b.WriteString("\x1b[22m")
+				}
+			} else {
+				b.WriteString(text)
+			}
+			written += tw
+		}
+		if written >= budget && truncate {
+			break
+		}
+	}
+	if truncate {
+		if pal.color {
+			b.WriteString(pal.fgMuted)
+		}
+		b.WriteRune('…')
+		written++
+	}
+	return written
+}
+
+func renderElevatedBanner(leftSegs []bannerSeg, fallbackLeftSegs []bannerSeg, rightSeg bannerSeg, width int, pal oledPalette) string {
+	rightText := rightSeg.text
+	if pal.color && pal.bgHeader != "" {
+		rightText += " "
+	}
+	rightW := displayWidth(rightText)
+
+	chosenLeft := leftSegs
+	leftW := bannerSegsWidth(chosenLeft)
+	if leftW+2+rightW > width && len(fallbackLeftSegs) > 0 {
+		fbW := bannerSegsWidth(fallbackLeftSegs)
+		if fbW < leftW {
+			chosenLeft = fallbackLeftSegs
+			leftW = fbW
+		}
+	}
+
+	var b strings.Builder
+	if pal.color && pal.bgHeader != "" {
+		b.WriteString(pal.bgHeader)
+	}
+
+	includeRight := rightW > 0 && (leftW+2+rightW <= width || width-rightW-2 >= 14)
+	if includeRight {
+		maxLeft := width - rightW - 2
+		writtenLeft := writeBannerSegs(&b, chosenLeft, maxLeft, pal)
+		gap := width - writtenLeft - rightW
+		if gap < 0 {
+			gap = 0
+		}
+		b.WriteString(strings.Repeat(" ", gap))
+		if pal.color {
+			if rightSeg.bold {
+				b.WriteString("\x1b[1m")
+			}
+			b.WriteString(rightSeg.fg)
+			b.WriteString(rightText)
+			if rightSeg.bold {
+				b.WriteString("\x1b[22m")
+			}
+		} else {
+			b.WriteString(rightText)
+		}
+	} else {
+		writtenLeft := writeBannerSegs(&b, chosenLeft, width, pal)
+		if pal.color && pal.bgHeader != "" && writtenLeft < width {
+			b.WriteString(strings.Repeat(" ", width-writtenLeft))
+		}
+	}
+
+	if pal.color {
+		b.WriteString(ansiReset)
+	}
+	return b.String()
+}
+
+func renderFleetHeader(snap Snapshot, now time.Time, width int, pal oledPalette) string {
 	sum := snap.Summary
 
 	readyText := fmt.Sprintf("%d/%d ready", sum.ReadySlots, sum.TotalSlots)
@@ -654,13 +932,25 @@ func renderFleetHeader(snap Snapshot, now time.Time, width int, color bool) []st
 		}
 	}
 
-	cuText := ""
-	burnText := ""
+	baseSegs := []bannerSeg{
+		{fg: pal.emerald, text: "▌"},
+		{fg: pal.fgPrimary, bold: true, text: " COLAB FLEET"},
+		{fg: pal.fgSecondary, text: "   " + readyText + " · " + gpusText},
+	}
 	if sum.TotalComputeUnits != nil {
-		cuText = " · " + formatCompactFloat(*sum.TotalComputeUnits) + " CU"
-		if sum.TotalUsageRatePerHr != nil && math.Abs(*sum.TotalUsageRatePerHr) > 0 {
-			burnText = paint(color, ansiDim, fmt.Sprintf(" (-%s/h)", formatCompactFloat(math.Abs(*sum.TotalUsageRatePerHr))))
-		}
+		baseSegs = append(baseSegs,
+			bannerSeg{fg: pal.fgSecondary, text: " · "},
+			bannerSeg{fg: pal.sky, text: formatCompactFloat(*sum.TotalComputeUnits) + " CU"},
+		)
+	}
+
+	fullSegs := make([]bannerSeg, len(baseSegs))
+	copy(fullSegs, baseSegs)
+	if sum.TotalComputeUnits != nil && sum.TotalUsageRatePerHr != nil && math.Abs(*sum.TotalUsageRatePerHr) > 0 {
+		fullSegs = append(fullSegs, bannerSeg{
+			fg:   pal.fgMuted,
+			text: fmt.Sprintf(" (-%s/h)", formatCompactFloat(math.Abs(*sum.TotalUsageRatePerHr))),
+		})
 	}
 
 	syncSrc := "local"
@@ -674,54 +964,55 @@ func renderFleetHeader(snap Snapshot, now time.Time, width int, color bool) []st
 			syncTS = obsTS
 		}
 	}
-	right := paint(color, ansiDim, fmt.Sprintf("%s · %s", syncSrc, syncTS.Local().Format("15:04")))
-
-	baseLeft := title + "   " + readyText + " · " + gpusText + cuText
-	fullLeft := baseLeft + burnText
-
-	var line1 string
-	switch {
-	case displayWidth(fullLeft)+2+displayWidth(right) <= width:
-		gap := width - displayWidth(fullLeft) - displayWidth(right)
-		line1 = fullLeft + strings.Repeat(" ", gap) + right
-	case burnText != "" && displayWidth(baseLeft)+2+displayWidth(right) <= width:
-		gap := width - displayWidth(baseLeft) - displayWidth(right)
-		line1 = baseLeft + strings.Repeat(" ", gap) + right
-	case sum.TotalComputeUnits == nil:
-		line1 = truncateWidth(fullLeft, width)
-	default:
-		line1 = truncateWidth(baseLeft, width)
+	rightSeg := bannerSeg{
+		fg:   pal.fgMuted,
+		text: fmt.Sprintf("%s · %s", syncSrc, syncTS.Local().Format("15:04")),
 	}
 
-	hairline := paint(color, ansiDim, strings.Repeat("─", width))
-	return []string{line1, hairline}
+	return renderElevatedBanner(fullSegs, baseSegs, rightSeg, width, pal)
 }
 
 type fleetLayout struct {
-	slotColW       int
-	modelColW      int
-	vramColW       int
-	tempColW       int
-	ageColW        int
-	sessColW       int
-	cuColW         int
-	burnColW       int
-	hasTempOrPower bool
-	singleLine     bool
+	col1W      int
+	vramColW   int
+	sessColW   int
+	cuColW     int
+	burnColW   int
+	barW       int
+	col3W      int
+	col4W      int
+	singleLine bool
 }
 
-func computeFleetLayout(snap Snapshot, now time.Time, width int) fleetLayout {
+func formatGPUInfoWidth(g GPURental, now time.Time, pal oledPalette) int {
+	ts, _ := gpuLoadTimestamp(g)
+	ageStr := formatCompactAge(now, ts)
+	tempPwr := formatTempPower(g)
+	tagStr := gpuTrailingTags(g, pal)
+
+	w := 0
+	if tempPwr != "" {
+		w += displayWidth(tempPwr) + 3 // " · "
+	}
+	w += displayWidth(ageStr)
+	if tagStr != "" {
+		w += 1 + displayWidth(tagStr)
+	}
+	return w
+}
+
+func computeFleetLayout(snap Snapshot, now time.Time, width int, pal oledPalette) fleetLayout {
 	layout := fleetLayout{
-		slotColW:  7,
-		modelColW: 4,
-		vramColW:  2,
-		ageColW:   2,
+		col1W:    12,
+		vramColW: 2,
+		barW:     8,
 	}
 
+	maxSlotLen := 7
 	maxSess := 8
-	maxTagW := 0
+	maxInfoW := 4 // "INFO"
 	for _, s := range snap.Slots {
-		layout.slotColW = maxInt(layout.slotColW, displayWidth(sanitizeDisplayText(s.Slot)))
+		maxSlotLen = maxInt(maxSlotLen, displayWidth(sanitizeDisplayText(s.Slot)))
 		if s.Usage.BalanceUnits != nil {
 			cuStr := formatCompactFloat(*s.Usage.BalanceUnits) + " CU"
 			layout.cuColW = maxInt(layout.cuColW, displayWidth(cuStr))
@@ -734,121 +1025,191 @@ func computeFleetLayout(snap Snapshot, now time.Time, width int) fleetLayout {
 			if !shouldDisplayGPU(g) {
 				continue
 			}
-			layout.modelColW = maxInt(layout.modelColW, displayWidth(gpuBadgeLabel(g)))
 			layout.vramColW = maxInt(layout.vramColW, displayWidth(formatVRAMCompact(g)))
-			if tp := formatTempPower(g); tp != "" {
-				layout.hasTempOrPower = true
-				layout.tempColW = maxInt(layout.tempColW, displayWidth(tp))
-			}
-			ts, _ := gpuLoadTimestamp(g)
-			layout.ageColW = maxInt(layout.ageColW, displayWidth(formatCompactAge(now, ts)))
 			maxSess = maxInt(maxSess, displayWidth(gpuSessionLabel(g)))
-			if tag := gpuTrailingTags(g, false); tag != "" {
-				maxTagW = maxInt(maxTagW, displayWidth(tag))
-			}
+			maxInfoW = maxInt(maxInfoW, formatGPUInfoWidth(g, now, pal))
 		}
-	}
-	if layout.slotColW > 20 {
-		layout.slotColW = 20
 	}
 
-	if width >= 86 {
-		// "  ├─ " (5) + modelColW + "  " (2) + sessColW + "  GPU " (6) + bar (8) + " 100%" (5)
-		// + "  VRAM " (7) + bar (8) + " " (1) + vramColW + tempPart + "  " (2) + ageColW + tagPart
-		fixed := 5 + layout.modelColW + 2 + 2 + 17 + 2 + 14 + layout.vramColW + 2 + layout.ageColW
-		if layout.hasTempOrPower {
-			fixed += 2 + layout.tempColW
+	layout.col1W = maxInt(12, maxSlotLen+4)
+	if layout.col1W > 20 {
+		layout.col1W = 20
+	}
+
+	if width >= 88 {
+		barW := 8
+		if width >= 100 {
+			barW = 10
 		}
-		if maxTagW > 0 {
-			fixed += 1 + maxTagW
-		}
-		avail := width - fixed
-		if avail >= 6 {
+		col2Start := 2 + layout.col1W + 2
+		col3W := barW + 5                   // <bar> <100%>
+		col4W := barW + 1 + layout.vramColW // <bar> <vram>
+		fixed := col2Start + 2 + col3W + 2 + col4W + 2 + maxInfoW
+		availSess := width - fixed
+		if availSess >= 12 {
 			layout.singleLine = true
-			if maxSess > avail {
-				layout.sessColW = avail
-			} else {
-				layout.sessColW = maxSess
+			layout.barW = barW
+			layout.col3W = col3W
+			layout.col4W = col4W
+			sessW := maxInt(maxSess, 17) // fit "SESSION / ACCOUNT"
+			if sessW > availSess {
+				sessW = availSess
 			}
-		} else {
-			layout.singleLine = false
-			layout.sessColW = maxSess
+			layout.sessColW = sessW
+			return layout
 		}
-	} else {
-		layout.sessColW = maxSess
 	}
 
+	layout.singleLine = false
+	layout.barW = 8
+	layout.sessColW = maxSess
 	return layout
 }
 
-func renderSlotHeaderLine(s SlotInfo, layout fleetLayout, width int, color bool) string {
-	slotPart := padRight(paint(color, ansiBold, sanitizeDisplayText(s.Slot)), layout.slotColW)
+func renderColumnHeaderLines(layout fleetLayout, width int, pal oledPalette) []string {
+	var headerLine string
+	if layout.singleLine {
+		col1Hdr := padRight("SLOT / GPU", layout.col1W)
+		sessTitle := "SESSION / ACCOUNT"
+		if layout.sessColW < displayWidth(sessTitle) {
+			sessTitle = "SESSION"
+		}
+		col2Hdr := padRight(sessTitle, layout.sessColW)
+		col3Hdr := padRight("COMPUTE", layout.col3W)
+		col4Hdr := padRight("MEMORY", layout.col4W)
+		leftHdr := "  " + col1Hdr + "  " + col2Hdr + "  " + col3Hdr + "  " + col4Hdr + "  "
+		rem := width - displayWidth(leftHdr)
+		rightHdr := "INFO"
+		if rem > displayWidth("INFO") {
+			rightHdr = padLeft("INFO", rem)
+		}
+		headerLine = truncateWidth(paint(pal.color, pal.fgMuted, leftHdr+rightHdr), width)
+	} else {
+		leftBase := "  " + padRight("SLOT / GPU", layout.col1W) + "  "
+		sessTitle := "SESSION / ACCOUNT"
+		rightTitle := "BALANCE / INFO"
+		gap := width - displayWidth(leftBase) - displayWidth(sessTitle) - displayWidth(rightTitle)
+		if gap < 2 {
+			avail := width - displayWidth(leftBase) - displayWidth(rightTitle) - 2
+			if avail >= 7 {
+				sessTitle = truncateWidth(sessTitle, avail)
+				gap = width - displayWidth(leftBase) - displayWidth(sessTitle) - displayWidth(rightTitle)
+			} else {
+				sessTitle = ""
+				rightTitle = ""
+				gap = 0
+			}
+		}
+		var plainHdr string
+		if rightTitle != "" {
+			plainHdr = leftBase + sessTitle + strings.Repeat(" ", gap) + rightTitle
+		} else {
+			plainHdr = leftBase + "SESSION / ACCOUNT"
+		}
+		headerLine = truncateWidth(paint(pal.color, pal.fgMuted, plainHdr), width)
+	}
 
-	var glyph string
+	hairline := paint(pal.color, pal.fgTrack, strings.Repeat("─", width))
+	return []string{headerLine, hairline}
+}
+
+func renderSlotHeaderLine(s SlotInfo, layout fleetLayout, width int, pal oledPalette) string {
+	slotLabelW := layout.col1W - 3
+	if slotLabelW < 6 {
+		slotLabelW = 6
+	}
+	slotName := truncateWidth(sanitizeDisplayText(s.Slot), slotLabelW)
+	slotPad := maxInt(0, slotLabelW-displayWidth(slotName))
+
+	var dot string
 	switch s.AuthStatus {
 	case "ready":
-		glyph = paint(color, ansiGreen, "●")
+		dot = paint(pal.color, pal.emerald, "●")
 	case "pending_auth":
-		glyph = paint(color, ansiYellow, "◌")
+		dot = paint(pal.color, pal.amber, "◌")
 	default:
-		glyph = paint(color, ansiRed, "▲")
+		dot = paint(pal.color, pal.rose, "▲")
 	}
+
+	col1EndPad := maxInt(0, layout.col1W-slotLabelW-1)
+	col1Part := paint(pal.color, pal.fgPrimaryBold, slotName) + strings.Repeat(" ", slotPad) + dot + strings.Repeat(" ", col1EndPad)
 
 	email := sanitizeDisplayText(s.Email)
 	if email == "" && s.Account != nil {
 		email = sanitizeDisplayText(s.Account.Email)
 	}
-	acctPart := email
-	if acctPart != "" && s.Account != nil && s.Account.Active {
-		acctPart = paint(color, ansiGreen, "★ ") + acctPart
-	}
-	if acctPart == "" {
+	var acctPart string
+	if email != "" {
+		if s.Account != nil && s.Account.Active {
+			acctPart = paint(pal.color, pal.emerald, "★ ")
+		}
+		acctPart += paint(pal.color, pal.fgSecondary, email)
+	} else {
 		if s.AuthStatus == "pending_auth" {
-			acctPart = paint(color, ansiDim, "pending auth")
+			acctPart = paint(pal.color, pal.fgMuted, "pending auth")
 		} else {
-			acctPart = paint(color, ansiDim, "unidentified")
+			acctPart = paint(pal.color, pal.fgMuted, "unidentified")
 		}
 	}
 
 	tierPart := ""
 	if s.Account != nil {
-		if t := compactTier(s.Account.Tier); t != "" {
-			tierPart = "  " + paint(color, ansiDim, t)
+		switch compactTier(s.Account.Tier) {
+		case "Ultra":
+			tierPart = "  " + renderMicroPill("ultra", "Ultra", pal)
+		case "Pro":
+			tierPart = "  " + renderMicroPill("pro", "Pro", pal)
+		case "Free":
+			tierPart = "  " + renderMicroPill("free", "Free", pal)
+		case "":
+		default:
+			tierPart = "  " + paint(pal.color, pal.fgMuted, compactTier(s.Account.Tier))
 		}
 	}
 
-	left := slotPart + "  " + glyph + "  " + acctPart + tierPart
+	leftNoTier := "  " + col1Part + "  " + acctPart
+	left := leftNoTier + tierPart
 
 	right := ""
 	if s.Usage.BalanceUnits != nil {
 		cuStr := formatCompactFloat(*s.Usage.BalanceUnits) + " CU"
 		cuPad := maxInt(0, layout.cuColW-displayWidth(cuStr))
-		right = strings.Repeat(" ", cuPad) + paint(color, ansiCyan, cuStr)
+		right = strings.Repeat(" ", cuPad) + paint(pal.color, pal.sky, cuStr)
 		if layout.burnColW > 0 {
 			if s.Usage.UsageRatePerHr != nil && math.Abs(*s.Usage.UsageRatePerHr) > 0 {
 				burnStr := "-" + formatCompactFloat(math.Abs(*s.Usage.UsageRatePerHr)) + "/h"
 				bPad := maxInt(0, layout.burnColW-displayWidth(burnStr))
-				right += "  " + strings.Repeat(" ", bPad) + paint(color, ansiDim, burnStr)
+				right += "  " + strings.Repeat(" ", bPad) + paint(pal.color, pal.fgMuted, burnStr)
 			} else {
 				right += "  " + strings.Repeat(" ", layout.burnColW)
 			}
 		}
 	}
 	if right == "" {
+		if displayWidth(left) > width && tierPart != "" && displayWidth(leftNoTier) <= width {
+			return leftNoTier
+		}
 		return truncateWidth(left, width)
 	}
 	gap := width - displayWidth(left) - displayWidth(right)
 	if gap >= 2 {
 		return left + strings.Repeat(" ", gap) + right
 	}
+	if tierPart != "" {
+		gapNoTier := width - displayWidth(leftNoTier) - displayWidth(right)
+		if gapNoTier >= 2 {
+			return leftNoTier + strings.Repeat(" ", gapNoTier) + right
+		}
+		left = leftNoTier
+	}
 	maxLeft := width - displayWidth(right) - 2
-	if maxLeft >= 8 {
+	if maxLeft >= 2+layout.col1W+2+8 {
 		return truncateWidth(left, maxLeft) + "  " + right
 	}
 	return truncateWidth(left+"  "+right, width)
 }
 
-func renderGPUVerboseLine(g GPURental, width int, color bool) string {
+func renderGPUVerboseLine(g GPURental, isLast bool, layout fleetLayout, width int, pal oledPalette) string {
 	var segs []string
 	if ep := shortenEndpoint(g.EndpointID); ep != "" {
 		segs = append(segs, ep)
@@ -883,41 +1244,70 @@ func renderGPUVerboseLine(g GPURental, width int, color bool) string {
 	if len(segs) == 0 {
 		return ""
 	}
-	return truncateWidth("     "+paint(color, ansiDim, "↳ "+strings.Join(segs, " · ")), width)
+	var prefix string
+	if !isLast {
+		prefix = "  " + paint(pal.color, pal.fgSubtle, "│") + strings.Repeat(" ", layout.col1W-1)
+	} else {
+		prefix = strings.Repeat(" ", 2+layout.col1W)
+	}
+	return truncateWidth(prefix+paint(pal.color, pal.fgMuted, "↳ "+strings.Join(segs, " · ")), width)
 }
 
-func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayout, width int, color bool, verbose bool) []string {
-	railGlyph := "├─"
-	if isLast {
-		railGlyph = "└─"
+func renderGPUInfoCell(g GPURental, now time.Time, pal oledPalette) string {
+	ts, _ := gpuLoadTimestamp(g)
+	ageStr := formatCompactAge(now, ts)
+	tempPwr := formatTempPower(g)
+	tagStr := gpuTrailingTags(g, pal)
+
+	var b strings.Builder
+	if tempPwr != "" {
+		b.WriteString(paint(pal.color, gpuThermalColor(g, pal), tempPwr))
+		b.WriteString(paint(pal.color, pal.fgSubtle, " · "))
 	}
-	rail := "  " + paint(color, ansiDim, railGlyph) + " "
+	b.WriteString(paint(pal.color, pal.fgMuted, ageStr))
+	if tagStr != "" {
+		b.WriteByte(' ')
+		b.WriteString(tagStr)
+	}
+	return b.String()
+}
+
+func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayout, width int, pal oledPalette, verbose bool) []string {
+	railGlyph := "├─ "
+	if isLast {
+		railGlyph = "└─ "
+	}
+	rail := "  " + paint(pal.color, pal.fgSubtle, railGlyph)
+
 	badge := gpuBadgeLabel(g)
-	modelColor := ansiDim
+	modelColor := pal.fgMuted
 	switch {
 	case strings.EqualFold(strings.TrimSpace(g.Source), "ledger_only"):
-		modelColor = ansiDimRed
+		modelColor = pal.rose
 	case g.IsForeign:
-		modelColor = ansiBoldYel
+		modelColor = pal.amberBold
 	default:
 		switch strings.ToLower(strings.TrimSpace(g.Load.Status)) {
 		case "busy":
-			modelColor = ansiBoldMag
+			modelColor = pal.violetBold
 		case "warm", "active":
-			modelColor = ansiBoldCyn
+			modelColor = pal.skyBold
 		case "idle":
-			modelColor = ansiDimCyn
+			modelColor = pal.sky
 		}
 	}
-	modelCell := padRight(paint(color, modelColor, badge), layout.modelColW)
-	if !color {
-		modelCell = padRight(badge, layout.modelColW)
+	maxBadgeW := layout.col1W - 3
+	if maxBadgeW < 1 {
+		maxBadgeW = 1
 	}
+	badgeFitted := truncateWidth(badge, maxBadgeW)
+	badgePad := maxInt(0, maxBadgeW-displayWidth(badgeFitted))
+	modelCell := paint(pal.color, modelColor, badgeFitted) + strings.Repeat(" ", badgePad)
 
 	sess := gpuSessionLabel(g)
 	ts, _ := gpuLoadTimestamp(g)
 	ageStr := formatCompactAge(now, ts)
-	tagStr := gpuTrailingTags(g, color)
+	tagStr := gpuTrailingTags(g, pal)
 
 	gpuKnown := g.Load.GPUUtilPct != nil
 	var gpuPct float64
@@ -934,40 +1324,41 @@ func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayo
 		vramPct = (max(0.0, *g.Load.VRAMUsedMiB) / vramTotalMiB) * 100.0
 	}
 	vramStr := formatVRAMCompact(g)
-	tempPwr := formatTempPower(g)
+	vramStrPadded := padLeft(vramStr, layout.vramColW)
+
+	pctColor := pal.fgMuted
+	if gpuKnown {
+		pctColor = pal.fgPrimary
+	}
+	vramColor := pal.fgMuted
+	if vramKnown || g.Load.VRAMUsedMiB != nil {
+		vramColor = pal.fgPrimary
+	}
 
 	prefix := rail + modelCell + "  "
 	var lines []string
 
 	renderedSingle := false
 	if layout.singleLine {
-		gpuBar := renderSleekBar(gpuPct, gpuKnown, 8, false, color)
-		vramBar := renderSleekBar(vramPct, vramKnown, 8, true, color)
-		gpuSeg := paint(color, ansiDim, "GPU") + " " + gpuBar + " " + gpuPctStr
-		vramSeg := paint(color, ansiDim, "VRAM") + " " + vramBar + " " + padLeft(vramStr, layout.vramColW)
+		gpuBar := renderBulletBar(gpuPct, gpuKnown, layout.barW, false, pal)
+		vramBar := renderBulletBar(vramPct, vramKnown, layout.barW, true, pal)
+		col3 := gpuBar + " " + paint(pal.color, pctColor, gpuPctStr)
+		col4 := vramBar + " " + paint(pal.color, vramColor, vramStrPadded)
+		infoCell := renderGPUInfoCell(g, now, pal)
 
-		suffix := gpuSeg + "  " + vramSeg
-		if layout.hasTempOrPower {
-			suffix += "  " + padRight(paint(color, ansiDim, tempPwr), layout.tempColW)
-		}
-		suffix += "  " + paint(color, ansiDim, padLeft(ageStr, layout.ageColW))
-		if tagStr != "" {
-			suffix += " " + tagStr
-		}
+		sessFitted := truncateWidth(sess, layout.sessColW)
+		sessPad := maxInt(0, layout.sessColW-displayWidth(sessFitted))
+		col2 := paint(pal.color, pal.fgPrimary, sessFitted) + strings.Repeat(" ", sessPad)
 
-		maxRowSess := width - displayWidth(prefix) - 2 - displayWidth(suffix)
-		if maxRowSess >= 6 {
-			sessW := layout.sessColW
-			if sessW > maxRowSess {
-				sessW = maxRowSess
-			}
-			row := prefix + padRight(sess, sessW) + "  " + suffix
-			lines = append(lines, truncateWidth(row, width))
+		leftCols := prefix + col2 + "  " + col3 + "  " + col4 + "  "
+		infoGap := width - displayWidth(leftCols) - displayWidth(infoCell)
+		if infoGap >= 0 {
+			lines = append(lines, truncateWidth(leftCols+strings.Repeat(" ", infoGap)+infoCell, width))
 			renderedSingle = true
 		}
 	}
 	if !renderedSingle {
-		rightMeta := paint(color, ansiDim, ageStr)
+		rightMeta := paint(pal.color, pal.fgMuted, ageStr)
 		if tagStr != "" {
 			rightMeta += " " + tagStr
 		}
@@ -975,23 +1366,33 @@ func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayo
 		if availSess < 4 {
 			availSess = 4
 		}
-		line1 := prefix + padRight(sess, availSess) + "  " + rightMeta
+		sessFitted := truncateWidth(sess, availSess)
+		sessPad := maxInt(0, availSess-displayWidth(sessFitted))
+		line1 := prefix + paint(pal.color, pal.fgPrimary, sessFitted) + strings.Repeat(" ", sessPad) + "  " + rightMeta
 		lines = append(lines, truncateWidth(line1, width))
 
-		gpuBar := renderSleekBar(gpuPct, gpuKnown, 6, false, color)
-		vramBar := renderSleekBar(vramPct, vramKnown, 6, true, color)
-		line2 := "          " +
-			paint(color, ansiDim, "GPU") + " " + gpuBar + " " + gpuPctStr +
-			"  " +
-			paint(color, ansiDim, "VRAM") + " " + vramBar + " " + vramStr
-		if tempPwr != "" {
-			line2 += "  " + paint(color, ansiDim, tempPwr)
+		gpuBar := renderBulletBar(gpuPct, gpuKnown, layout.barW, false, pal)
+		vramBar := renderBulletBar(vramPct, vramKnown, layout.barW, true, pal)
+		col2Indent := strings.Repeat(" ", 2+layout.col1W+2)
+		buildNarrowLine2 := func(compLbl string, memLbl string) string {
+			l := col2Indent +
+				paint(pal.color, pal.fgMuted, compLbl) + gpuBar + " " + paint(pal.color, pctColor, gpuPctStr) +
+				"  " +
+				paint(pal.color, pal.fgMuted, memLbl) + vramBar + " " + paint(pal.color, vramColor, vramStr)
+			if tempPwr := formatTempPower(g); tempPwr != "" {
+				l += "  " + paint(pal.color, gpuThermalColor(g, pal), tempPwr)
+			}
+			return l
+		}
+		line2 := buildNarrowLine2("COMPUTE ", "MEMORY ")
+		if displayWidth(line2) > width {
+			line2 = buildNarrowLine2("COMP ", "MEM ")
 		}
 		lines = append(lines, truncateWidth(line2, width))
 	}
 
 	if verbose {
-		if sub := renderGPUVerboseLine(g, width, color); sub != "" {
+		if sub := renderGPUVerboseLine(g, isLast, layout, width, pal); sub != "" {
 			lines = append(lines, sub)
 		}
 	}
@@ -1036,20 +1437,22 @@ func wrapWordsWithPrefixes(text string, firstPrefix string, contPrefix string, m
 	return out
 }
 
-func renderUnboundFooter(unbound []AccountRef, slotColW int, width int, color bool) []string {
+func renderUnboundFooter(unbound []AccountRef, col1W int, width int, pal oledPalette) []string {
 	if len(unbound) == 0 {
 		return nil
 	}
-	label := padRight(paint(color, ansiBoldDim, "UNBOUND"), slotColW)
-	indent := strings.Repeat(" ", slotColW+2)
+	label := "  " + padRight(paint(pal.color, pal.fgMutedBold, "UNBOUND"), col1W)
+	indent := strings.Repeat(" ", 2+col1W+2)
 	items := make([]string, 0, len(unbound))
 	for _, acc := range unbound {
-		item := sanitizeDisplayText(acc.Email)
+		email := sanitizeDisplayText(acc.Email)
+		var item string
 		if acc.Active {
-			item = paint(color, ansiGreen, "★ ") + item
+			item = paint(pal.color, pal.emerald, "★ ")
 		}
+		item += paint(pal.color, pal.fgSecondary, email)
 		if tier := compactTier(acc.Tier); tier != "" {
-			item += paint(color, ansiDim, " ("+tier+")")
+			item += paint(pal.color, pal.fgMuted, " ("+tier+")")
 		}
 		items = append(items, item)
 	}
@@ -1060,7 +1463,7 @@ func renderUnboundFooter(unbound []AccountRef, slotColW int, width int, color bo
 	for _, item := range items {
 		sep := ""
 		if !curEmpty {
-			sep = " · "
+			sep = paint(pal.color, pal.fgSubtle, " · ")
 		}
 		if !curEmpty && displayWidth(cur+sep+item) > width {
 			lines = append(lines, truncateWidth(cur, width))
@@ -1098,36 +1501,36 @@ func formatAlertMessage(a AlertItem) string {
 	return msg
 }
 
-func renderAlertsFooter(alerts []AlertItem, slotColW int, width int, color bool) []string {
+func renderAlertsFooter(alerts []AlertItem, col1W int, width int, pal oledPalette) []string {
 	if len(alerts) == 0 {
 		return nil
 	}
-	labelColor := ansiBoldYel
+	labelColor := pal.amberBold
 	for _, a := range alerts {
 		if strings.EqualFold(strings.TrimSpace(a.Level), "error") {
-			labelColor = ansiBoldRed
+			labelColor = pal.roseBold
 			break
 		}
 	}
-	label := padRight(paint(color, labelColor, "ALERTS"), slotColW)
-	indent := strings.Repeat(" ", slotColW+2)
+	label := "  " + padRight(paint(pal.color, labelColor, "ALERTS"), col1W)
+	indent := strings.Repeat(" ", 2+col1W+2)
 	contIndent := indent + "  "
 
 	var lines []string
 	for idx, a := range alerts {
-		iconColor := ansiCyan
+		iconColor := pal.sky
 		switch strings.ToLower(strings.TrimSpace(a.Level)) {
 		case "error":
-			iconColor = ansiBoldRed
+			iconColor = pal.roseBold
 		case "warn":
-			iconColor = ansiYellow
+			iconColor = pal.amber
 		}
-		icon := paint(color, iconColor, "▲")
+		icon := paint(pal.color, iconColor, "▲")
 		prefix := indent + icon + " "
 		if idx == 0 {
 			prefix = label + "  " + icon + " "
 		}
-		wrapped := wrapWordsWithPrefixes(formatAlertMessage(a), prefix, contIndent, width)
+		wrapped := wrapWordsWithPrefixes(paint(pal.color, pal.fgSecondary, formatAlertMessage(a)), prefix, contIndent, width)
 		lines = append(lines, wrapped...)
 	}
 	return lines
@@ -1142,30 +1545,32 @@ func RenderFull(snap Snapshot, color bool, width int) string {
 	})
 }
 
-// RenderFullWithOptions formats the Studio Minimalist TUI v2 Colab slots and GPU fleet dashboard.
+// RenderFullWithOptions formats the TUI v3.0 Dark OLED Bullet-Chart Grid dashboard.
 func RenderFullWithOptions(snap Snapshot, opts RenderOptions) string {
 	w := clampWidth(opts.Width)
 	now := snapshotReferenceTime(snap)
-	color := opts.Color
+	pal := newOLEDPalette(opts.Color)
+
+	layout := computeFleetLayout(snap, now, w, pal)
 
 	var lines []string
-	lines = append(lines, renderFleetHeader(snap, now, w, color)...)
+	lines = append(lines, renderFleetHeader(snap, now, w, pal))
+	lines = append(lines, renderColumnHeaderLines(layout, w, pal)...)
 
-	layout := computeFleetLayout(snap, now, w)
 	if len(snap.Slots) == 0 {
-		lines = append(lines, "  "+paint(color, ansiDim, "No Colab slots discovered."))
+		lines = append(lines, "  "+paint(pal.color, pal.fgMuted, "No Colab slots discovered."))
 	} else {
 		prevHadBody := false
 		for idx, s := range snap.Slots {
 			if idx > 0 && prevHadBody {
 				lines = append(lines, "")
 			}
-			lines = append(lines, renderSlotHeaderLine(s, layout, w, color))
+			lines = append(lines, renderSlotHeaderLine(s, layout, w, pal))
 
 			hadBody := false
 			if s.ProbeError != "" {
 				hadBody = true
-				errPrefix := "  " + paint(color, ansiRed, "▲") + " probe: "
+				errPrefix := "  " + paint(pal.color, pal.rose, "▲") + " probe: "
 				lines = append(lines, wrapWordsWithPrefixes(sanitizeDisplayText(s.ProbeError), errPrefix, "    ", w)...)
 			}
 			displayGPUs := make([]GPURental, 0, len(s.GPUs))
@@ -1177,16 +1582,16 @@ func RenderFullWithOptions(snap Snapshot, opts RenderOptions) string {
 			for gIdx, g := range displayGPUs {
 				hadBody = true
 				isLast := gIdx == len(displayGPUs)-1
-				lines = append(lines, renderGPURowLines(g, isLast, now, layout, w, color, opts.Verbose)...)
+				lines = append(lines, renderGPURowLines(g, isLast, now, layout, w, pal, opts.Verbose)...)
 			}
 			prevHadBody = hadBody
 		}
 	}
 
-	unboundLines := renderUnboundFooter(snap.Unbound, layout.slotColW, w, color)
-	alertLines := renderAlertsFooter(snap.Alerts, layout.slotColW, w, color)
+	unboundLines := renderUnboundFooter(snap.Unbound, layout.col1W, w, pal)
+	alertLines := renderAlertsFooter(snap.Alerts, layout.col1W, w, pal)
 	if len(unboundLines) > 0 || len(alertLines) > 0 {
-		lines = append(lines, "")
+		lines = append(lines, paint(pal.color, pal.fgTrack, strings.Repeat("─", w)))
 		lines = append(lines, unboundLines...)
 		lines = append(lines, alertLines...)
 	}
@@ -1197,14 +1602,18 @@ func RenderFullWithOptions(snap Snapshot, opts RenderOptions) string {
 // RenderDoctor formats the diagnostic DoctorReport into a terminal report.
 func RenderDoctor(report DoctorReport, color bool, width int) string {
 	w := clampWidth(width)
-	statusBadge := paint(color, ansiBoldGrn, "OK")
+	pal := newOLEDPalette(color)
+
+	badgeText := "OK"
+	badgeColor := pal.emeraldBold
 	if !report.Healthy || report.Errors > 0 {
-		statusBadge = paint(color, ansiBoldRed, "ISSUES")
+		badgeText = "ISSUES"
+		badgeColor = pal.roseBold
 	} else if report.Warnings > 0 {
-		statusBadge = paint(color, ansiBoldYel, "WARNINGS")
+		badgeText = "WARNINGS"
+		badgeColor = pal.amberBold
 	}
 
-	title := paint(color, ansiBold, "COLAB DOCTOR")
 	kpi := fmt.Sprintf("%d/%d ready · %d checks",
 		report.Snapshot.Summary.ReadySlots,
 		report.Snapshot.Summary.TotalSlots,
@@ -1213,17 +1622,17 @@ func RenderDoctor(report DoctorReport, color bool, width int) string {
 	if report.Errors > 0 || report.Warnings > 0 {
 		kpi += fmt.Sprintf(" · %d err, %d warn", report.Errors, report.Warnings)
 	}
-	left := title + "   " + kpi
-	var headerLine string
-	if gap := w - displayWidth(left) - displayWidth(statusBadge); gap >= 2 {
-		headerLine = left + strings.Repeat(" ", gap) + statusBadge
-	} else {
-		headerLine = truncateWidth(left+"  "+statusBadge, w)
+
+	leftSegs := []bannerSeg{
+		{fg: pal.emerald, text: "▌"},
+		{fg: pal.fgPrimary, bold: true, text: " COLAB DOCTOR"},
+		{fg: pal.fgSecondary, text: "   " + kpi},
 	}
+	rightSeg := bannerSeg{fg: badgeColor, bold: true, text: badgeText}
 
 	lines := []string{
-		headerLine,
-		paint(color, ansiDim, strings.Repeat("─", w)),
+		renderElevatedBanner(leftSegs, nil, rightSeg, w, pal),
+		paint(pal.color, pal.fgTrack, strings.Repeat("─", w)),
 	}
 
 	wName := 0
@@ -1238,26 +1647,26 @@ func RenderDoctor(report DoctorReport, color bool, width int) string {
 		var tag string
 		switch strings.ToLower(strings.TrimSpace(c.Status)) {
 		case "ok":
-			tag = paint(color, ansiGreen, "[OK]") + "  "
+			tag = paint(pal.color, pal.emerald, "[OK]") + "  "
 		case "warn":
-			tag = paint(color, ansiYellow, "[WARN]")
+			tag = paint(pal.color, pal.amber, "[WARN]")
 		default:
-			tag = paint(color, ansiRed, "[ERR]") + " "
+			tag = paint(pal.color, pal.rose, "[ERR]") + " "
 		}
-		firstPrefix := fmt.Sprintf("  %s  %s  ", tag, padRight(sanitizeDisplayText(c.Name), wName))
+		firstPrefix := fmt.Sprintf("  %s  %s  ", tag, padRight(paint(pal.color, pal.fgPrimary, sanitizeDisplayText(c.Name)), wName))
 		contPrefix := strings.Repeat(" ", displayWidth(firstPrefix))
-		lines = append(lines, wrapWordsWithPrefixes(sanitizeDisplayText(c.Message), firstPrefix, contPrefix, w)...)
+		lines = append(lines, wrapWordsWithPrefixes(paint(pal.color, pal.fgSecondary, sanitizeDisplayText(c.Message)), firstPrefix, contPrefix, w)...)
 	}
 
 	lines = append(lines, "")
 	if report.Healthy && report.Errors == 0 && report.Warnings == 0 {
-		lines = append(lines, paint(color, ansiBoldGrn, "Health: OK"))
+		lines = append(lines, paint(pal.color, pal.emeraldBold, "Health: OK"))
 	} else {
 		healthMsg := fmt.Sprintf("Health: %d errors, %d warnings", report.Errors, report.Warnings)
 		if report.Errors > 0 {
-			lines = append(lines, paint(color, ansiBoldRed, healthMsg))
+			lines = append(lines, paint(pal.color, pal.roseBold, healthMsg))
 		} else {
-			lines = append(lines, paint(color, ansiBoldYel, healthMsg))
+			lines = append(lines, paint(pal.color, pal.amberBold, healthMsg))
 		}
 	}
 
@@ -1293,28 +1702,29 @@ func RenderStatuslineSegment(snap Snapshot) string {
 
 // RenderEventLine formats a single WatchEvent line.
 func RenderEventLine(ev WatchEvent, color bool) string {
+	pal := newOLEDPalette(color)
 	timeStr := "--:--:--"
 	if ts, ok := ParseTimestampUTC(ev.TimestampUTC, false); ok {
 		timeStr = ts.Local().Format("15:04:05")
 	}
-	evColor := ansiCyan
+	evColor := pal.sky
 	switch ev.EventType {
 	case "SLOT_ADDED", "GPU_RENTED", "FOREIGN_GPU_CLEARED":
-		evColor = ansiGreen
+		evColor = pal.emerald
 	case "SLOT_REMOVED", "FOREIGN_GPU_DETECTED":
-		evColor = ansiBoldRed
+		evColor = pal.roseBold
 	case "GPU_RELEASED", "SLOT_AUTH_CHANGED":
-		evColor = ansiYellow
+		evColor = pal.amber
 	case "GPU_UPDATED":
-		evColor = ansiBlue
+		evColor = pal.violet
 	}
 	slot := sanitizeDisplayText(ev.Slot)
 	if slot == "" {
 		slot = "-"
 	}
 	return fmt.Sprintf("%s  %s  %s  %s",
-		paint(color, ansiDim, timeStr),
-		paint(color, evColor, padRight(ev.EventType, 20)),
+		paint(pal.color, pal.fgMuted, timeStr),
+		paint(pal.color, evColor, padRight(ev.EventType, 20)),
 		padRight(slot, 8),
 		sanitizeDisplayText(ev.Summary),
 	)
@@ -1332,24 +1742,24 @@ func RenderWatchScreen(snap Snapshot, events []WatchEvent, liveEnabled bool, col
 // RenderWatchScreenWithOptions renders the watch dashboard using RenderOptions.
 func RenderWatchScreenWithOptions(snap Snapshot, events []WatchEvent, liveEnabled bool, opts RenderOptions) string {
 	w := clampWidth(opts.Width)
-	color := opts.Color
+	pal := newOLEDPalette(opts.Color)
 	base := strings.TrimRight(RenderFullWithOptions(snap, RenderOptions{
 		Width:   w,
-		Color:   color,
+		Color:   opts.Color,
 		Verbose: opts.Verbose,
 	}), "\n")
 	var lines []string
-	lines = append(lines, base, "", paint(color, ansiBold, "RECENT EVENTS"))
+	lines = append(lines, base, "", paint(pal.color, pal.fgPrimaryBold, "RECENT EVENTS"))
 
 	if len(events) == 0 {
-		lines = append(lines, "  "+paint(color, ansiDim, "Waiting for state changes..."))
+		lines = append(lines, "  "+paint(pal.color, pal.fgMuted, "Waiting for state changes..."))
 	} else {
 		start := 0
 		if len(events) > 6 {
 			start = len(events) - 6
 		}
 		for _, ev := range events[start:] {
-			lines = append(lines, truncateWidth("  "+RenderEventLine(ev, color), w))
+			lines = append(lines, truncateWidth("  "+RenderEventLine(ev, opts.Color), w))
 		}
 	}
 
@@ -1358,6 +1768,6 @@ func RenderWatchScreenWithOptions(snap Snapshot, events []WatchEvent, liveEnable
 		liveLabel = "on"
 	}
 	hint := fmt.Sprintf("Watch · Live: %s · Ctrl+C to exit", liveLabel)
-	lines = append(lines, "", truncateWidth(paint(color, ansiDim, hint), w))
+	lines = append(lines, "", truncateWidth(paint(pal.color, pal.fgMuted, hint), w))
 	return strings.Join(lines, "\n") + "\n"
 }
