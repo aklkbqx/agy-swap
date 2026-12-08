@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -63,6 +64,64 @@ func enumSetting(message string, normalize bool, options []string, field func(*A
 			return errors.New(message)
 		}
 		*field(settings) = value
+		return nil
+	}
+}
+
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func pathSetting(field func(*AppSettings) *string) configSetter {
+	return func(settings *AppSettings, value string) error {
+		if containsControlChar(value) {
+			return errors.New("path cannot contain control characters")
+		}
+		*field(settings) = strings.TrimSpace(value)
+		return nil
+	}
+}
+
+func proxyURLSetting(field func(*AppSettings) *string) configSetter {
+	return func(settings *AppSettings, value string) error {
+		if containsControlChar(value) {
+			return errors.New("proxy URL cannot contain control characters")
+		}
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			*field(settings) = ""
+			return nil
+		}
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil {
+			return fmt.Errorf("invalid proxy URL: %w", parseErr)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return fmt.Errorf("proxy URL scheme must be http, https, socks5, or socks5h (got %q)", u.Scheme)
+		}
+		if u.User != nil {
+			return errors.New("proxy URL cannot include embedded credentials")
+		}
+		if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
+			return errors.New("proxy URL must include a valid host")
+		}
+		if portStr := u.Port(); portStr != "" {
+			port, portErr := strconv.Atoi(portStr)
+			if portErr != nil || port <= 0 || port > 65535 {
+				return errors.New("proxy URL port must be between 1 and 65535")
+			}
+		}
+		if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("proxy URL cannot include a path, query, or fragment")
+		}
+		*field(settings) = trimmed
 		return nil
 	}
 }
@@ -153,4 +212,10 @@ var configSetters = map[string]configSetter{
 	"auto_swap.boot_gate_min_gap_ms":         intSetting(minBootGateMinGapMs, maxBootGateMinGapMs, func(s *AppSettings) *int { return &s.AutoSwap.BootGateMinGapMs }),
 	"auto_swap.boot_gate_hold_cap_ms":        intSetting(minBootGateHoldCapMs, maxBootGateHoldCapMs, func(s *AppSettings) *int { return &s.AutoSwap.BootGateHoldCapMs }),
 	"auto_swap.swarm_drain_deadline_seconds": intSetting(minSwarmDrainDeadlineSec, maxSwarmDrainDeadlineSec, func(s *AppSettings) *int { return &s.AutoSwap.SwarmDrainDeadlineSeconds }),
+
+	"colab.accounts_dir":         pathSetting(func(s *AppSettings) *string { return &s.Colab.AccountsDir }),
+	"colab.ledger_path":          pathSetting(func(s *AppSettings) *string { return &s.Colab.LedgerPath }),
+	"colab.fallback_proxy":       proxyURLSetting(func(s *AppSettings) *string { return &s.Colab.FallbackProxy }),
+	"colab.live_timeout_seconds": intSetting(minColabLiveTimeoutSeconds, maxColabLiveTimeoutSeconds, func(s *AppSettings) *int { return &s.Colab.LiveTimeoutSeconds }),
+	"colab.stale_after_seconds":  intSetting(minColabStaleAfterSeconds, maxColabStaleAfterSeconds, func(s *AppSettings) *int { return &s.Colab.StaleAfterSeconds }),
 }

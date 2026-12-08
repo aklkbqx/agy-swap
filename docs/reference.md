@@ -136,6 +136,7 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 | `run now` | Launch the configured CLI with the recommended or bound account |
 | `auto-swap` | Manage supervised CLI auto-swapping, inspect active sessions, and reset the circuit breaker |
 | `install-agy` | Download and install the Google Antigravity CLI (`agy`), verifying its SHA-512 checksum |
+| `colab` | Inspect Google Colab CLI slots, rented GPUs, compute units, and GPU load (`--live`, `watch`, `doctor`) |
 | `doctor` | Check local storage, credentials, vault, and platform readiness |
 | `statusline` | Render or install a compact statusline for Starship, tmux, or zsh |
 | `backup` | Export or import accounts (with optional AES-GCM secret encryption) |
@@ -292,6 +293,49 @@ agy-swap backup import agy-swap-backup.json --merge
 agy-swap donate
 agy-swap donate --open
 ```
+
+### Google Colab slot and GPU monitor
+
+Inspect local Google Colab CLI credentials (`~/.config/colab-cli/` and `~/.config/colab-cli-accounts/<slot>/`), rented GPUs, compute-unit balances, and passive `nvidia-smi` GPU load without modifying VM sessions or reading secret credential files:
+
+```bash
+# Passive local inventory (slots, joined agy-swap accounts, rented GPUs, load telemetry)
+agy-swap colab
+agy-swap colab status --slot slot2 --json
+agy-swap colab status --account user@example.com
+agy-swap colab --verbose   # or -v for endpoint, project/lease, and last activity details
+agy-swap colab --width 145 # override render width (60..240; auto-detects terminal width, or COLUMNS/104 fallback)
+agy-swap colab --no-color  # plain monochrome output (also honors NO_COLOR; AGY_SWAP_ANSI_16=1 forces 16-color ANSI)
+
+# Run read-only live probes (whoami, sessions, usage) with ephemeral config isolation
+agy-swap colab --live
+
+# Watch slot and GPU state transitions (add --once for a single tick or --events-only for diffs)
+agy-swap colab watch --interval 2s
+agy-swap colab watch --once --json
+
+# Audit Colab directories, file permissions, auth readiness, and fallback proxy syntax
+agy-swap colab doctor
+
+# Append a passive GPU badge to the statusline output
+agy-swap statusline render --colab
+```
+
+Optional overrides can be persisted via `agy-swap config set` (all zero-valued by default) or set with environment variables (`AGY_SWAP_COLAB_DIR`, `AGY_SWAP_COLAB_ACCOUNTS_DIR`, `AGY_SWAP_COLAB_HISTORY_DIR`, `AGY_SWAP_COLAB_LEDGER_PATH`, `AGY_SWAP_COLAB_CACHE_PATH`, `AGY_SWAP_COLAB_FALLBACK_PROXY`):
+
+| Setting | Default | Valid range / notes |
+| :--- | :--- | :--- |
+| `colab.accounts_dir` | `~/.config/colab-cli-accounts` | Directory containing per-slot Colab CLI profiles |
+| `colab.ledger_path` | `~/.local/state/colab_gpu_ledger.json` | Optional GPU ledger JSON for project/owner enrichment |
+| `colab.fallback_proxy` | `""` | Optional `http`, `https`, `socks5`, or `socks5h` proxy URL retried on `--live` failures (set `""` to clear) |
+| `colab.live_timeout_seconds` | `12` | `2..120` s per-command timeout for `--live` probes |
+| `colab.stale_after_seconds` | `900` | `30..86400` s age threshold before passive GPU load is marked stale |
+
+Display and safety notes:
+
+- The terminal view uses a dark OLED TrueColor palette with automatic terminal-width adaptation (`60..240` columns; dynamic resize during `colab watch`), 16-color fallback (`AGY_SWAP_ANSI_16=1` or `TERM=dumb`), and plain output under `--no-color` / `NO_COLOR`.
+- Optional ledger enrichment deduplicates canonical `sessions` entries against legacy `instances` entries so already-stopped runtimes do not trigger false drift alerts.
+- `--live` probes are restricted to an explicit read-only allowlist (`whoami`, `sessions`, `usage`), isolate `colab sessions` with an ephemeral temporary `--config` file, and never read `adc.json`, `.oauth_pending.json`, or `vault.json`.
 
 ## How account selection works
 

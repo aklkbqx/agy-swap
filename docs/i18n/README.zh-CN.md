@@ -29,6 +29,7 @@
 | 多仓库与多终端并行 | 用 `profile` / `bind` 按目录绑定策略，用 `--sync-session` 防止后台刷新覆盖当前账号，并跨终端同步已切换的活跃账号 |
 | 保护主账号与本地凭证 | 通过 `account protect` 将主账号移出自动轮换，按账号隔离 HTTP 传输与本地 ID，遇到 `VERIFY` 或条款限制立即触发熔断停止 |
 | 脚本自动化与诊断 | 支持 `next --family claude`、`recommend`、Starship/tmux/zsh `statusline`、`doctor`、AES-GCM 加密 `backup` 以及 `--json` 输出 |
+| 监控 Google Colab GPU 槽位 | 只读查看多账号 Colab CLI 槽位、算力余额与 `nvidia-smi` 负载（`agy-swap colab`、`--live`、`watch`、`doctor` 及 `statusline render --colab`），绝不改动远端 VM 会话 |
 
 ## 安装方式
 
@@ -99,6 +100,8 @@ agy-swap profile list                  # 查看工作区账号配置
 agy-swap limits --refresh              # 查看 5 小时与每周配额窗口
 agy-swap limit set 1 6h --group claude # 设置或清除手动冷却时间
 agy-swap statusline install            # 为 Starship、tmux 或 zsh 配置状态栏
+agy-swap colab                         # 只读查看 Colab 槽位、GPU 负载与算力余额
+agy-swap colab --live                  # 执行只读实况探活（whoami / sessions / usage）
 agy-swap doctor                        # 检查本地存储、封装脚本、IDE 同步与安全状态
 agy-swap verify dev@company.com        # 打开 Google 账号验证页面
 ```

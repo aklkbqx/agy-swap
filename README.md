@@ -29,6 +29,7 @@ Check live 5-hour and weekly quota for Gemini and Claude/GPT, press `Enter` to s
 | Work across repos or multiple terminals | Binds project directories to account policies (`profile` / `bind`), stops background token refreshes from overwriting your active session (`--sync-session`), and adopts already-switched accounts across terminals |
 | Protect your primary account | Keeps chosen accounts out of auto-rotation (`account protect`), isolates per-account HTTP transports and local IDs, and halts on `VERIFY` or terms-of-service challenges |
 | Script or inspect from your shell | Rotates accounts (`next --family claude`), explains recommendations (`recommend`), renders a prompt `statusline` (Starship, tmux, zsh), runs `doctor`, exports AES-GCM `backup`, and outputs `--json` |
+| Monitor Google Colab GPU slots | Inspects isolated Colab CLI slots, compute-unit balances, and passive `nvidia-smi` GPU load (`agy-swap colab`, `--live`, `watch`, `doctor`, and `statusline render --colab`) strictly read-only without touching VM sessions |
 
 ## Install
 
@@ -122,6 +123,8 @@ agy-swap recommend                     # explain the safest next account choice
 agy-swap switch 2                      # switch by email, alias, or slot
 agy-swap next --family claude          # refresh and rotate to the next eligible account
 agy-swap statusline install            # configure prompt quota for Starship, tmux, or zsh
+agy-swap colab                         # inspect Colab CLI slots, GPU load, and compute units
+agy-swap colab --live                  # run read-only live Colab probes (whoami, sessions, usage)
 agy-swap sessions                      # inspect active local agy sessions and macOS session budget
 ```
 
