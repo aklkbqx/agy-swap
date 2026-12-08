@@ -166,7 +166,10 @@ func (a *Application) cmdColabStatus(ctx context.Context, opts extendedOptions, 
 	if len(positional) > 2 {
 		return a.extendedError("colab status", opts, fmt.Errorf("unexpected argument %q", positional[2]))
 	}
-	if len(positional) == 2 && opts.Slot == "" {
+	if len(positional) == 2 {
+		if opts.Slot != "" {
+			return a.extendedError("colab status", opts, fmt.Errorf("unexpected argument %q (slot already set via --slot)", positional[1]))
+		}
 		opts.Slot = strings.TrimSpace(positional[1])
 	}
 	settings, err := a.loadSettings()

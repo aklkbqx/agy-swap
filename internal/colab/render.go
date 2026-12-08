@@ -875,7 +875,7 @@ func renderGPUCard(g GPURental, now time.Time, width int, color bool) []string {
 	var gpuPct float64
 	gpuValStr := " --%"
 	if gpuKnown {
-		gpuPct = *g.Load.GPUUtilPct
+		gpuPct = max(0.0, min(100.0, *g.Load.GPUUtilPct))
 		gpuValStr = fmt.Sprintf("%3.0f%%", gpuPct)
 	}
 	gpuBar := renderBar(gpuPct, gpuKnown, 12)
@@ -885,10 +885,12 @@ func renderGPUCard(g GPURental, now time.Time, width int, color bool) []string {
 	var vramPct float64
 	vramValStr := " -- / -- GB"
 	if vramKnown {
-		vramPct = (*g.Load.VRAMUsedMiB / *g.Load.VRAMTotalMiB) * 100.0
-		vramValStr = fmt.Sprintf("%4.1f / %.1f GB", *g.Load.VRAMUsedMiB/1024.0, *g.Load.VRAMTotalMiB/1024.0)
+		vramUsed := max(0.0, *g.Load.VRAMUsedMiB)
+		vramPct = (vramUsed / *g.Load.VRAMTotalMiB) * 100.0
+		vramValStr = fmt.Sprintf("%4.1f / %.1f GB", vramUsed/1024.0, *g.Load.VRAMTotalMiB/1024.0)
 	} else if g.Load.VRAMUsedMiB != nil {
-		vramValStr = fmt.Sprintf("%4.1f GB", *g.Load.VRAMUsedMiB/1024.0)
+		vramUsed := max(0.0, *g.Load.VRAMUsedMiB)
+		vramValStr = fmt.Sprintf("%4.1f GB", vramUsed/1024.0)
 	}
 	vramBar := renderBar(vramPct, vramKnown, 12)
 	vramSeg := fmt.Sprintf("%s [%s] %s", paint(color, ansiDim, "VRAM"), vramBar, vramValStr)
@@ -1143,10 +1145,14 @@ func RenderStatuslineSegment(snap Snapshot) string {
 				continue
 			}
 			total++
-			gpuLabels = append(gpuLabels, shortGPUBadgeName(g.GPUType))
+			label := sanitizeDisplayText(shortGPUBadgeName(g.GPUType))
+			if g.IsForeign {
+				label += "[?]"
+			}
+			gpuLabels = append(gpuLabels, label)
 		}
 		if len(gpuLabels) > 0 {
-			slotParts = append(slotParts, fmt.Sprintf("%s:%s", slot.Slot, strings.Join(gpuLabels, "+")))
+			slotParts = append(slotParts, fmt.Sprintf("%s:%s", sanitizeDisplayText(slot.Slot), strings.Join(gpuLabels, "+")))
 		}
 	}
 	if total == 0 {

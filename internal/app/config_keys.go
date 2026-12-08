@@ -89,13 +89,13 @@ func pathSetting(field func(*AppSettings) *string) configSetter {
 
 func proxyURLSetting(field func(*AppSettings) *string) configSetter {
 	return func(settings *AppSettings, value string) error {
+		if containsControlChar(value) {
+			return errors.New("proxy URL cannot contain control characters")
+		}
 		trimmed := strings.TrimSpace(value)
 		if trimmed == "" {
 			*field(settings) = ""
 			return nil
-		}
-		if containsControlChar(trimmed) {
-			return errors.New("proxy URL cannot contain control characters")
 		}
 		u, parseErr := url.Parse(trimmed)
 		if parseErr != nil {
@@ -111,6 +111,15 @@ func proxyURLSetting(field func(*AppSettings) *string) configSetter {
 		}
 		if strings.TrimSpace(u.Host) == "" || strings.TrimSpace(u.Hostname()) == "" || strings.HasSuffix(u.Host, ":") {
 			return errors.New("proxy URL must include a valid host")
+		}
+		if portStr := u.Port(); portStr != "" {
+			port, portErr := strconv.Atoi(portStr)
+			if portErr != nil || port <= 0 || port > 65535 {
+				return errors.New("proxy URL port must be between 1 and 65535")
+			}
+		}
+		if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.Fragment != "" {
+			return errors.New("proxy URL cannot include a path, query, or fragment")
 		}
 		*field(settings) = trimmed
 		return nil

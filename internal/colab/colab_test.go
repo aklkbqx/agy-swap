@@ -822,6 +822,92 @@ func TestProbeLiveConcurrentRaceForeignAndSummary(t *testing.T) {
 	}
 }
 
+func TestProbeLiveCacheRotationScrubAndVanishedLocalSession(t *testing.T) {
+	tmp := t.TempDir()
+	accountsDir := filepath.Join(tmp, "accounts")
+	slotDir := filepath.Join(accountsDir, "slot2")
+	cachePath := filepath.Join(tmp, "cache", "meta_cache.json")
+	mustMkdir(t, slotDir, 0o700)
+	mustMkdir(t, filepath.Dir(cachePath), 0o700)
+	mustWriteFile(t, filepath.Join(slotDir, "adc.json"), `{"client_id":"rotated-cred-v2"}`, 0o600)
+	mustWriteFile(t, filepath.Join(slotDir, "sessions.json"), `{
+		"vanished-a100": {
+			"name": "vanished-a100",
+			"endpoint": "gpu-a100-s-gone",
+			"accelerator": "A100",
+			"variant": "GPU"
+		}
+	}`, 0o600)
+	// Seed cache with previous account's fingerprint + usage balance.
+	mustWriteFile(t, cachePath, `{
+		"slots": {
+			"slot2": {
+				"email": "old-account@example.com",
+				"fingerprint": "stale-fingerprint",
+				"usage": {"balance_units": 999.99, "usage_rate_per_hr": 12.0, "source": "live"}
+			}
+		}
+	}`, 0o600)
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	cfg := Config{
+		DefaultColabDir: filepath.Join(tmp, "missing-default"),
+		AccountsDir:     accountsDir,
+		HistoryDir:      filepath.Join(tmp, "history"),
+		LedgerPath:      filepath.Join(tmp, "missing-ledger.json"),
+		MetaCachePath:   cachePath,
+		Clock:           func() time.Time { return now },
+	}
+	snap := DiscoverLocal(cfg, nil)
+	runner := func(_ context.Context, _ string, args []string, _ []string) (string, string, int, error) {
+		sub := args[len(args)-1]
+		switch sub {
+		case "whoami":
+			return "Email: new-account@example.com\n", "", 0, nil
+		case "usage":
+			return "", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig failed at /home/alice/colab.py", 1, errors.New("exit status 1")
+		case "sessions":
+			return "[?] gpu-l4-s-new | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", "", 0, nil
+		default:
+			return "", "", 1, errors.New("unexpected")
+		}
+	}
+
+	probed := ProbeLive(context.Background(), snap, cfg, runner)
+	if len(probed.Slots) != 1 {
+		t.Fatalf("expected 1 slot, got %d", len(probed.Slots))
+	}
+	gotSlot := probed.Slots[0]
+	if strings.Contains(gotSlot.ProbeError, "secretpayload") || strings.Contains(gotSlot.ProbeError, "/home/alice") {
+		t.Fatalf("ProbeError leaked secret or home path: %q", gotSlot.ProbeError)
+	}
+	var sawStaleAlert bool
+	for _, al := range probed.Alerts {
+		if al.Code == "stale_local_session" && al.SessionName == "vanished-a100" {
+			sawStaleAlert = true
+		}
+		if strings.Contains(al.Message, "secretpayload") || strings.Contains(al.Message, "/home/alice") {
+			t.Fatalf("alert leaked secret or home path: %+v", al)
+		}
+	}
+	if !sawStaleAlert {
+		t.Fatalf("expected stale_local_session alert for vanished local session, alerts=%+v", probed.Alerts)
+	}
+
+	// Re-discover offline: new account must NOT inherit old account's 999.99 CU balance!
+	offline := DiscoverLocal(cfg, nil)
+	if offline.Slots[0].Email != "new-account@example.com" {
+		t.Fatalf("expected rotated cached email, got %+v", offline.Slots[0])
+	}
+	if offline.Slots[0].Usage.BalanceUnits != nil {
+		t.Fatalf("stale balance from previous account poisoned rotated credential cache: %+v", offline.Slots[0].Usage)
+	}
+
+	// Also verify meta_cache.json with `"slots": null` never panics on ProbeLive.
+	mustWriteFile(t, cachePath, `{"slots": null}`, 0o600)
+	_ = ProbeLive(context.Background(), DiscoverLocal(cfg, nil), cfg, runner)
+}
+
 func TestRunDoctorNoDoubleCountAndProxyValidation(t *testing.T) {
 	tmp := t.TempDir()
 	accountsDir := filepath.Join(tmp, "accounts")

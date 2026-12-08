@@ -23,10 +23,16 @@ var (
 	reUsageRate       = regexp.MustCompile(`(?i)usage\s+rate\s*:\s*([0-9,]+(?:\.[0-9]+)?)\s*/\s*hr`)
 	reUsageAssigns    = regexp.MustCompile(`(?i)active\s+assignments\s*:\s*([0-9]+)`)
 	reSessionLineHead = regexp.MustCompile(`^\[([^\]]+)\]\s+(\S+)\s*$`)
+	reBearerToken     = regexp.MustCompile(`(?i)\b(bearer\s+)\S+`)
+	reInlineJWT       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{2,}\b`)
+	reGoogleOAuth     = regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]+\b`)
 )
 
 // RunColabCommand executes a single read-only Colab CLI subcommand (`whoami`, `sessions`, or `usage`) with proxy sanitization and optional fallback retry.
 func RunColabCommand(ctx context.Context, cfg Config, slot SlotInfo, subcommand string, runner CommandRunner) (string, string, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !AllowedSubcommands[subcommand] {
 		return "", "", -1, fmt.Errorf("colab subcommand %q is not in read-only allowlist", subcommand)
 	}
@@ -68,7 +74,7 @@ func RunColabCommand(ctx context.Context, cfg Config, slot SlotInfo, subcommand 
 	stdout, stderr, exitCode, runErr := invokeRunner(primaryCtx, resolved, args, primaryEnv, runner)
 	primaryCancel()
 
-	currentProxy := firstEnvValue(baseEnv, "HTTPS_PROXY", "https_proxy")
+	currentProxy := firstEnvValue(baseEnv, "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
 	if ctx.Err() == nil && resolved.FallbackProxy != "" && resolved.FallbackProxy != currentProxy && isRetryableProxyFailure(stdout, stderr, exitCode, runErr) {
 		retryEnv := buildProbeEnv(baseEnv, adcPath, resolved.FallbackProxy)
 		retryCtx, retryCancel := context.WithTimeout(ctx, resolved.LiveTimeout)
@@ -195,7 +201,13 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 		}
 		if res.hasEmail || res.hasUsage {
 			fp := readSlotFingerprint(*slot)
+			if cache.Slots == nil {
+				cache.Slots = make(map[string]cachedSlotMeta)
+			}
 			entry := cache.Slots[slot.Slot]
+			if entry.Fingerprint != fp {
+				entry = cachedSlotMeta{}
+			}
 			if res.hasEmail {
 				entry.Email = slot.Email
 			} else if entry.Email == "" {
@@ -467,10 +479,18 @@ func formatProbeErr(subcommand string, stdout string, stderr string, exitCode in
 	if detail == "" {
 		detail = fmt.Sprintf("exit code %d", exitCode)
 	}
+	detail = sanitizeDisplayText(scrubInlineSecrets(detail))
 	if len(detail) > 120 {
 		detail = detail[:117] + "..."
 	}
 	return fmt.Sprintf("%s: %s", subcommand, detail)
+}
+
+func scrubInlineSecrets(s string) string {
+	cleaned := reBearerToken.ReplaceAllString(s, `${1}[REDACTED]`)
+	cleaned = reInlineJWT.ReplaceAllString(cleaned, "[REDACTED_JWT]")
+	cleaned = reGoogleOAuth.ReplaceAllString(cleaned, "[REDACTED_TOKEN]")
+	return cleaned
 }
 
 func stripColabBanners(output string) string {
@@ -490,8 +510,9 @@ func stripColabBanners(output string) string {
 }
 
 func mergeLiveSessions(slot *SlotInfo, cloudRentals []GPURental, resolved Config, now time.Time) ([]GPURental, []AlertItem) {
-	localByEndpoint := make(map[string]GPURental)
-	localByName := make(map[string]GPURental)
+	localByEndpoint := make(map[string]int)
+	localByName := make(map[string]int)
+	var localEntries []GPURental
 	var ledgerOnly []GPURental
 
 	for _, g := range slot.GPUs {
@@ -499,25 +520,30 @@ func mergeLiveSessions(slot *SlotInfo, cloudRentals []GPURental, resolved Config
 			ledgerOnly = append(ledgerOnly, g)
 			continue
 		}
+		idx := len(localEntries)
+		localEntries = append(localEntries, g)
 		if g.EndpointID != "" {
-			localByEndpoint[g.EndpointID] = g
+			localByEndpoint[g.EndpointID] = idx
 		}
 		if g.SessionName != "" && g.SessionName != "?" {
-			localByName[g.SessionName] = g
+			localByName[g.SessionName] = idx
 		}
 	}
 
+	matchedLocal := make([]bool, len(localEntries))
 	merged := make([]GPURental, 0, len(cloudRentals)+len(ledgerOnly))
 	var alerts []AlertItem
 
 	for _, c := range cloudRentals {
 		c.Slot = slot.Slot
-		localMatch, matched := localByEndpoint[c.EndpointID]
+		localIdx, matched := localByEndpoint[c.EndpointID]
 		if !matched && c.SessionName != "" && c.SessionName != "?" {
-			localMatch, matched = localByName[c.SessionName]
+			localIdx, matched = localByName[c.SessionName]
 		}
 
 		if matched {
+			matchedLocal[localIdx] = true
+			localMatch := localEntries[localIdx]
 			localMatch.Source = "both"
 			if c.GPUType != "" {
 				localMatch.GPUType = c.GPUType
@@ -555,6 +581,31 @@ func mergeLiveSessions(slot *SlotInfo, cloudRentals []GPURental, resolved Config
 			c.Load = CollectGPULoad(c, resolved.HistoryDir, now, resolved.StaleAfter)
 		}
 		merged = append(merged, c)
+	}
+
+	for idx, local := range localEntries {
+		if matchedLocal[idx] {
+			continue
+		}
+		if strings.EqualFold(local.LedgerStatus, "active") {
+			local.Source = "ledger_only"
+			merged = append(merged, local)
+			alerts = append(alerts, AlertItem{
+				Level:       "warn",
+				Code:        "ledger_drift",
+				Slot:        slot.Slot,
+				SessionName: local.SessionName,
+				Message:     fmt.Sprintf("ledger-tracked session %q (%s) is no longer active on server", local.SessionName, local.EndpointID),
+			})
+		} else {
+			alerts = append(alerts, AlertItem{
+				Level:       "warn",
+				Code:        "stale_local_session",
+				Slot:        slot.Slot,
+				SessionName: local.SessionName,
+				Message:     fmt.Sprintf("local session %q (%s) is no longer reported by live Colab sessions", local.SessionName, local.EndpointID),
+			})
+		}
 	}
 
 	merged = append(merged, ledgerOnly...)

@@ -465,6 +465,9 @@ func TestColabConfigKeysCompletionAndNonRegression(t *testing.T) {
 		{"config", "set", "colab.fallback_proxy", "http://:8080"},
 		{"config", "set", "colab.fallback_proxy", "http://127.0.0.1:"},
 		{"config", "set", "colab.fallback_proxy", "http://user:pass@127.0.0.1:8080"},
+		{"config", "set", "colab.fallback_proxy", "http://127.0.0.1:8080/path"},
+		{"config", "set", "colab.fallback_proxy", "http://127.0.0.1:99999"},
+		{"config", "set", "colab.fallback_proxy", "http://127.0.0.1:8080\n"},
 		{"config", "set", "colab.fallback_proxy", "not-a-proxy"},
 		{"config", "set", "colab.accounts_dir", "/tmp/bad\nline"},
 		{"config", "set", "colab.accounts_dir", "/tmp/bad\tpath"},
@@ -494,6 +497,11 @@ func TestColabConfigKeysCompletionAndNonRegression(t *testing.T) {
 	}
 	if len(filtered.Unbound) != 1 || filtered.Unbound[0].Email != "alpha@example.com" {
 		t.Fatalf("expected only alpha unbound account, got %+v", filtered.Unbound)
+	}
+
+	// Conflicting --slot and positional slot must return an error.
+	if code := f.run("", "colab", "status", "--slot", "default", "slot2"); code == 0 {
+		t.Fatalf("expected error on conflicting --slot and positional slot")
 	}
 
 	// Completion bash and powershell include colab.
