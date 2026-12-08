@@ -302,8 +302,10 @@ Inspect local Google Colab CLI credentials (`~/.config/colab-cli/` and `~/.confi
 # Passive local inventory (slots, joined agy-swap accounts, rented GPUs, load telemetry)
 agy-swap colab
 agy-swap colab status --slot slot2 --json
+agy-swap colab status --account user@example.com
 agy-swap colab --verbose   # or -v for endpoint, project/lease, and last activity details
 agy-swap colab --width 145 # override render width (60..240; auto-detects terminal width, or COLUMNS/104 fallback)
+agy-swap colab --no-color  # plain monochrome output (also honors NO_COLOR; AGY_SWAP_ANSI_16=1 forces 16-color ANSI)
 
 # Run read-only live probes (whoami, sessions, usage) with ephemeral config isolation
 agy-swap colab --live
@@ -328,6 +330,12 @@ Optional overrides can be persisted via `agy-swap config set` (all zero-valued b
 | `colab.fallback_proxy` | `""` | Optional `http`, `https`, `socks5`, or `socks5h` proxy URL retried on `--live` failures (set `""` to clear) |
 | `colab.live_timeout_seconds` | `12` | `2..120` s per-command timeout for `--live` probes |
 | `colab.stale_after_seconds` | `900` | `30..86400` s age threshold before passive GPU load is marked stale |
+
+Display and safety notes:
+
+- The terminal view uses a dark OLED TrueColor palette with automatic terminal-width adaptation (`60..240` columns; dynamic resize during `colab watch`), 16-color fallback (`AGY_SWAP_ANSI_16=1` or `TERM=dumb`), and plain output under `--no-color` / `NO_COLOR`.
+- Optional ledger enrichment deduplicates canonical `sessions` entries against legacy `instances` entries so already-stopped runtimes do not trigger false drift alerts.
+- `--live` probes are restricted to an explicit read-only allowlist (`whoami`, `sessions`, `usage`), isolate `colab sessions` with an ephemeral temporary `--config` file, and never read `adc.json`, `.oauth_pending.json`, or `vault.json`.
 
 ## How account selection works
 

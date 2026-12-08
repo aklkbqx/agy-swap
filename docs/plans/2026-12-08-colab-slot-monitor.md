@@ -20,10 +20,11 @@ Users managing multiple Google accounts with `agy-swap` often also isolate Googl
    - Never runs `colab exec`, `stop`, `restart-kernel`, `new`, `rm`, `upload`, or `status` on any Colab VM.
 4. **Passive Zero-Touch GPU Load Telemetry**: Tail-reads `~/.config/colab-cli/history/<session>.jsonl` (progressive `256 KiB -> 1 MiB -> 4 MiB` backward scan, bounded code prefix scan to prevent regex backtracking) and optional ledger `keepalive_log` to extract `nvidia-smi` GPU utilization, VRAM used/total, temperature, power, model name, and latest activity.
 5. **Non-Breaking CLI Integration**:
-   - New extended command: `agy-swap colab [status|watch|doctor]` (`--live`, `--json`, `--once`, `--interval`, `--slot`, `--width`, `--no-color`).
+   - New extended command: `agy-swap colab [status|watch|doctor]` (`--live`, `--json`, `--jsonl`, `--once`, `--interval`, `--live-interval`, `--events-only`, `--slot`, `--account`, `--verbose` / `-v`, `--width`, `--no-color`).
    - Opt-in statusline badge: `agy-swap statusline render --colab` (default output unchanged).
    - Optional zero-default `AppSettings.Colab` config keys (`colab.accounts_dir`, `colab.ledger_path`, `colab.fallback_proxy`, `colab.live_timeout_seconds`, `colab.stale_after_seconds`).
-   - Leaves existing `list`, `status`, and `doctor` outputs untouched.
+   - Adaptive OLED Bullet-Chart Grid TUI (`60..240` columns, dynamic terminal resize in `watch`, nominal Colab VRAM fallback for partial `nvidia-smi` logs, 16-color and `--no-color` fallback) and canonical `sessions` vs legacy `instances` ledger deduplication.
+   - Leaves existing `list`, `status`, `doctor`, and default `config show` outputs untouched.
 
 ## Verification Gates
 
