@@ -208,6 +208,9 @@ func DiffSnapshots(prev Snapshot, curr Snapshot, now time.Time) []WatchEvent {
 				EndpointID:   cGPU.EndpointID,
 			})
 		case hasPrev && !hasCurr:
+			if prev.LiveProbed && !curr.LiveProbed && (pGPU.Source == "cloud" || pGPU.IsForeign) {
+				continue
+			}
 			evType := "GPU_RELEASED"
 			summary := fmt.Sprintf("released %s (%s)", shortGPUBadgeName(pGPU.GPUType), pGPU.SessionName)
 			if pGPU.IsForeign {
@@ -347,6 +350,11 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	var lastLiveSnap *Snapshot
+	if prev.LiveProbed {
+		snapCopy := prev
+		lastLiveSnap = &snapCopy
+	}
 
 	if opts.JSON {
 		if !opts.EventsOnly {
@@ -384,6 +392,12 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 			curr := opts.SnapshotFn(ctx, doLive)
 			if ctx.Err() != nil {
 				return nil
+			}
+			if curr.LiveProbed {
+				snapCopy := curr
+				lastLiveSnap = &snapCopy
+			} else if opts.Live && lastLiveSnap != nil {
+				curr = overlayLastLiveSnapshot(curr, *lastLiveSnap)
 			}
 			diff := DiffSnapshots(prev, curr, tickTime.UTC())
 			if len(diff) > 0 {
@@ -427,4 +441,111 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 			prev = curr
 		}
 	}
+}
+
+func overlayLastLiveSnapshot(passive Snapshot, lastLive Snapshot) Snapshot {
+	liveBySlot := make(map[string]SlotInfo, len(lastLive.Slots))
+	for _, s := range lastLive.Slots {
+		liveBySlot[s.Slot] = s
+	}
+
+	out := passive
+	out.Slots = make([]SlotInfo, len(passive.Slots))
+	copy(out.Slots, passive.Slots)
+
+	readySlots := make(map[string]bool, len(out.Slots))
+	carriedForeign := make(map[string]bool)
+
+	for i := range out.Slots {
+		slot := &out.Slots[i]
+		if slot.AuthStatus == "ready" {
+			readySlots[slot.Slot] = true
+		}
+		liveSlot, ok := liveBySlot[slot.Slot]
+		if !ok || slot.AuthStatus != "ready" {
+			continue
+		}
+		if slot.Email == "" && liveSlot.Email != "" {
+			slot.Email = liveSlot.Email
+			slot.EmailSource = liveSlot.EmailSource
+			if slot.Account == nil && liveSlot.Account != nil {
+				accCopy := *liveSlot.Account
+				slot.Account = &accCopy
+			}
+		}
+		if slot.Usage.BalanceUnits == nil && liveSlot.Usage.BalanceUnits != nil {
+			slot.Usage = liveSlot.Usage
+		}
+		if slot.ProbeError == "" && liveSlot.ProbeError != "" {
+			slot.ProbeError = liveSlot.ProbeError
+		}
+
+		gpus := make([]GPURental, len(slot.GPUs))
+		copy(gpus, slot.GPUs)
+		byEndpoint := make(map[string]int, len(gpus))
+		bySession := make(map[string]int, len(gpus))
+		for idx, g := range gpus {
+			if g.EndpointID != "" {
+				byEndpoint[g.EndpointID] = idx
+			}
+			if g.SessionName != "" && g.SessionName != "?" {
+				bySession[g.SessionName] = idx
+			}
+		}
+		for _, lg := range liveSlot.GPUs {
+			if strings.EqualFold(strings.TrimSpace(lg.Source), "ledger_only") {
+				continue
+			}
+			matchIdx := -1
+			if lg.EndpointID != "" {
+				if idx, found := byEndpoint[lg.EndpointID]; found {
+					matchIdx = idx
+				}
+			}
+			if matchIdx < 0 && lg.SessionName != "" && lg.SessionName != "?" {
+				if idx, found := bySession[lg.SessionName]; found {
+					matchIdx = idx
+				}
+			}
+			if matchIdx >= 0 {
+				if lg.Source == "both" || lg.Source == "cloud" {
+					gpus[matchIdx].Source = "both"
+				}
+				continue
+			}
+			if lg.Source == "cloud" {
+				gpus = append(gpus, lg)
+				if lg.IsForeign {
+					carriedForeign[lg.Slot+"::"+lg.SessionName] = true
+				}
+			}
+		}
+		slot.GPUs = gpus
+	}
+
+	alerts := make([]AlertItem, 0, len(passive.Alerts)+len(lastLive.Alerts))
+	seenAlerts := make(map[string]bool, len(passive.Alerts))
+	for _, a := range passive.Alerts {
+		alerts = append(alerts, a)
+		seenAlerts[a.Code+"|"+a.Slot+"|"+a.SessionName+"|"+a.Message] = true
+	}
+	for _, la := range lastLive.Alerts {
+		if la.Code != "foreign_gpu" && la.Code != "probe_error" {
+			continue
+		}
+		if la.Slot != "" && !readySlots[la.Slot] {
+			continue
+		}
+		if la.Code == "foreign_gpu" && !carriedForeign[la.Slot+"::"+la.SessionName] {
+			continue
+		}
+		key := la.Code + "|" + la.Slot + "|" + la.SessionName + "|" + la.Message
+		if !seenAlerts[key] {
+			alerts = append(alerts, la)
+			seenAlerts[key] = true
+		}
+	}
+	out.Alerts = alerts
+	out.Summary = out.ComputeSummary()
+	return out
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ var (
 	reBearerToken     = regexp.MustCompile(`(?i)\b(bearer\s+)\S+`)
 	reInlineJWT       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{2,}\b`)
 	reGoogleOAuth     = regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]+\b`)
+	reGoogleRefresh   = regexp.MustCompile(`1//[A-Za-z0-9._-]+`)
+	reProxyCreds      = regexp.MustCompile(`(?i)(https?|socks5h?)://[^\s/@]+:[^\s/@]+@`)
 )
 
 // RunColabCommand executes a single read-only Colab CLI subcommand (`whoami`, `sessions`, or `usage`) with proxy sanitization and optional fallback retry.
@@ -208,7 +211,8 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 				cache.Slots = make(map[string]cachedSlotMeta)
 			}
 			entry := cache.Slots[slot.Slot]
-			rotated := entry.Fingerprint != fp
+			sameEmail := res.hasEmail && entry.Email != "" && strings.EqualFold(entry.Email, slot.Email)
+			rotated := entry.Fingerprint != "" && entry.Fingerprint != fp && !sameEmail
 			if rotated {
 				entry = cachedSlotMeta{}
 			}
@@ -220,6 +224,10 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 			if res.hasUsage {
 				uCopy := slot.Usage
 				entry.Usage = &uCopy
+			} else if !rotated && entry.Usage != nil && slot.Usage.Source == "none" && (!res.hasEmail || entry.Email == "" || sameEmail) {
+				uCopy := *entry.Usage
+				uCopy.Source = "cache"
+				slot.Usage = uCopy
 			}
 			entry.Fingerprint = fp
 			entry.UpdatedAt = now.Format(time.RFC3339)
@@ -484,8 +492,8 @@ func formatProbeErr(subcommand string, stdout string, stderr string, exitCode in
 		detail = fmt.Sprintf("exit code %d", exitCode)
 	}
 	detail = sanitizeDisplayText(scrubInlineSecrets(detail))
-	if len(detail) > 120 {
-		detail = detail[:117] + "..."
+	if r := []rune(detail); len(r) > 120 {
+		detail = string(r[:117]) + "..."
 	}
 	return fmt.Sprintf("%s: %s", subcommand, detail)
 }
@@ -494,6 +502,8 @@ func scrubInlineSecrets(s string) string {
 	cleaned := reBearerToken.ReplaceAllString(s, `${1}[REDACTED]`)
 	cleaned = reInlineJWT.ReplaceAllString(cleaned, "[REDACTED_JWT]")
 	cleaned = reGoogleOAuth.ReplaceAllString(cleaned, "[REDACTED_TOKEN]")
+	cleaned = reGoogleRefresh.ReplaceAllString(cleaned, "[REDACTED_TOKEN]")
+	cleaned = reProxyCreds.ReplaceAllString(cleaned, "${1}://[REDACTED]@")
 	return cleaned
 }
 
@@ -689,6 +699,17 @@ func rebindAccountsOnSnapshot(snap *Snapshot) {
 	if unbound == nil {
 		unbound = []AccountRef{}
 	}
+	sort.Slice(unbound, func(i, j int) bool {
+		if unbound[i].Index != unbound[j].Index {
+			return unbound[i].Index < unbound[j].Index
+		}
+		li := strings.ToLower(strings.TrimSpace(unbound[i].Email))
+		lj := strings.ToLower(strings.TrimSpace(unbound[j].Email))
+		if li != lj {
+			return li < lj
+		}
+		return unbound[i].Email < unbound[j].Email
+	})
 	snap.Unbound = unbound
 }
 

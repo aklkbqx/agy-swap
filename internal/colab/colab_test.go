@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDefaultAndResolveConfigAndWatchPaths(t *testing.T) {
@@ -906,6 +907,109 @@ func TestProbeLiveCacheRotationScrubAndVanishedLocalSession(t *testing.T) {
 	// Also verify meta_cache.json with `"slots": null` never panics on ProbeLive.
 	mustWriteFile(t, cachePath, `{"slots": null}`, 0o600)
 	_ = ProbeLive(context.Background(), DiscoverLocal(cfg, nil), cfg, runner)
+}
+
+func TestProbeLivePreservesCachedUsageOnTransientFailureAndUTF8ScrubSort(t *testing.T) {
+	tmp := t.TempDir()
+	accountsDir := filepath.Join(tmp, "accounts")
+	slotDir := filepath.Join(accountsDir, "slot3")
+	cachePath := filepath.Join(tmp, "cache", "meta_cache.json")
+	mustMkdir(t, slotDir, 0o700)
+	mustMkdir(t, filepath.Dir(cachePath), 0o700)
+	mustWriteFile(t, filepath.Join(slotDir, "adc.json"), `{"client_id":"slot3-cred"}`, 0o600)
+
+	// 1. Legacy cross-tool cache without `"fingerprint"` key + transient `usage` failure.
+	mustWriteFile(t, cachePath, `{
+		"slots": {
+			"slot3": {
+				"email": "slot3@example.com",
+				"usage": {"balance_units": 425.1, "usage_rate_per_hr": 2.7, "source": "live"}
+			}
+		}
+	}`, 0o600)
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	cfg := Config{
+		DefaultColabDir: filepath.Join(tmp, "missing-default"),
+		AccountsDir:     accountsDir,
+		HistoryDir:      filepath.Join(tmp, "history"),
+		LedgerPath:      filepath.Join(tmp, "missing-ledger.json"),
+		MetaCachePath:   cachePath,
+		Clock:           func() time.Time { return now },
+	}
+	longUTF8Err := "proxy socks5h://alice:s3cr3t@127.0.0.1:1080 refresh=1//0eAbCdEf_secret99 " + strings.Repeat("中", 130)
+	runner := func(_ context.Context, _ string, args []string, _ []string) (string, string, int, error) {
+		sub := args[len(args)-1]
+		switch sub {
+		case "whoami":
+			return "Email: slot3@example.com\n", "", 0, nil
+		case "usage":
+			return "", longUTF8Err, 1, errors.New("exit status 1")
+		case "sessions":
+			return "[colab] No active sessions found on server.\n", "", 0, nil
+		default:
+			return "", "", 1, errors.New("unexpected")
+		}
+	}
+
+	probed := ProbeLive(context.Background(), DiscoverLocal(cfg, nil), cfg, runner)
+	if len(probed.Slots) != 1 {
+		t.Fatalf("expected 1 slot, got %d", len(probed.Slots))
+	}
+	gotSlot := probed.Slots[0]
+	if gotSlot.Usage.BalanceUnits == nil || *gotSlot.Usage.BalanceUnits != 425.1 {
+		t.Fatalf("expected legacy cached CU balance 425.1 preserved on transient usage failure, got %+v", gotSlot.Usage)
+	}
+	if !utf8.ValidString(gotSlot.ProbeError) {
+		t.Fatalf("ProbeError is invalid UTF-8 after truncation: %q", gotSlot.ProbeError)
+	}
+	if strings.Contains(gotSlot.ProbeError, "s3cr3t") || strings.Contains(gotSlot.ProbeError, "1//0eAbCdEf") {
+		t.Fatalf("ProbeError leaked proxy credentials or refresh token: %q", gotSlot.ProbeError)
+	}
+	if !strings.Contains(gotSlot.ProbeError, "...") {
+		t.Fatalf("expected truncated ProbeError suffix '...', got %q", gotSlot.ProbeError)
+	}
+
+	// Subsequent offline DiscoverLocal also retains 425.1 CU now that fingerprint was migrated.
+	offline := DiscoverLocal(cfg, nil)
+	if offline.Slots[0].Usage.BalanceUnits == nil || *offline.Slots[0].Usage.BalanceUnits != 425.1 {
+		t.Fatalf("expected migrated cache CU balance 425.1 on offline DiscoverLocal, got %+v", offline.Slots[0].Usage)
+	}
+
+	// 2. Old fingerprint differs from current adc.json, but whoami confirms SAME email -> preserve CU!
+	mustWriteFile(t, cachePath, `{
+		"slots": {
+			"slot3": {
+				"email": "slot3@example.com",
+				"fingerprint": "older-fingerprint-same-account",
+				"usage": {"balance_units": 880.2, "usage_rate_per_hr": 9.7, "source": "live"}
+			}
+		}
+	}`, 0o600)
+	probedSame := ProbeLive(context.Background(), DiscoverLocal(cfg, nil), cfg, runner)
+	if probedSame.Slots[0].Usage.BalanceUnits == nil || *probedSame.Slots[0].Usage.BalanceUnits != 880.2 {
+		t.Fatalf("expected same-email CU balance 880.2 preserved when fingerprint changed, got %+v", probedSame.Slots[0].Usage)
+	}
+
+	// 3. rebindAccountsOnSnapshot sorts Unbound deterministically by (Index, Email).
+	for iter := 0; iter < 20; iter++ {
+		s := Snapshot{
+			Slots: []SlotInfo{{Slot: "slot3", Email: "slot3@example.com"}},
+			Unbound: []AccountRef{
+				{Email: "z@example.com", Index: 2},
+				{Email: "b@example.com", Index: 1},
+				{Email: "a@example.com", Index: 1},
+				{Email: "slot3@example.com", Index: 0},
+			},
+		}
+		rebindAccountsOnSnapshot(&s)
+		if len(s.Unbound) != 3 {
+			t.Fatalf("expected 3 unbound accounts, got %+v", s.Unbound)
+		}
+		if s.Unbound[0].Email != "a@example.com" || s.Unbound[1].Email != "b@example.com" || s.Unbound[2].Email != "z@example.com" {
+			t.Fatalf("iter %d: non-deterministic Unbound order: %+v", iter, s.Unbound)
+		}
+	}
 }
 
 func TestRunDoctorNoDoubleCountAndProxyValidation(t *testing.T) {

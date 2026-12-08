@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func float64Ptr(v float64) *float64 {
@@ -224,16 +226,13 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 			for _, want := range []string{
 				"COLAB FLEET",
 				"2/4 ready · 2 GPUs (1×A100, 1×G4) · 3,325.8 CU",
-				"default",
-				"primary@example.com",
-				"slot2",
-				"worker2@example.com",
-				"slot3",
-				"pending@example.com",
-				"slot4",
-				"unidentified",
-				"A100",
-				"G4[?]",
+				"default  ●  ★ primary@example.com",
+				"slot2    ●  worker2@example.com",
+				"slot3    ◌  pending@example.com",
+				"slot4    ▲  unidentified",
+				"└─ A100",
+				"├─ G4[?]",
+				"└─ T4",
 				"24.2/40G",
 				"18.2/96G",
 				"foreign",
@@ -248,6 +247,20 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 				if !strings.Contains(plain, want) {
 					t.Errorf("width=%d missing %q in output:\n%s", w, want, plain)
 				}
+			}
+			if color {
+				if !strings.Contains(out, ansiBoldMag+"A100"+ansiReset) {
+					t.Errorf("width=%d expected bold magenta busy A100 badge in colored output", w)
+				}
+				if !strings.Contains(out, ansiBoldYel+"G4[?]"+ansiReset) {
+					t.Errorf("width=%d expected bold yellow foreign G4[?] badge in colored output", w)
+				}
+				if !strings.Contains(out, ansiDimRed+"T4"+ansiReset) {
+					t.Errorf("width=%d expected dim red ledger_only T4 badge in colored output", w)
+				}
+			}
+			if strings.Contains(plain, "● A100") || strings.Contains(plain, "● G4") {
+				t.Errorf("width=%d unexpectedly emitted legacy floating GPU dot:\n%s", w, plain)
 			}
 			if w >= 96 && (!strings.Contains(plain, "foreign") || !strings.Contains(plain, "ledger!")) {
 				t.Errorf("width=%d missing priority tags foreign/ledger! in output:\n%s", w, plain)
@@ -986,4 +999,349 @@ func minInt(a int, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestRenderV21TreeRailsAlignmentSubcellAndNominalVRAM(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	snap := Snapshot{
+		SchemaVersion:  SchemaVersion,
+		GeneratedAtUTC: now.UTC().Format(time.RFC3339),
+		LiveProbed:     true,
+		Slots: []SlotInfo{
+			{
+				Slot:       "default",
+				AuthStatus: "ready",
+				Email:      "one@example.com",
+				Account:    &AccountRef{Email: "one@example.com", Active: true, Tier: "Google AI Pro"},
+				Usage:      UsageInfo{BalanceUnits: float64Ptr(425.1), UsageRatePerHr: float64Ptr(2.7)},
+				GPUs: []GPURental{
+					{
+						Slot:        "default",
+						SessionName: "l4-partial-vram",
+						GPUType:     "L4",
+						Variant:     "GPU",
+						Source:      "both",
+						Load: GPULoadInfo{
+							Status:        "warm",
+							GPUUtilPct:    float64Ptr(35),
+							VRAMUsedMiB:   float64Ptr(4403.2), // 4.3 GiB without VRAMTotalMiB -> nominal 22.5G
+							ObservedAtUTC: now.Add(-1 * time.Minute).UTC().Format(time.RFC3339),
+						},
+					},
+					{
+						Slot:        "default",
+						SessionName: "a100-tiny-vram",
+						GPUType:     "A100",
+						Variant:     "GPU",
+						Source:      "both",
+						Load: GPULoadInfo{
+							Status:        "idle",
+							GPUUtilPct:    float64Ptr(0),
+							VRAMUsedMiB:   float64Ptr(512), // 0.5/40G -> 1.25% -> sub-cell ╸───────
+							VRAMTotalMiB:  float64Ptr(40960),
+							ObservedAtUTC: now.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+						},
+					},
+				},
+			},
+			{
+				Slot:       "slot2",
+				AuthStatus: "ready",
+				Email:      "two@example.com",
+				Account:    &AccountRef{Email: "two@example.com", Active: false, Tier: "Google AI Pro"},
+				Usage:      UsageInfo{BalanceUnits: float64Ptr(880.2), UsageRatePerHr: float64Ptr(9.7)},
+				GPUs: []GPURental{
+					{
+						Slot:        "slot2",
+						SessionName: "a100-mid-vram",
+						GPUType:     "A100",
+						Variant:     "GPU",
+						Source:      "both",
+						Load: GPULoadInfo{
+							Status:        "busy",
+							GPUUtilPct:    float64Ptr(75),
+							VRAMUsedMiB:   float64Ptr(18227.2), // 17.8/40G
+							VRAMTotalMiB:  float64Ptr(40960),
+							ObservedAtUTC: now.Add(-10 * time.Second).UTC().Format(time.RFC3339),
+						},
+					},
+				},
+			},
+			{
+				Slot:       "slot3",
+				AuthStatus: "ready",
+				Email:      "three@example.com",
+				Usage:      UsageInfo{BalanceUnits: float64Ptr(1981.8), UsageRatePerHr: float64Ptr(12.3)},
+			},
+		},
+	}
+	snap.Summary = snap.ComputeSummary()
+
+	out := RenderFull(snap, false, 104)
+	assertMinimalistLayoutAligned(t, out, 104)
+
+	// Right-to-right CU & burn alignment + active bound ★ + tree rails + sub-cell ╸ + nominal L4 VRAM + right-aligned VRAM.
+	for _, want := range []string{
+		"default  ●  ★ one@example.com",
+		"425.1 CU   -2.7/h",
+		"880.2 CU   -9.7/h",
+		"1,981.8 CU  -12.3/h",
+		"  ├─ L4    l4-partial-vram",
+		"  └─ A100  a100-tiny-vram",
+		"VRAM ━━────── 4.3/22.5G",
+		"VRAM ╸───────   0.5/40G",
+		"VRAM ━━━━────  17.8/40G",
+		"GPU ────────   0%",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in v2.1 output:\n%s", want, out)
+		}
+	}
+
+	// Verify colored idle badge uses dim cyan and sub-cell ╸ uses cyan.
+	colored := RenderFull(snap, true, 104)
+	if !strings.Contains(colored, ansiDimCyn+"A100"+ansiReset) {
+		t.Errorf("expected dim cyan idle A100 badge in colored output")
+	}
+	if !strings.Contains(colored, ansiCyan+"╸"+ansiReset) {
+		t.Errorf("expected cyan sub-cell ╸ indicator in colored output")
+	}
+
+	// Verify nominal VRAM helper across all documented Colab GPU types.
+	if got := inferNominalVRAMMiB("A100-80GB", ""); got != 81920 {
+		t.Errorf("A100-80GB nominal VRAM = %v, want 81920", got)
+	}
+	if got := inferNominalVRAMMiB("A100", "NVIDIA A100-SXM4-40GB"); got != 40960 {
+		t.Errorf("A100-40GB nominal VRAM = %v, want 40960", got)
+	}
+	if got := inferNominalVRAMMiB("L4", ""); got != 23034 {
+		t.Errorf("L4 nominal VRAM = %v, want 23034", got)
+	}
+	if got := inferNominalVRAMMiB("T4", ""); got != 15360 {
+		t.Errorf("T4 nominal VRAM = %v, want 15360", got)
+	}
+	if got := inferNominalVRAMMiB("H100", ""); got != 81920 {
+		t.Errorf("H100 nominal VRAM = %v, want 81920", got)
+	}
+	if got := inferNominalVRAMMiB("G4", "NVIDIA RTX PRO 6000"); got != 98304 {
+		t.Errorf("G4 nominal VRAM = %v, want 98304", got)
+	}
+	if got := inferNominalVRAMMiB("V100", ""); got != 16384 {
+		t.Errorf("V100 nominal VRAM = %v, want 16384", got)
+	}
+}
+
+func TestRenderHardeningWidth86SanitizationAndDoctorWrap(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	// 1. High-density width=86 where single-line session width < 6 must fall back to 2-line layout so foreign/age never truncate.
+	denseSnap := Snapshot{
+		SchemaVersion:  SchemaVersion,
+		GeneratedAtUTC: now.UTC().Format(time.RFC3339),
+		Slots: []SlotInfo{
+			{
+				Slot:       "very-long-slot-name-exceeding-twenty-chars",
+				AuthStatus: "ready",
+				Email:      "\x1b]8;;https://evil.test\x07user\x1b[31m@example.com\x1b]8;;\x07\x9b31m",
+				GPUs: []GPURental{
+					{
+						Slot:          "very-long-slot-name-exceeding-twenty-chars",
+						SessionName:   "dense-session-name",
+						EndpointID:    "m-s-中文端点名称超长测试0123456789",
+						GPUType:       "A100",
+						Variant:       "GPU",
+						Source:        "cloud",
+						IsForeign:     true,
+						SharingPolicy: "locked\x1b[31m\x07",
+						Load: GPULoadInfo{
+							Status:        "busy",
+							GPUUtilPct:    float64Ptr(99),
+							VRAMUsedMiB:   float64Ptr(18636.8),
+							VRAMTotalMiB:  float64Ptr(23034), // 18.2/22.5G -> 10 chars
+							TempC:         float64Ptr(100),
+							PowerW:        float64Ptr(250), // 100°/250W -> 9 chars
+							ObservedAtUTC: now.Add(-27 * time.Minute).UTC().Format(time.RFC3339),
+						},
+					},
+				},
+			},
+		},
+		Unbound: []AccountRef{
+			{Email: "\x1b]0;pwn\x1b\\unbound\x00@example.com", Tier: "Free"},
+		},
+	}
+	denseSnap.Summary = denseSnap.ComputeSummary()
+
+	denseOut := RenderFullWithOptions(denseSnap, RenderOptions{Width: 86, Color: false, Verbose: true})
+	assertMinimalistLayoutAligned(t, denseOut, 86)
+	for _, want := range []string{
+		"27m foreign",
+		"18.2/22.5G",
+		"100°/250W",
+		"user@example.com",
+		"unbound @example.com",
+		"locked",
+	} {
+		if !strings.Contains(denseOut, want) {
+			t.Errorf("width=86 dense fallback missing %q:\n%s", want, denseOut)
+		}
+	}
+	for _, forbidden := range []string{"\x1b", "\x9b", "\x07", "\x00", "evil.test", "pwn"} {
+		if strings.Contains(denseOut, forbidden) {
+			t.Errorf("sanitized output leaked control/OSC payload %q:\n%s", forbidden, denseOut)
+		}
+	}
+	if !utf8.ValidString(denseOut) {
+		t.Fatalf("rendered output with UTF-8 endpoint is invalid UTF-8")
+	}
+
+	// Verify slotColW is capped at 20 so footer is not crushed.
+	if !strings.Contains(denseOut, "UNBOUND               unbound @example.com") {
+		t.Errorf("expected slotColW capped at 20 in UNBOUND footer:\n%s", denseOut)
+	}
+
+	// 2. Regex punctuation preservation, -0.04 -> "0", NaN/Inf safety.
+	sanitized := sanitizeDisplayText(`"/home/alice/work", '/Users/bob/proj'`)
+	if sanitized != `"~/work", '~/proj'` {
+		t.Errorf("unixHomePathRe altered quotes/punctuation: got %q", sanitized)
+	}
+	if got := formatCompactFloat(-0.04); got != "0" {
+		t.Errorf("formatCompactFloat(-0.04) = %q, want \"0\"", got)
+	}
+	if got := formatCompactFloat(math.NaN()); got != "--" {
+		t.Errorf("formatCompactFloat(NaN) = %q, want \"--\"", got)
+	}
+	if got := formatFloatComma(math.Inf(1), 1); got != "--" {
+		t.Errorf("formatFloatComma(+Inf) = %q, want \"--\"", got)
+	}
+
+	// 3. RenderDoctor wraps long check messages instead of truncating at 1 line.
+	longMsg := "slot2 has an unusually verbose permission diagnostic explanation that definitely exceeds sixty columns and must wrap cleanly onto a second line"
+	docOut := RenderDoctor(DoctorReport{
+		Healthy:  false,
+		Warnings: 1,
+		Checks: []DoctorCheck{
+			{Name: "permissions", Status: "warn", Message: longMsg},
+		},
+		Snapshot: Snapshot{Summary: Summary{TotalSlots: 1, ReadySlots: 1}},
+	}, false, 64)
+	assertMinimalistLayoutAligned(t, docOut, 64)
+	if !strings.Contains(docOut, "second line") {
+		t.Errorf("RenderDoctor truncated long check message instead of wrapping:\n%s", docOut)
+	}
+}
+
+func TestRunWatchLivePassiveNoOscillation(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	makeBase := func(ts time.Time, live bool) Snapshot {
+		s := Snapshot{
+			SchemaVersion:  SchemaVersion,
+			GeneratedAtUTC: ts.UTC().Format(time.RFC3339),
+			LiveProbed:     live,
+			Slots: []SlotInfo{
+				{
+					Slot:       "slot2",
+					AuthStatus: "ready",
+					Email:      "worker2@example.com",
+					GPUs: []GPURental{
+						{
+							Slot:        "slot2",
+							SessionName: "local-l4",
+							EndpointID:  "ep-local-1",
+							GPUType:     "L4",
+							Variant:     "GPU",
+							Source:      "local",
+						},
+					},
+				},
+			},
+		}
+		if live {
+			s.Slots[0].GPUs[0].Source = "both"
+			s.Slots[0].GPUs = append(s.Slots[0].GPUs, GPURental{
+				Slot:        "slot2",
+				SessionName: "?",
+				EndpointID:  "ep-foreign-1",
+				GPUType:     "A100",
+				Variant:     "GPU",
+				Source:      "cloud",
+				IsForeign:   true,
+			})
+		}
+		s.Summary = s.ComputeSummary()
+		return s
+	}
+
+	// Standalone DiffSnapshots across live -> passive must not emit FOREIGN_GPU_CLEARED.
+	if evs := DiffSnapshots(makeBase(now, true), makeBase(now.Add(2*time.Second), false), now.Add(2*time.Second)); len(evs) != 0 {
+		t.Fatalf("expected 0 events on live->passive DiffSnapshots, got %+v", evs)
+	}
+
+	// RunWatch with Live=true: live -> passive -> passive -> live (with foreign cleared on final live).
+	var seq atomic.Int32
+	var clearedSeen atomic.Bool
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWatch(ctx, WatchOptions{
+			Interval:     10 * time.Millisecond,
+			Live:         true,
+			LiveInterval: 35 * time.Millisecond,
+			JSON:         true,
+			EventsOnly:   true,
+			Out:          &out,
+			SnapshotFn: func(ctx context.Context, live bool) Snapshot {
+				n := seq.Add(1)
+				s := makeBase(now.Add(time.Duration(n)*time.Second), live)
+				if live && n >= 4 {
+					// Simulate foreign GPU genuinely clearing by the second live probe.
+					s.Slots[0].GPUs = s.Slots[0].GPUs[:1]
+					s.Summary = s.ComputeSummary()
+					clearedSeen.Store(true)
+				} else if clearedSeen.Load() {
+					cancel()
+				}
+				return s
+			},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWatch returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("RunWatch timed out")
+	}
+
+	var clearedCount, detectedCount int
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec watchJSONRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("invalid NDJSON %q: %v", line, err)
+		}
+		if rec.Event != nil {
+			switch rec.Event.EventType {
+			case "FOREIGN_GPU_CLEARED":
+				clearedCount++
+			case "FOREIGN_GPU_DETECTED":
+				detectedCount++
+			default:
+				t.Errorf("unexpected oscillation event: %+v", rec.Event)
+			}
+		}
+	}
+	if detectedCount != 0 || clearedCount != 1 {
+		t.Fatalf("expected 0 detected and 1 real cleared event, got detected=%d cleared=%d\n%s", detectedCount, clearedCount, out.String())
+	}
 }

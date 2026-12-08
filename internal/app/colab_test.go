@@ -287,11 +287,11 @@ func TestColabStatusTextJSONSlotFilterAndLiveProbe(t *testing.T) {
 		seenSubs = append(seenSubs, sub)
 		switch sub {
 		case "whoami":
-			return "beta@example.com\n", "", 0, nil
+			return "Email: beta@example.com\n", "", 0, nil
 		case "usage":
-			return "Balance: 120.5 units\nUsage rate: 2.0/hr\nActive assignments: 1\n", "", 0, nil
+			return "Current balance: 120.5 compute units\nUsage rate: 4.5/hr\n", "", 0, nil
 		case "sessions":
-			return `[{"name":"eval-l4","endpoint":"gpu-l4-s-2222","accelerator":"L4","variant":"GPU"}]`, "", 0, nil
+			return "[eval-l4] gpu-l4-s-2222 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n", "", 0, nil
 		default:
 			return "", "unexpected subcommand", 1, fmt.Errorf("unexpected args %v", args)
 		}
@@ -308,6 +308,22 @@ func TestColabStatusTextJSONSlotFilterAndLiveProbe(t *testing.T) {
 	}
 	if !liveEnv.Data.LiveProbed || len(seenSubs) == 0 {
 		t.Fatalf("expected LiveProbed=true and runner invocations, got live=%v subs=%v", liveEnv.Data.LiveProbed, seenSubs)
+	}
+	if len(liveEnv.Data.Slots) != 1 {
+		t.Fatalf("expected 1 filtered slot, got %d", len(liveEnv.Data.Slots))
+	}
+	liveSlot := liveEnv.Data.Slots[0]
+	if liveSlot.EmailSource != "live" || liveSlot.Email != "beta@example.com" {
+		t.Fatalf("expected live email beta@example.com, got email=%q source=%q", liveSlot.Email, liveSlot.EmailSource)
+	}
+	if liveSlot.Usage.BalanceUnits == nil || *liveSlot.Usage.BalanceUnits != 120.5 {
+		t.Fatalf("expected BalanceUnits=120.5, got %+v", liveSlot.Usage)
+	}
+	if liveSlot.Usage.UsageRatePerHr == nil || *liveSlot.Usage.UsageRatePerHr != 4.5 {
+		t.Fatalf("expected UsageRatePerHr=4.5, got %+v", liveSlot.Usage)
+	}
+	if len(liveSlot.GPUs) != 1 || liveSlot.GPUs[0].Source != "both" {
+		t.Fatalf("expected 1 merged GPU with Source=both, got %+v", liveSlot.GPUs)
 	}
 }
 

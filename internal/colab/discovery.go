@@ -29,6 +29,38 @@ type cachedSlotMeta struct {
 	UpdatedAt   string     `json:"updated_at_utc,omitempty"`
 }
 
+func (m *cachedSlotMeta) UnmarshalJSON(data []byte) error {
+	type canonical cachedSlotMeta
+	var raw struct {
+		canonical
+		ADCFingerprint    string   `json:"adc_fingerprint"`
+		BalanceUnits      *float64 `json:"balance_units"`
+		UsageRatePerHr    *float64 `json:"usage_rate_per_hr"`
+		ActiveAssignments *int     `json:"active_assignments"`
+		ObservedAtUTC     string   `json:"observed_at_utc"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*m = cachedSlotMeta(raw.canonical)
+	if m.Fingerprint == "" && raw.ADCFingerprint != "" {
+		m.Fingerprint = raw.ADCFingerprint
+	}
+	if m.UpdatedAt == "" && raw.ObservedAtUTC != "" {
+		m.UpdatedAt = raw.ObservedAtUTC
+	}
+	if m.Usage == nil && (raw.BalanceUnits != nil || raw.UsageRatePerHr != nil || raw.ActiveAssignments != nil) {
+		m.Usage = &UsageInfo{
+			BalanceUnits:      raw.BalanceUnits,
+			UsageRatePerHr:    raw.UsageRatePerHr,
+			ActiveAssignments: raw.ActiveAssignments,
+			ObservedAtUTC:     raw.ObservedAtUTC,
+			Source:            "cache",
+		}
+	}
+	return nil
+}
+
 type metaCache struct {
 	SchemaVersion int                       `json:"schema_version"`
 	Slots         map[string]cachedSlotMeta `json:"slots"`
