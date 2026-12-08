@@ -230,7 +230,7 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 				"SLOT / GPU",
 				"SESSION / ACCOUNT",
 				"default  ●",
-				"★ primary@example.com",
+				"★  primary@example.com",
 				"slot2    ●",
 				"worker2@example.com",
 				"slot3    ◌",
@@ -245,7 +245,7 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 				"foreign",
 				"ledger!",
 				"UNBOUND",
-				"★ unbound1@example.com",
+				"★  unbound1@example.com",
 				"ALERTS",
 			} {
 				if !strings.Contains(plain, want) {
@@ -296,22 +296,31 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 						t.Errorf("width=%d missing wide column header %q:\n%s", w, hdr, plain)
 					}
 				}
-				if strings.Contains(plain, "GPU █") || strings.Contains(plain, "GPU ░") || strings.Contains(plain, "GPU ·") || strings.Contains(plain, "VRAM ") {
+				if strings.Contains(plain, "GPU ━") || strings.Contains(plain, "GPU ─") || strings.Contains(plain, "GPU ·") || strings.Contains(plain, "VRAM ") {
 					t.Errorf("width=%d wide mode unexpectedly repeated GPU/VRAM label:\n%s", w, plain)
 				}
-				wantBar := "██████▊░  84%"
+				trackChar := "─"
+				if color {
+					trackChar = "━"
+				}
+				wantBar := "━━━━━━╸" + trackChar + "  84%"
 				if w >= 100 {
-					wantBar = "████████▍░  84%"
+					wantBar = "━━━━━━━━╸" + trackChar + "  84%"
 				}
 				if !strings.Contains(plain, wantBar) {
-					t.Errorf("width=%d missing bullet bar %q in output:\n%s", w, wantBar, plain)
+					t.Errorf("width=%d missing slider bar %q in output:\n%s", w, wantBar, plain)
 				}
 			} else {
 				if !strings.Contains(plain, "BALANCE / INFO") {
 					t.Errorf("width=%d missing narrow BALANCE / INFO header:\n%s", w, plain)
 				}
-				if !strings.Contains(plain, "██████▊░  84%") {
-					t.Errorf("width=%d missing 8-cell narrow bullet bar in output:\n%s", w, plain)
+				trackChar := "─"
+				if color {
+					trackChar = "━"
+				}
+				wantBar := "━━━━━━╸" + trackChar + "  84%"
+				if !strings.Contains(plain, wantBar) {
+					t.Errorf("width=%d missing 8-cell narrow slider bar %q in output:\n%s", w, wantBar, plain)
 				}
 			}
 		}
@@ -381,7 +390,7 @@ func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
 		"1/2 ready · 0 GPUs",
 		"local · ",
 		"pending auth",
-		"▲ default: orcasim-w42r6-t4-de3a active in ledger, missing locally",
+		"▲  default: orcasim-w42r6-t4-de3a active in ledger, missing locally",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in empty/drift output, got:\n%s", want, out)
@@ -390,9 +399,9 @@ func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
 	if strings.Contains(out, "—") {
 		t.Errorf("unexpected em-dash placeholder in empty output:\n%s", out)
 	}
-	// Tight spacing between consecutive 0-GPU slots (no blank line between default and slot2).
-	if strings.Contains(out, "user@example.com\n\n") {
-		t.Errorf("expected consecutive 0-GPU slots without blank line:\n%s", out)
+	// Consistent 1-blank-line breathing room between consecutive 0-GPU slots.
+	if !strings.Contains(out, "user@example.com\n\n  slot2") {
+		t.Errorf("expected 1 blank line between consecutive 0-GPU slots:\n%s", out)
 	}
 
 	// Test WARM, ACTIVE, IDLE, STALE, NO TELEMETRY states and compact VRAM/age formatting.
@@ -1122,31 +1131,101 @@ func TestRenderV21TreeRailsAlignmentSubcellAndNominalVRAM(t *testing.T) {
 	out := RenderFull(snap, false, 104)
 	assertMinimalistLayoutAligned(t, out, 104)
 
-	// Right-to-right CU & burn alignment + active bound ★ + tree rails + 1/8-block bullet bars + sub-cell ▏ + nominal L4 VRAM + right-aligned VRAM.
+	// Right-to-right CU & burn alignment + active bound ★  + tree rails + horizontal slider bars + sub-cell ╸ + nominal L4 VRAM + right-aligned VRAM.
 	for _, want := range []string{
-		"default  ●    ★ one@example.com",
+		"default  ●    ★  one@example.com",
 		"425.1 CU   -2.7/h",
 		"880.2 CU   -9.7/h",
 		"1,981.8 CU  -12.3/h",
 		"  ├─ L4         l4-partial-vram",
 		"  └─ A100       a100-tiny-vram",
-		"█▉░░░░░░░░ 4.3/22.5G",
-		"▏░░░░░░░░░   0.5/40G",
-		"████▌░░░░░  17.8/40G",
-		"░░░░░░░░░░   0%",
+		"━━──────── 4.3/22.5G",
+		"╸─────────   0.5/40G",
+		"━━━━╸─────  17.8/40G",
+		"──────────   0%",
+		"   COMPUTE           MEMORY",
+		"l4-partial-vram      ━━━╸──────  35%   ━━──────── 4.3/22.5G",
+		"a100-tiny-vram       ──────────   0%   ╸─────────   0.5/40G",
+		"a100-mid-vram        ━━━━━━━╸──  75%   ━━━━╸─────  17.8/40G",
 	} {
 		if !strings.Contains(out, want) {
-			t.Errorf("missing %q in v3.0 output:\n%s", want, out)
+			t.Errorf("missing %q in v3.1 output:\n%s", want, out)
 		}
 	}
 
-	// Verify colored idle badge uses SKY and sub-cell ▏ uses SKY.
+	// Verify COMPUTE and MEMORY column headers align to exact start columns of their bars at W=104 (3-space gutter) and W=90 (2-space gutter).
+	for _, wCheck := range []struct {
+		w         int
+		wantGap   string
+		gpuPrefix string
+	}{
+		{w: 104, wantGap: "   COMPUTE", gpuPrefix: "l4-partial-vram      "},
+		{w: 90, wantGap: "  COMPUTE", gpuPrefix: "l4-partial-vram     "},
+	} {
+		wOut := RenderFull(snap, false, wCheck.w)
+		assertMinimalistLayoutAligned(t, wOut, wCheck.w)
+		var hdrLine, gpuLine string
+		for _, ln := range strings.Split(wOut, "\n") {
+			if strings.Contains(ln, "SLOT / GPU") {
+				hdrLine = ln
+			}
+			if strings.Contains(ln, wCheck.gpuPrefix) {
+				gpuLine = ln
+			}
+		}
+		if hdrLine == "" || gpuLine == "" {
+			t.Fatalf("width=%d missing header or l4 row:\n%s", wCheck.w, wOut)
+		}
+		if !strings.Contains(hdrLine, wCheck.wantGap) {
+			t.Errorf("width=%d header missing expected gutter %q: %q", wCheck.w, wCheck.wantGap, hdrLine)
+		}
+		compHdrPrefix, _, ok := strings.Cut(hdrLine, "COMPUTE")
+		if !ok {
+			t.Fatalf("width=%d header missing COMPUTE: %q", wCheck.w, hdrLine)
+		}
+		hdrComp := displayWidth(compHdrPrefix)
+		gpuRowPrefix, _, ok := strings.Cut(gpuLine, wCheck.gpuPrefix)
+		if !ok {
+			t.Fatalf("width=%d row missing prefix %q: %q", wCheck.w, wCheck.gpuPrefix, gpuLine)
+		}
+		barComp := displayWidth(gpuRowPrefix) + displayWidth(wCheck.gpuPrefix)
+		if hdrComp != barComp {
+			t.Errorf("width=%d COMPUTE col=%d != gpuBar col=%d\nhdr: %q\nrow: %q", wCheck.w, hdrComp, barComp, hdrLine, gpuLine)
+		}
+		memHdrPrefix, _, ok := strings.Cut(hdrLine, "MEMORY")
+		if !ok {
+			t.Fatalf("width=%d header missing MEMORY: %q", wCheck.w, hdrLine)
+		}
+		hdrMem := displayWidth(memHdrPrefix)
+		memMarker := "  35%" + strings.Repeat(" ", len(wCheck.wantGap)-len("COMPUTE"))
+		memRowPrefix, _, ok := strings.Cut(gpuLine, memMarker)
+		if !ok {
+			t.Fatalf("width=%d missing memory gutter marker %q in %q", wCheck.w, memMarker, gpuLine)
+		}
+		barMem := displayWidth(memRowPrefix) + displayWidth(memMarker)
+		if hdrMem != barMem {
+			t.Errorf("width=%d MEMORY col=%d != vramBar col=%d\nhdr: %q\nrow: %q", wCheck.w, hdrMem, barMem, hdrLine, gpuLine)
+		}
+	}
+
+	// Verify sessColW is capped at 26 even for long session names.
+	longSessSnap := snap
+	longSessSnap.Slots = append([]SlotInfo(nil), snap.Slots...)
+	longSessSnap.Slots[0].GPUs = append([]GPURental(nil), snap.Slots[0].GPUs...)
+	longSessSnap.Slots[0].GPUs[0].SessionName = "super-long-session-name-that-exceeds-twenty-six-chars"
+	longSessOut := RenderFull(longSessSnap, false, 108)
+	assertMinimalistLayoutAligned(t, longSessOut, 108)
+	if !strings.Contains(longSessOut, "super-long-session-name-t…   ━━━╸") {
+		t.Errorf("expected sessColW capped at 26 with 3-space gutter before bar:\n%s", longSessOut)
+	}
+
+	// Verify colored idle badge uses SKY, sub-cell ╸ uses SKY, and empty track uses fgTrack #334155 with ━.
 	colored := RenderFull(snap, true, 104)
 	if !strings.Contains(colored, "\x1b[38;2;56;189;248mA100"+ansiReset) {
 		t.Errorf("expected SKY idle A100 badge in colored output")
 	}
-	if !strings.Contains(colored, "\x1b[38;2;56;189;248m▏"+ansiReset) {
-		t.Errorf("expected SKY sub-cell ▏ indicator in colored output")
+	if !strings.Contains(colored, "\x1b[38;2;56;189;248m╸"+ansiReset+"\x1b[38;2;51;65;85m━━━━━━━━━"+ansiReset) {
+		t.Errorf("expected SKY sub-cell ╸ + #334155 ━ track in colored output")
 	}
 
 	// Verify 16-color fallback via AGY_SWAP_ANSI_16=1 and TERM=dumb.

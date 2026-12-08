@@ -567,8 +567,6 @@ func shouldDisplayGPU(g GPURental) bool {
 	return true
 }
 
-var bulletSubBlocks = [8]string{"", "▏", "▎", "▍", "▌", "▋", "▊", "▉"}
-
 func renderBulletBar(pct float64, known bool, cells int, isVRAM bool, pal oledPalette) string {
 	if cells <= 0 {
 		return ""
@@ -604,7 +602,7 @@ func renderBulletBar(pct float64, known bool, cells int, isVRAM bool, pal oledPa
 		}
 	}
 
-	totalSteps := cells * 8
+	totalSteps := cells * 2
 	steps := int(math.Round((pct / 100.0) * float64(totalSteps)))
 	if steps < 0 {
 		steps = 0
@@ -616,20 +614,24 @@ func renderBulletBar(pct float64, known bool, cells int, isVRAM bool, pal oledPa
 		steps = 1
 	}
 
-	full := steps / 8
-	rem := steps % 8
-	empty := cells - full
-	if rem > 0 {
-		empty--
-	}
+	full := steps / 2
+	half := steps % 2
+	empty := cells - full - half
 
 	var b strings.Builder
-	if full > 0 || rem > 0 {
-		filledStr := strings.Repeat("█", full) + bulletSubBlocks[rem]
+	if full > 0 || half > 0 {
+		filledStr := strings.Repeat("━", full)
+		if half > 0 {
+			filledStr += "╸"
+		}
 		b.WriteString(paint(pal.color, fillColor, filledStr))
 	}
 	if empty > 0 {
-		b.WriteString(paint(pal.color, pal.fgTrack, strings.Repeat("░", empty)))
+		trackChar := "━"
+		if !pal.color {
+			trackChar = "─"
+		}
+		b.WriteString(paint(pal.color, pal.fgTrack, strings.Repeat(trackChar, empty)))
 	}
 	return b.String()
 }
@@ -981,6 +983,7 @@ type fleetLayout struct {
 	barW       int
 	col3W      int
 	col4W      int
+	gutter     int
 	singleLine bool
 }
 
@@ -1006,6 +1009,7 @@ func computeFleetLayout(snap Snapshot, now time.Time, width int, pal oledPalette
 		col1W:    12,
 		vramColW: 2,
 		barW:     8,
+		gutter:   2,
 	}
 
 	maxSlotLen := 7
@@ -1041,17 +1045,25 @@ func computeFleetLayout(snap Snapshot, now time.Time, width int, pal oledPalette
 		if width >= 100 {
 			barW = 10
 		}
+		gutter := 2
+		if width >= 96 {
+			gutter = 3
+		}
 		col2Start := 2 + layout.col1W + 2
 		col3W := barW + 5                   // <bar> <100%>
 		col4W := barW + 1 + layout.vramColW // <bar> <vram>
-		fixed := col2Start + 2 + col3W + 2 + col4W + 2 + maxInfoW
+		fixed := col2Start + gutter + col3W + gutter + col4W + 2 + maxInfoW
 		availSess := width - fixed
 		if availSess >= 12 {
 			layout.singleLine = true
 			layout.barW = barW
 			layout.col3W = col3W
 			layout.col4W = col4W
-			sessW := maxInt(maxSess, 17) // fit "SESSION / ACCOUNT"
+			layout.gutter = gutter
+			sessW := maxInt(18, maxSess)
+			if sessW > 26 {
+				sessW = 26
+			}
 			if sessW > availSess {
 				sessW = availSess
 			}
@@ -1077,7 +1089,8 @@ func renderColumnHeaderLines(layout fleetLayout, width int, pal oledPalette) []s
 		col2Hdr := padRight(sessTitle, layout.sessColW)
 		col3Hdr := padRight("COMPUTE", layout.col3W)
 		col4Hdr := padRight("MEMORY", layout.col4W)
-		leftHdr := "  " + col1Hdr + "  " + col2Hdr + "  " + col3Hdr + "  " + col4Hdr + "  "
+		gutter := strings.Repeat(" ", layout.gutter)
+		leftHdr := "  " + col1Hdr + "  " + col2Hdr + gutter + col3Hdr + gutter + col4Hdr + "  "
 		rem := width - displayWidth(leftHdr)
 		rightHdr := "INFO"
 		if rem > displayWidth("INFO") {
@@ -1141,7 +1154,7 @@ func renderSlotHeaderLine(s SlotInfo, layout fleetLayout, width int, pal oledPal
 	var acctPart string
 	if email != "" {
 		if s.Account != nil && s.Account.Active {
-			acctPart = paint(pal.color, pal.emerald, "★ ")
+			acctPart = paint(pal.color, pal.emerald, "★  ")
 		}
 		acctPart += paint(pal.color, pal.fgSecondary, email)
 	} else {
@@ -1350,7 +1363,8 @@ func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayo
 		sessPad := maxInt(0, layout.sessColW-displayWidth(sessFitted))
 		col2 := paint(pal.color, pal.fgPrimary, sessFitted) + strings.Repeat(" ", sessPad)
 
-		leftCols := prefix + col2 + "  " + col3 + "  " + col4 + "  "
+		gutter := strings.Repeat(" ", layout.gutter)
+		leftCols := prefix + col2 + gutter + col3 + gutter + col4 + "  "
 		infoGap := width - displayWidth(leftCols) - displayWidth(infoCell)
 		if infoGap >= 0 {
 			lines = append(lines, truncateWidth(leftCols+strings.Repeat(" ", infoGap)+infoCell, width))
@@ -1448,7 +1462,7 @@ func renderUnboundFooter(unbound []AccountRef, col1W int, width int, pal oledPal
 		email := sanitizeDisplayText(acc.Email)
 		var item string
 		if acc.Active {
-			item = paint(pal.color, pal.emerald, "★ ")
+			item = paint(pal.color, pal.emerald, "★  ")
 		}
 		item += paint(pal.color, pal.fgSecondary, email)
 		if tier := compactTier(acc.Tier); tier != "" {
@@ -1514,7 +1528,7 @@ func renderAlertsFooter(alerts []AlertItem, col1W int, width int, pal oledPalett
 	}
 	label := "  " + padRight(paint(pal.color, labelColor, "ALERTS"), col1W)
 	indent := strings.Repeat(" ", 2+col1W+2)
-	contIndent := indent + "  "
+	contIndent := indent + "   "
 
 	var lines []string
 	for idx, a := range alerts {
@@ -1526,9 +1540,9 @@ func renderAlertsFooter(alerts []AlertItem, col1W int, width int, pal oledPalett
 			iconColor = pal.amber
 		}
 		icon := paint(pal.color, iconColor, "▲")
-		prefix := indent + icon + " "
+		prefix := indent + icon + "  "
 		if idx == 0 {
-			prefix = label + "  " + icon + " "
+			prefix = label + "  " + icon + "  "
 		}
 		wrapped := wrapWordsWithPrefixes(paint(pal.color, pal.fgSecondary, formatAlertMessage(a)), prefix, contIndent, width)
 		lines = append(lines, wrapped...)
@@ -1560,18 +1574,15 @@ func RenderFullWithOptions(snap Snapshot, opts RenderOptions) string {
 	if len(snap.Slots) == 0 {
 		lines = append(lines, "  "+paint(pal.color, pal.fgMuted, "No Colab slots discovered."))
 	} else {
-		prevHadBody := false
 		for idx, s := range snap.Slots {
-			if idx > 0 && prevHadBody {
+			if idx > 0 {
 				lines = append(lines, "")
 			}
 			lines = append(lines, renderSlotHeaderLine(s, layout, w, pal))
 
-			hadBody := false
 			if s.ProbeError != "" {
-				hadBody = true
-				errPrefix := "  " + paint(pal.color, pal.rose, "▲") + " probe: "
-				lines = append(lines, wrapWordsWithPrefixes(sanitizeDisplayText(s.ProbeError), errPrefix, "    ", w)...)
+				errPrefix := "  " + paint(pal.color, pal.rose, "▲") + "  probe: "
+				lines = append(lines, wrapWordsWithPrefixes(sanitizeDisplayText(s.ProbeError), errPrefix, "     ", w)...)
 			}
 			displayGPUs := make([]GPURental, 0, len(s.GPUs))
 			for _, g := range s.GPUs {
@@ -1580,11 +1591,9 @@ func RenderFullWithOptions(snap Snapshot, opts RenderOptions) string {
 				}
 			}
 			for gIdx, g := range displayGPUs {
-				hadBody = true
 				isLast := gIdx == len(displayGPUs)-1
 				lines = append(lines, renderGPURowLines(g, isLast, now, layout, w, pal, opts.Verbose)...)
 			}
-			prevHadBody = hadBody
 		}
 	}
 
