@@ -67,6 +67,11 @@ func TestSetConfigValueKeepsEveryKey(t *testing.T) {
 		{"auto_swap.boot_gate_min_gap_ms", "0", func(s AppSettings) any { return s.AutoSwap.BootGateMinGapMs }, 0, "15001", "value must be between 0 and 15000"},
 		{"auto_swap.boot_gate_hold_cap_ms", "12000", func(s AppSettings) any { return s.AutoSwap.BootGateHoldCapMs }, 12000, "1999", "value must be between 2000 and 30000"},
 		{"auto_swap.swarm_drain_deadline_seconds", "180", func(s AppSettings) any { return s.AutoSwap.SwarmDrainDeadlineSeconds }, 180, "14", "value must be between 15 and 600"},
+		{"colab.accounts_dir", "/tmp/colab-accounts", func(s AppSettings) any { return s.Colab.AccountsDir }, "/tmp/colab-accounts", "/tmp/bad\npath", "path cannot contain null bytes or newlines"},
+		{"colab.ledger_path", "/tmp/ledger.json", func(s AppSettings) any { return s.Colab.LedgerPath }, "/tmp/ledger.json", "/tmp/bad\x00ledger", "path cannot contain null bytes or newlines"},
+		{"colab.fallback_proxy", "http://127.0.0.1:8080", func(s AppSettings) any { return s.Colab.FallbackProxy }, "http://127.0.0.1:8080", "ftp://127.0.0.1:8080", `proxy URL scheme must be http, https, socks5, or socks5h (got "ftp")`},
+		{"colab.live_timeout_seconds", "20", func(s AppSettings) any { return s.Colab.LiveTimeoutSeconds }, 20, "1", "value must be between 2 and 120"},
+		{"colab.stale_after_seconds", "600", func(s AppSettings) any { return s.Colab.StaleAfterSeconds }, 600, "10", "value must be between 30 and 86400"},
 	}
 	if len(configSetters) != len(cases) {
 		t.Fatalf("configSetters has %d keys, test covers %d", len(configSetters), len(cases))
