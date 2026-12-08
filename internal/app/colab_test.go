@@ -552,3 +552,37 @@ func TestColabConfigKeysCompletionAndNonRegression(t *testing.T) {
 		}
 	}
 }
+
+func TestColabWidthColumnsFallbackAndOverride(t *testing.T) {
+	env := setupIsolatedColabEnv(t)
+	seedColabFixtureSlots(t, env)
+
+	f := newCLIFixture(t, "alpha@example.com")
+	f.a.vault = colabFailVault{t: t}
+	f.a.renderClock = func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) }
+
+	t.Setenv("COLUMNS", "145")
+	if code := f.run("", "colab", "--no-color"); code != 0 {
+		t.Fatalf("colab with COLUMNS=145 failed: code=%d err=%s", code, f.errOut.String())
+	}
+	if !strings.Contains(f.out.String(), strings.Repeat("─", 145)) {
+		t.Fatalf("expected 145-col hairline from COLUMNS fallback:\n%s", f.out.String())
+	}
+
+	// Explicit --width overrides COLUMNS.
+	if code := f.run("", "colab", "--no-color", "--width", "96"); code != 0 {
+		t.Fatalf("colab with --width 96 failed: code=%d err=%s", code, f.errOut.String())
+	}
+	if !strings.Contains(f.out.String(), strings.Repeat("─", 96)) {
+		t.Fatalf("expected 96-col hairline when --width overrides COLUMNS:\n%s", f.out.String())
+	}
+
+	// Invalid COLUMNS falls back to defaultRenderWidth (104).
+	t.Setenv("COLUMNS", "not-a-number")
+	if code := f.run("", "colab", "--no-color"); code != 0 {
+		t.Fatalf("colab with invalid COLUMNS failed: code=%d err=%s", code, f.errOut.String())
+	}
+	if !strings.Contains(f.out.String(), strings.Repeat("─", 104)) {
+		t.Fatalf("expected default 104-col hairline on invalid COLUMNS:\n%s", f.out.String())
+	}
+}

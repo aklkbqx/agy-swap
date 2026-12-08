@@ -24,6 +24,7 @@ type WatchOptions struct {
 	Color        bool
 	Verbose      bool
 	Width        int
+	WidthFn      func() int
 	IsTTY        bool
 	Out          io.Writer
 	SnapshotFn   func(ctx context.Context, live bool) Snapshot
@@ -321,6 +322,18 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 		opts.LiveInterval = 60 * time.Second
 	}
 
+	resolveWidth := func() int {
+		if opts.Width > 0 {
+			return opts.Width
+		}
+		if opts.WidthFn != nil {
+			if w := opts.WidthFn(); w > 0 {
+				return w
+			}
+		}
+		return opts.Width
+	}
+
 	if opts.Once {
 		snap := opts.SnapshotFn(ctx, opts.Live)
 		if opts.EventsOnly {
@@ -330,7 +343,7 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 			return writeWatchJSONRecord(opts.Out, "snapshot", snap.GeneratedAtUTC, &snap, nil)
 		}
 		_, writeErr := io.WriteString(opts.Out, RenderFullWithOptions(snap, RenderOptions{
-			Width:   opts.Width,
+			Width:   resolveWidth(),
 			Color:   opts.Color,
 			Verbose: opts.Verbose,
 		}))
@@ -367,7 +380,7 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 			fmt.Fprint(opts.Out, "\x1b[2J\x1b[H")
 		}
 		if _, writeErr := io.WriteString(opts.Out, RenderWatchScreenWithOptions(prev, nil, opts.Live, RenderOptions{
-			Width:   opts.Width,
+			Width:   resolveWidth(),
 			Color:   opts.Color,
 			Verbose: opts.Verbose,
 		})); writeErr != nil {
@@ -431,7 +444,7 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 					fmt.Fprint(opts.Out, "\x1b[2J\x1b[H")
 				}
 				if _, screenErr := io.WriteString(opts.Out, RenderWatchScreenWithOptions(curr, recentEvents, opts.Live, RenderOptions{
-					Width:   opts.Width,
+					Width:   resolveWidth(),
 					Color:   opts.Color,
 					Verbose: opts.Verbose,
 				})); screenErr != nil {

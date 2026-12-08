@@ -15,7 +15,7 @@ import (
 
 const (
 	minRenderWidth     = 60
-	maxRenderWidth     = 108
+	maxRenderWidth     = 240
 	defaultRenderWidth = 104
 )
 
@@ -1042,17 +1042,26 @@ func computeFleetLayout(snap Snapshot, now time.Time, width int, pal oledPalette
 
 	if width >= 88 {
 		barW := 8
-		if width >= 100 {
+		switch {
+		case width >= 156:
+			barW = 18
+		case width >= 124:
+			barW = 14
+		case width >= 100:
 			barW = 10
 		}
 		gutter := 2
-		if width >= 96 {
+		switch {
+		case width >= 130:
+			gutter = 4
+		case width >= 96:
 			gutter = 3
 		}
+		minInfoW := maxInt(14, maxInfoW)
 		col2Start := 2 + layout.col1W + 2
 		col3W := barW + 5                   // <bar> <100%>
 		col4W := barW + 1 + layout.vramColW // <bar> <vram>
-		fixed := col2Start + gutter + col3W + gutter + col4W + 2 + maxInfoW
+		fixed := col2Start + gutter + col3W + gutter + col4W + 2 + minInfoW
 		availSess := width - fixed
 		if availSess >= 12 {
 			layout.singleLine = true
@@ -1060,9 +1069,22 @@ func computeFleetLayout(snap Snapshot, now time.Time, width int, pal oledPalette
 			layout.col3W = col3W
 			layout.col4W = col4W
 			layout.gutter = gutter
+
+			sessCap := 26
+			switch {
+			case width >= 152:
+				sessCap = 48
+			case width >= 120:
+				sessCap = 36
+			}
 			sessW := maxInt(18, maxSess)
-			if sessW > 26 {
-				sessW = 26
+			if width >= 120 {
+				targetW := min(availSess, sessCap)
+				smoothW := min(targetW, 26+(width-116)/2)
+				sessW = maxInt(sessW, smoothW)
+			}
+			if sessW > sessCap {
+				sessW = sessCap
 			}
 			if sessW > availSess {
 				sessW = availSess
@@ -1413,6 +1435,29 @@ func renderGPURowLines(g GPURental, isLast bool, now time.Time, layout fleetLayo
 	return lines
 }
 
+func updateActiveSGR(word string, active string) string {
+	for i := 0; i < len(word); i++ {
+		if word[i] == 0x1b && i+1 < len(word) && word[i+1] == '[' {
+			j := i + 2
+			for j < len(word) && (word[j] < 0x40 || word[j] > 0x7e) {
+				j++
+			}
+			if j < len(word) {
+				if word[j] == 'm' {
+					seq := word[i : j+1]
+					if seq == "\x1b[0m" || seq == "\x1b[m" {
+						active = ""
+					} else {
+						active += seq
+					}
+				}
+				i = j
+			}
+		}
+	}
+	return active
+}
+
 func wrapWordsWithPrefixes(text string, firstPrefix string, contPrefix string, maxW int) []string {
 	words := strings.Fields(text)
 	if len(words) == 0 {
@@ -1422,6 +1467,7 @@ func wrapWordsWithPrefixes(text string, firstPrefix string, contPrefix string, m
 	curPrefix := firstPrefix
 	curLine := curPrefix
 	hasWord := false
+	activeSGR := ""
 	for _, word := range words {
 		candidate := curLine
 		if hasWord {
@@ -1430,12 +1476,16 @@ func wrapWordsWithPrefixes(text string, firstPrefix string, contPrefix string, m
 			candidate += word
 		}
 		if hasWord && displayWidth(candidate) > maxW {
+			if activeSGR != "" {
+				curLine += ansiReset
+			}
 			out = append(out, curLine)
 			curPrefix = contPrefix
-			curLine = curPrefix + word
+			curLine = curPrefix + activeSGR + word
 			if displayWidth(curLine) > maxW {
 				curLine = truncateWidth(curLine, maxW)
 			}
+			activeSGR = updateActiveSGR(word, activeSGR)
 			hasWord = true
 			continue
 		}
@@ -1443,12 +1493,34 @@ func wrapWordsWithPrefixes(text string, firstPrefix string, contPrefix string, m
 			candidate = truncateWidth(candidate, maxW)
 		}
 		curLine = candidate
+		activeSGR = updateActiveSGR(word, activeSGR)
 		hasWord = true
 	}
 	if curLine != "" {
+		if activeSGR != "" && !strings.HasSuffix(curLine, ansiReset) {
+			curLine += ansiReset
+		}
 		out = append(out, curLine)
 	}
 	return out
+}
+
+func wrapStyledWordsWithPrefixes(plainText string, firstPrefix string, contPrefix string, maxW int, color bool, fg string) []string {
+	lines := wrapWordsWithPrefixes(plainText, firstPrefix, contPrefix, maxW)
+	if !color || fg == "" {
+		return lines
+	}
+	for i, line := range lines {
+		pfx := contPrefix
+		if i == 0 {
+			pfx = firstPrefix
+		}
+		if strings.HasPrefix(line, pfx) && len(line) > len(pfx) {
+			body := line[len(pfx):]
+			lines[i] = pfx + paint(true, fg, body)
+		}
+	}
+	return lines
 }
 
 func renderUnboundFooter(unbound []AccountRef, col1W int, width int, pal oledPalette) []string {
@@ -1544,7 +1616,7 @@ func renderAlertsFooter(alerts []AlertItem, col1W int, width int, pal oledPalett
 		if idx == 0 {
 			prefix = label + "  " + icon + "  "
 		}
-		wrapped := wrapWordsWithPrefixes(paint(pal.color, pal.fgSecondary, formatAlertMessage(a)), prefix, contIndent, width)
+		wrapped := wrapStyledWordsWithPrefixes(formatAlertMessage(a), prefix, contIndent, width, pal.color, pal.fgSecondary)
 		lines = append(lines, wrapped...)
 	}
 	return lines
@@ -1664,7 +1736,7 @@ func RenderDoctor(report DoctorReport, color bool, width int) string {
 		}
 		firstPrefix := fmt.Sprintf("  %s  %s  ", tag, padRight(paint(pal.color, pal.fgPrimary, sanitizeDisplayText(c.Name)), wName))
 		contPrefix := strings.Repeat(" ", displayWidth(firstPrefix))
-		lines = append(lines, wrapWordsWithPrefixes(paint(pal.color, pal.fgSecondary, sanitizeDisplayText(c.Message)), firstPrefix, contPrefix, w)...)
+		lines = append(lines, wrapStyledWordsWithPrefixes(sanitizeDisplayText(c.Message), firstPrefix, contPrefix, w, pal.color, pal.fgSecondary)...)
 	}
 
 	lines = append(lines, "")

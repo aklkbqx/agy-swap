@@ -88,9 +88,15 @@ type ledgerEntry struct {
 	OwnerAgent          string
 	OwnerConversationID string
 	CreatedAtUTC        string
+	StoppedAtUTC        string
+	ReleasedAtUTC       string
+	UpdatedAtUTC        string
 	Status              string
 	SharingPolicy       string
 	KeepaliveLog        string
+	Bucket              string
+	LatestTime          time.Time
+	HasLatestTime       bool
 }
 
 type slotCandidate struct {
@@ -713,39 +719,237 @@ func parseLedgerFile(path string) ([]ledgerEntry, bool) {
 		return nil, false
 	}
 
-	var rawItems []any
-	for _, key := range []string{"sessions", "instances"} {
-		if list, ok := root[key].([]any); ok && len(list) > 0 {
-			rawItems = append(rawItems, list...)
+	return loadLedgerEntries(root), true
+}
+
+func isTerminalLedgerStatus(entry ledgerEntry) bool {
+	switch strings.ToLower(strings.TrimSpace(entry.Status)) {
+	case "stopped", "released", "terminated", "deleted", "reclaimed":
+		return true
+	}
+	return strings.TrimSpace(entry.StoppedAtUTC) != "" || strings.TrimSpace(entry.ReleasedAtUTC) != ""
+}
+
+func latestLedgerEntryTime(m map[string]any) (time.Time, bool) {
+	var latest time.Time
+	has := false
+	for _, key := range []string{
+		"stopped_at_utc",
+		"stopped_utc",
+		"stopped_at",
+		"released_at_utc",
+		"released_utc",
+		"released_at",
+		"updated_at_utc",
+		"updated_utc",
+		"updated_at",
+		"created_at_utc",
+		"created_utc",
+		"created_at",
+		"allocated_at_utc",
+	} {
+		raw := firstString(m, key)
+		if raw == "" {
+			continue
+		}
+		if ts, ok := ParseTimestampUTC(raw, false); ok {
+			if !has || ts.After(latest) {
+				latest = ts
+				has = true
+			}
+		}
+	}
+	return latest, has
+}
+
+func ledgerEntryBeats(cand ledgerEntry, cur ledgerEntry) bool {
+	candSessTerm := cand.Bucket == "sessions" && isTerminalLedgerStatus(cand)
+	curSessTerm := cur.Bucket == "sessions" && isTerminalLedgerStatus(cur)
+	if candSessTerm && cur.Bucket == "instances" && cur.Status == "active" {
+		return true
+	}
+	if curSessTerm && cand.Bucket == "instances" && cand.Status == "active" {
+		return false
+	}
+
+	if cand.HasLatestTime != cur.HasLatestTime {
+		return cand.HasLatestTime
+	}
+	if cand.HasLatestTime && cur.HasLatestTime {
+		if cand.LatestTime.After(cur.LatestTime) {
+			return true
+		}
+		if cur.LatestTime.After(cand.LatestTime) {
+			return false
 		}
 	}
 
-	entries := make([]ledgerEntry, 0, len(rawItems))
-	for _, item := range rawItems {
-		m, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		entry := ledgerEntry{
-			SessionName:         firstString(m, "session_name", "session"),
-			EndpointID:          firstString(m, "endpoint_id", "endpoint"),
-			GPUType:             firstString(m, "gpu_type", "gpu", "requested_gpu", "gpu_model"),
-			AccountSlot:         firstString(m, "account_slot", "slot"),
-			Project:             firstString(m, "project", "owner_project"),
-			Purpose:             firstString(m, "purpose", "task_summary", "task"),
-			OwnerAgent:          firstString(m, "owner_agent", "agent"),
-			OwnerConversationID: firstString(m, "owner_conversation_id", "conversation_id"),
-			CreatedAtUTC:        firstString(m, "created_at_utc", "created_utc", "created_at", "allocated_at_utc"),
-			Status:              strings.ToLower(firstString(m, "status")),
-			SharingPolicy:       resolveSharingPolicy(m),
-			KeepaliveLog:        firstString(m, "keepalive_log", "layer2_log"),
-		}
-		if entry.SessionName == "" && entry.EndpointID == "" {
-			continue
-		}
-		entries = append(entries, entry)
+	candTerm := isTerminalLedgerStatus(cand)
+	curTerm := isTerminalLedgerStatus(cur)
+	if candTerm != curTerm {
+		return candTerm
 	}
-	return entries, true
+	if cand.Bucket != cur.Bucket {
+		return cand.Bucket == "sessions"
+	}
+	return false
+}
+
+func mergeLedgerEntry(cur ledgerEntry, cand ledgerEntry) ledgerEntry {
+	winner, loser := cur, cand
+	if ledgerEntryBeats(cand, cur) {
+		winner, loser = cand, cur
+	}
+	if winner.SessionName == "" {
+		winner.SessionName = loser.SessionName
+	}
+	if winner.EndpointID == "" {
+		winner.EndpointID = loser.EndpointID
+	}
+	if winner.GPUType == "" {
+		winner.GPUType = loser.GPUType
+	}
+	if winner.AccountSlot == "" {
+		winner.AccountSlot = loser.AccountSlot
+	}
+	if winner.Project == "" {
+		winner.Project = loser.Project
+	}
+	if winner.Purpose == "" {
+		winner.Purpose = loser.Purpose
+	}
+	if winner.OwnerAgent == "" {
+		winner.OwnerAgent = loser.OwnerAgent
+	}
+	if winner.OwnerConversationID == "" {
+		winner.OwnerConversationID = loser.OwnerConversationID
+	}
+	if winner.CreatedAtUTC == "" {
+		winner.CreatedAtUTC = loser.CreatedAtUTC
+	}
+	if winner.SharingPolicy == "" {
+		winner.SharingPolicy = loser.SharingPolicy
+	}
+	if winner.KeepaliveLog == "" {
+		winner.KeepaliveLog = loser.KeepaliveLog
+	}
+	return winner
+}
+
+func loadLedgerEntries(root map[string]any) []ledgerEntry {
+	var deduped []ledgerEntry
+	byEndpoint := make(map[string]int)
+	bySlotSession := make(map[string]int)
+	bySession := make(map[string]int)
+
+	registerKeys := func(idx int, e ledgerEntry) {
+		if ep := strings.ToLower(strings.TrimSpace(e.EndpointID)); ep != "" {
+			byEndpoint[ep] = idx
+		}
+		sl := strings.ToLower(strings.TrimSpace(e.AccountSlot))
+		if sn := strings.ToLower(strings.TrimSpace(e.SessionName)); sn != "" {
+			bySlotSession[sl+"::"+sn] = idx
+			if _, exists := bySession[sn]; !exists {
+				bySession[sn] = idx
+			}
+		}
+	}
+
+	findMatch := func(e ledgerEntry) int {
+		normEP := strings.ToLower(strings.TrimSpace(e.EndpointID))
+		normSlot := strings.ToLower(strings.TrimSpace(e.AccountSlot))
+		normSess := strings.ToLower(strings.TrimSpace(e.SessionName))
+
+		if normEP != "" {
+			if idx, ok := byEndpoint[normEP]; ok {
+				return idx
+			}
+		}
+		if normSess != "" {
+			var candidates []int
+			if normSlot != "" {
+				if idx, ok := bySlotSession[normSlot+"::"+normSess]; ok {
+					candidates = append(candidates, idx)
+				}
+				if idx, ok := bySlotSession["::"+normSess]; ok {
+					candidates = append(candidates, idx)
+				}
+			} else {
+				if idx, ok := bySlotSession["::"+normSess]; ok {
+					candidates = append(candidates, idx)
+				}
+				if idx, ok := bySlotSession["default::"+normSess]; ok {
+					candidates = append(candidates, idx)
+				}
+				if idx, ok := bySession[normSess]; ok {
+					candidates = append(candidates, idx)
+				}
+			}
+			for _, idx := range candidates {
+				existingEP := strings.ToLower(strings.TrimSpace(deduped[idx].EndpointID))
+				if normEP != "" && existingEP != "" && normEP != existingEP {
+					continue
+				}
+				return idx
+			}
+		}
+		return -1
+	}
+
+	for _, key := range []string{"sessions", "instances"} {
+		list, ok := root[key].([]any)
+		if !ok || len(list) == 0 {
+			continue
+		}
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			latestTS, hasLatest := latestLedgerEntryTime(m)
+			entry := ledgerEntry{
+				SessionName:         firstString(m, "session_name", "session", "name"),
+				EndpointID:          firstString(m, "endpoint_id", "endpoint"),
+				GPUType:             firstString(m, "gpu_type", "gpu", "requested_gpu", "gpu_model"),
+				AccountSlot:         firstString(m, "account_slot", "slot"),
+				Project:             firstString(m, "project", "owner_project"),
+				Purpose:             firstString(m, "purpose", "task_summary", "task"),
+				OwnerAgent:          firstString(m, "owner_agent", "agent"),
+				OwnerConversationID: firstString(m, "owner_conversation_id", "conversation_id"),
+				CreatedAtUTC:        firstString(m, "created_at_utc", "created_utc", "created_at", "allocated_at_utc"),
+				StoppedAtUTC:        firstString(m, "stopped_at_utc", "stopped_utc", "stopped_at"),
+				ReleasedAtUTC:       firstString(m, "released_at_utc", "released_utc", "released_at"),
+				UpdatedAtUTC:        firstString(m, "updated_at_utc", "updated_utc", "updated_at"),
+				Status:              strings.ToLower(firstString(m, "status")),
+				SharingPolicy:       resolveSharingPolicy(m),
+				KeepaliveLog:        firstString(m, "keepalive_log", "layer2_log"),
+				Bucket:              key,
+				LatestTime:          latestTS,
+				HasLatestTime:       hasLatest,
+			}
+			if entry.SessionName == "" && entry.EndpointID == "" {
+				continue
+			}
+			if entry.Status == "active" && isTerminalLedgerStatus(entry) {
+				if strings.TrimSpace(entry.StoppedAtUTC) != "" {
+					entry.Status = "stopped"
+				} else if strings.TrimSpace(entry.ReleasedAtUTC) != "" {
+					entry.Status = "released"
+				}
+			}
+
+			if matchIdx := findMatch(entry); matchIdx >= 0 {
+				deduped[matchIdx] = mergeLedgerEntry(deduped[matchIdx], entry)
+				registerKeys(matchIdx, entry)
+				registerKeys(matchIdx, deduped[matchIdx])
+			} else {
+				idx := len(deduped)
+				deduped = append(deduped, entry)
+				registerKeys(idx, entry)
+			}
+		}
+	}
+	return deduped
 }
 
 func resolveSharingPolicy(m map[string]any) string {
@@ -819,7 +1023,7 @@ func applyLedgerEnrichment(snap *Snapshot, entries []ledgerEntry, slotFilter str
 		if matchedEntry[idx] {
 			continue
 		}
-		if e.Status != "active" {
+		if e.Status != "active" || isTerminalLedgerStatus(e) {
 			continue
 		}
 		targetSlot := e.AccountSlot

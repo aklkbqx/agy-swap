@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -78,7 +79,12 @@ func (a *Application) colabWidth(opts extendedOptions) int {
 			}
 		}
 	}
-	return 104
+	if cols := strings.TrimSpace(os.Getenv("COLUMNS")); cols != "" {
+		if w, err := strconv.Atoi(cols); err == nil && w > 0 {
+			return w
+		}
+	}
+	return 0
 }
 
 func (a *Application) colabColor(opts extendedOptions) bool {
@@ -210,7 +216,8 @@ func (a *Application) cmdColabWatch(ctx context.Context, opts extendedOptions, p
 		EventsOnly: opts.EventsOnly,
 		Color:      a.colabColor(opts),
 		Verbose:    opts.Verbose,
-		Width:      a.colabWidth(opts),
+		Width:      opts.Width,
+		WidthFn:    func() int { return a.colabWidth(opts) },
 		IsTTY:      a.stdoutTTY,
 		Out:        a.Out,
 		SnapshotFn: func(watchCtx context.Context, live bool) colab.Snapshot {
@@ -267,6 +274,6 @@ options:
   --interval DUR     Watch polling interval (default 2s)
   --events-only      Emit only state-change events (watch)
   -v, --verbose      Show endpoint, project/lease, and last activity details
-  --width N          Override render width (60..108)
+  --width N          Override render width (60..240; auto-detects terminal width)
   --no-color         Disable ANSI color output`)
 }

@@ -1046,6 +1046,182 @@ func TestRunDoctorNoDoubleCountAndProxyValidation(t *testing.T) {
 	}
 }
 
+func TestLedgerDeduplicationAcrossSessionsAndInstances(t *testing.T) {
+	tmp := t.TempDir()
+	colabDir := filepath.Join(tmp, "colab-cli")
+	accountsDir := filepath.Join(tmp, "accounts")
+	slot2Dir := filepath.Join(accountsDir, "slot2")
+	ledgerPath := filepath.Join(tmp, "ledger.json")
+
+	mustMkdir(t, colabDir, 0o700)
+	mustMkdir(t, slot2Dir, 0o700)
+	mustWriteFile(t, filepath.Join(slot2Dir, "adc.json"), `{"ok":1}`, 0o600)
+
+	// No local active GPUs in sessions.json.
+	mustWriteFile(t, filepath.Join(colabDir, "sessions.json"), `{}`, 0o600)
+	mustWriteFile(t, filepath.Join(slot2Dir, "sessions.json"), `{}`, 0o600)
+
+	mustWriteFile(t, ledgerPath, `{
+		"schema_version": "ai_shared.colab_gpu_ledger/1.0",
+		"sessions": [
+			{
+				"session_name": "released-by-ep",
+				"endpoint_id": "m-s-ep1111",
+				"gpu_type": "A100",
+				"account_slot": "default",
+				"status": "stopped",
+				"stopped_at_utc": "2026-12-08T02:24:37Z",
+				"created_at_utc": "2026-12-08T00:48:10Z"
+			},
+			{
+				"session_name": "released-no-ts",
+				"endpoint_id": "m-s-ep2222",
+				"gpu_type": "L4",
+				"account_slot": "slot2",
+				"status": "released"
+			},
+			{
+				"session_name": "cross-linked-session",
+				"endpoint_id": "m-s-ep3333",
+				"gpu_type": "T4",
+				"account_slot": "default",
+				"status": "terminated",
+				"updated_at_utc": "2026-12-08T03:00:00Z"
+			},
+			{
+				"session_name": "reused-name-session",
+				"endpoint_id": "m-s-old-ep",
+				"gpu_type": "T4",
+				"account_slot": "default",
+				"status": "stopped",
+				"stopped_at_utc": "2026-12-08T01:00:00Z"
+			},
+			{
+				"session_name": "genuinely-active-ghost",
+				"endpoint_id": "m-s-ghost999",
+				"gpu_type": "A100",
+				"account_slot": "slot2",
+				"project": "orcasim",
+				"status": "active",
+				"created_at_utc": "2026-12-08T04:00:00Z"
+			}
+		],
+		"instances": [
+			{
+				"session_name": "released-by-ep",
+				"endpoint_id": "m-s-ep1111",
+				"gpu_type": "A100",
+				"account_slot": "default",
+				"status": "active",
+				"created_at_utc": "2026-12-08T00:48:10Z"
+			},
+			{
+				"session_name": "released-no-ts",
+				"endpoint_id": "m-s-ep2222",
+				"gpu_type": "L4",
+				"account_slot": "slot2",
+				"status": "active",
+				"created_at_utc": "2026-12-08T01:15:00Z"
+			},
+			{
+				"session_name": "cross-linked-session",
+				"gpu_type": "T4",
+				"account_slot": "default",
+				"status": "active",
+				"created_at_utc": "2026-12-08T02:00:00Z"
+			},
+			{
+				"session_name": "reused-name-session",
+				"endpoint_id": "m-s-new-ep",
+				"gpu_type": "L4",
+				"account_slot": "default",
+				"status": "active",
+				"created_at_utc": "2026-12-08T05:00:00Z"
+			}
+		]
+	}`, 0o600)
+
+	now := time.Date(2026, 12, 8, 6, 0, 0, 0, time.UTC)
+	cfg := Config{
+		DefaultColabDir: colabDir,
+		AccountsDir:     accountsDir,
+		LedgerPath:      ledgerPath,
+		MetaCachePath:   filepath.Join(tmp, "cache.json"),
+		Clock:           func() time.Time { return now },
+	}
+
+	snap := DiscoverLocal(cfg, nil)
+
+	var driftSessions []string
+	for _, a := range snap.Alerts {
+		if a.Code == "ledger_drift" {
+			driftSessions = append(driftSessions, a.SessionName)
+		}
+	}
+	if len(driftSessions) != 2 {
+		t.Fatalf("expected exactly 2 real ledger_drift alerts (genuinely-active-ghost + distinct endpoint reused-name-session), got %v (all alerts: %+v)", driftSessions, snap.Alerts)
+	}
+	wantDrift := map[string]bool{
+		"genuinely-active-ghost": true,
+		"reused-name-session":    true,
+	}
+	for _, sn := range driftSessions {
+		if !wantDrift[sn] {
+			t.Fatalf("unexpected false-positive ledger_drift for %q (got %v)", sn, driftSessions)
+		}
+	}
+}
+
+func TestLedgerStoppedSessionsOnlyZeroAlerts(t *testing.T) {
+	tmp := t.TempDir()
+	colabDir := filepath.Join(tmp, "colab-cli")
+	accountsDir := filepath.Join(tmp, "accounts")
+	ledgerPath := filepath.Join(tmp, "ledger.json")
+
+	mustMkdir(t, colabDir, 0o700)
+	mustMkdir(t, accountsDir, 0o700)
+	mustWriteFile(t, filepath.Join(colabDir, "sessions.json"), `{}`, 0o600)
+
+	mustWriteFile(t, ledgerPath, `{
+		"sessions": [
+			{
+				"session_name": "old-t4",
+				"endpoint_id": "m-s-old-t4",
+				"gpu_type": "T4",
+				"account_slot": "default",
+				"status": "stopped",
+				"stopped_at_utc": "2026-12-06T11:06:50Z",
+				"created_at_utc": "2026-12-06T09:53:59Z"
+			}
+		],
+		"instances": [
+			{
+				"session_name": "old-t4",
+				"endpoint_id": "m-s-old-t4",
+				"gpu_type": "T4",
+				"account_slot": "default",
+				"status": "active",
+				"created_at_utc": "2026-12-06T09:53:59Z"
+			}
+		]
+	}`, 0o600)
+
+	cfg := Config{
+		DefaultColabDir: colabDir,
+		AccountsDir:     accountsDir,
+		LedgerPath:      ledgerPath,
+		MetaCachePath:   filepath.Join(tmp, "cache.json"),
+		Clock:           func() time.Time { return time.Date(2026, 12, 8, 6, 0, 0, 0, time.UTC) },
+	}
+	snap := DiscoverLocal(cfg, nil)
+	if len(snap.Alerts) != 0 {
+		t.Fatalf("expected 0 alerts when stopped session suppresses stale active instance, got %+v", snap.Alerts)
+	}
+	if len(snap.Slots[0].GPUs) != 0 {
+		t.Fatalf("expected 0 ghost GPUs, got %+v", snap.Slots[0].GPUs)
+	}
+}
+
 func mustMkdir(t *testing.T, dir string, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(dir, perm); err != nil {

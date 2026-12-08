@@ -303,6 +303,7 @@ Inspect local Google Colab CLI credentials (`~/.config/colab-cli/` and `~/.confi
 agy-swap colab
 agy-swap colab status --slot slot2 --json
 agy-swap colab --verbose   # or -v for endpoint, project/lease, and last activity details
+agy-swap colab --width 145 # override render width (60..240; auto-detects terminal width, or COLUMNS/104 fallback)
 
 # Run read-only live probes (whoami, sessions, usage) with ephemeral config isolation
 agy-swap colab --live

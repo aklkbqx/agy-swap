@@ -348,10 +348,11 @@ func TestRenderFullWidthsAndZeroDebugNoise(t *testing.T) {
 		}
 	}
 
-	// Default width when <= 0 is 104, clamping below 60 and above 108.
+	// Default width when <= 0 is 104, clamping below 60 and above 240.
 	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 0), 104)
 	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 40), 60)
-	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 180), 108)
+	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 180), 180)
+	assertMinimalistLayoutAligned(t, RenderFull(snap, false, 300), 240)
 }
 
 func TestRenderFullBadgesEmptyOfflineAndLedgerDriftAlerts(t *testing.T) {
@@ -1478,5 +1479,230 @@ func TestRunWatchLivePassiveNoOscillation(t *testing.T) {
 	}
 	if detectedCount != 0 || clearedCount != 1 {
 		t.Fatalf("expected 0 detected and 1 real cleared event, got detected=%d cleared=%d\n%s", detectedCount, clearedCount, out.String())
+	}
+}
+
+func TestRenderFullAdaptiveWidthsAndRightAlignedInfo(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("AGY_SWAP_ANSI_16", "")
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+
+	snap := Snapshot{
+		SchemaVersion:  SchemaVersion,
+		GeneratedAtUTC: now.UTC().Format(time.RFC3339),
+		LiveProbed:     true,
+		Slots: []SlotInfo{
+			{
+				Slot:       "default",
+				AuthStatus: "ready",
+				Email:      "one@example.com",
+				Account:    &AccountRef{Email: "one@example.com", Active: true, Tier: "Google AI Pro"},
+				Usage:      UsageInfo{BalanceUnits: float64Ptr(880.2), UsageRatePerHr: float64Ptr(9.7)},
+				GPUs: []GPURental{
+					{
+						Slot:        "default",
+						SessionName: "orcasim-very-long-adaptive-session-name-123456",
+						GPUType:     "A100",
+						Variant:     "GPU",
+						Source:      "both",
+						Load: GPULoadInfo{
+							Status:        "busy",
+							GPUUtilPct:    float64Ptr(80),
+							VRAMUsedMiB:   float64Ptr(20480),
+							VRAMTotalMiB:  float64Ptr(40960),
+							ObservedAtUTC: now.Add(-23 * time.Second).UTC().Format(time.RFC3339),
+						},
+					},
+				},
+			},
+		},
+		Alerts: []AlertItem{
+			{
+				Level:   "warn",
+				Code:    "foreign_gpu",
+				Slot:    "default",
+				Message: "Long diagnostic warning message that wraps onto multiple lines cleanly with preserved ANSI styling across every single wrapped line",
+			},
+		},
+	}
+	snap.Summary = snap.ComputeSummary()
+
+	cases := []struct {
+		width      int
+		wantBarW   int
+		singleLine bool
+		minSess    int
+		maxSess    int
+	}{
+		{width: 72, wantBarW: 8, singleLine: false},
+		{width: 104, wantBarW: 10, singleLine: true, minSess: 18, maxSess: 26},
+		{width: 145, wantBarW: 14, singleLine: true, minSess: 27, maxSess: 36},
+		{width: 180, wantBarW: 18, singleLine: true, minSess: 37, maxSess: 48},
+	}
+
+	for _, tc := range cases {
+		for _, color := range []bool{false, true} {
+			out := RenderFull(snap, color, tc.width)
+			assertMinimalistLayoutAligned(t, out, tc.width)
+
+			plain := stripANSI(out)
+			lines := strings.Split(strings.TrimSuffix(plain, "\n"), "\n")
+
+			// Exact hairline width.
+			wantRule := strings.Repeat("─", tc.width)
+			foundRule := false
+			var hdrLine, slotLine, gpuLine string
+			for _, ln := range lines {
+				if ln == wantRule {
+					foundRule = true
+				}
+				if strings.Contains(ln, "SLOT / GPU") {
+					hdrLine = ln
+				}
+				if strings.Contains(ln, "default  ●") {
+					slotLine = ln
+				}
+				if strings.Contains(ln, "└─ A100") {
+					gpuLine = ln
+				}
+			}
+			if !foundRule {
+				t.Fatalf("width=%d color=%v missing exact hairline rule", tc.width, color)
+			}
+			if hdrLine == "" || slotLine == "" || gpuLine == "" {
+				t.Fatalf("width=%d color=%v missing header/slot/gpu line:\n%s", tc.width, color, plain)
+			}
+
+			// Verify 80% bar has exact barW cells.
+			steps := int(math.Round(0.8 * float64(tc.wantBarW*2)))
+			filledCells := steps / 2
+			halfCells := steps % 2
+			emptyCells := tc.wantBarW - filledCells - halfCells
+			trackChar := "─"
+			if color {
+				trackChar = "━"
+			}
+			halfChar := ""
+			if halfCells > 0 {
+				halfChar = "╸"
+			}
+			wantGPUBar := strings.Repeat("━", filledCells) + halfChar + strings.Repeat(trackChar, emptyCells) + "  80%"
+			if !strings.Contains(plain, wantGPUBar) {
+				t.Errorf("width=%d color=%v missing %d-cell bar %q in:\n%s", tc.width, color, tc.wantBarW, wantGPUBar, plain)
+			}
+
+			if tc.singleLine {
+				// Both INFO header and GPU infoCell ("23s") must be flush to right edge tc.width, aligned under "-9.7/h".
+				if displayWidth(hdrLine) != tc.width || !strings.HasSuffix(hdrLine, "INFO") {
+					t.Errorf("width=%d color=%v INFO header not flush right (w=%d): %q", tc.width, color, displayWidth(hdrLine), hdrLine)
+				}
+				if displayWidth(slotLine) != tc.width || !strings.HasSuffix(slotLine, "-9.7/h") {
+					t.Errorf("width=%d color=%v slot CU/burn not flush right (w=%d): %q", tc.width, color, displayWidth(slotLine), slotLine)
+				}
+				if displayWidth(gpuLine) != tc.width || !strings.HasSuffix(gpuLine, "23s") {
+					t.Errorf("width=%d color=%v GPU infoCell not flush right (w=%d): %q", tc.width, color, displayWidth(gpuLine), gpuLine)
+				}
+				// Verify session column expanded into [minSess, maxSess].
+				_, afterBadge, ok := strings.Cut(gpuLine, "└─ A100       ")
+				if !ok {
+					t.Fatalf("width=%d unexpected badge spacing in %q", tc.width, gpuLine)
+				}
+				beforeBar, _, ok := strings.Cut(afterBadge, wantGPUBar)
+				if !ok {
+					t.Fatalf("width=%d missing bar in %q", tc.width, gpuLine)
+				}
+				gutter := 3
+				if tc.width >= 130 {
+					gutter = 4
+				}
+				gotSessW := displayWidth(beforeBar) - gutter
+				if gotSessW < tc.minSess || gotSessW > tc.maxSess {
+					t.Errorf("width=%d sessColW=%d outside [%d,%d] in %q", tc.width, gotSessW, tc.minSess, tc.maxSess, gpuLine)
+				}
+			}
+
+			// Verify every colored wrapped line resets ANSI cleanly at end of line.
+			if color {
+				for idx, rawLn := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+					if strings.Contains(rawLn, "\x1b[") && !strings.HasSuffix(rawLn, ansiReset) {
+						t.Errorf("width=%d line %d has unclosed ANSI escape: %q", tc.width, idx+1, rawLn)
+					}
+				}
+			}
+		}
+	}
+
+	// RenderDoctor wrapped lines also close ANSI escapes on every wrapped line.
+	docOut := RenderDoctor(DoctorReport{
+		Healthy:  false,
+		Warnings: 1,
+		Checks: []DoctorCheck{
+			{
+				Name:    "permissions",
+				Status:  "warn",
+				Message: "Long doctor check message that wraps cleanly onto multiple lines with closed ANSI colors",
+			},
+		},
+		Snapshot: Snapshot{Summary: Summary{TotalSlots: 1, ReadySlots: 1}},
+	}, true, 64)
+	assertMinimalistLayoutAligned(t, docOut, 64)
+	for idx, rawLn := range strings.Split(strings.TrimSuffix(docOut, "\n"), "\n") {
+		if strings.Contains(rawLn, "\x1b[") && !strings.HasSuffix(rawLn, ansiReset) {
+			t.Errorf("doctor line %d has unclosed ANSI escape: %q", idx+1, rawLn)
+		}
+	}
+}
+
+func TestRunWatchDynamicWidthResize(t *testing.T) {
+	now := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	var tick atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWatch(ctx, WatchOptions{
+			Interval: 10 * time.Millisecond,
+			Out:      &out,
+			WidthFn: func() int {
+				if tick.Load() <= 1 {
+					return 104
+				}
+				return 145
+			},
+			SnapshotFn: func(ctx context.Context, live bool) Snapshot {
+				n := tick.Add(1)
+				if n >= 3 {
+					cancel()
+				}
+				return Snapshot{
+					SchemaVersion:  SchemaVersion,
+					GeneratedAtUTC: now.Add(time.Duration(n) * time.Second).UTC().Format(time.RFC3339),
+					Slots: []SlotInfo{
+						{Slot: "default", AuthStatus: "ready"},
+					},
+					Summary: Summary{TotalSlots: 1, ReadySlots: 1},
+				}
+			},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWatch returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatalf("RunWatch timed out")
+	}
+
+	rendered := out.String()
+	if !strings.Contains(rendered, strings.Repeat("─", 104)) {
+		t.Errorf("expected initial 104-col hairline in watch output:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, strings.Repeat("─", 145)) {
+		t.Errorf("expected resized 145-col hairline in watch output:\n%s", rendered)
 	}
 }
