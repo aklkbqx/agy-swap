@@ -50,15 +50,15 @@ const tuiHeaderAirMinHeight = 32
 // tuiPlanChromeRows matches the standard 8-row chrome budget for layout plan sizing.
 const tuiPlanChromeRows = 8
 
-// tuiMastheadRows is the number of rows the masthead + its bottom hairline use.
+// tuiMastheadRows is the number of rows the masthead and its half-row transition use.
 func tuiMastheadRows(frameWidth, frameHeight int) int {
 	if frameWidth < 48 || frameHeight < 16 {
-		return 2 // 1 compact content row + 1 hairline
+		return 1 // 1 compact content row
 	}
 	if frameHeight >= tuiHeaderAirMinHeight {
-		return 4 // 1 top pad + 2 masthead rows + 1 hairline
+		return 4 // 1 top pad + 2 masthead rows + 1 half-row spacer
 	}
-	return 3 // 2 masthead rows + 1 hairline
+	return 3 // 2 masthead rows + 1 half-row spacer
 }
 
 // tuiFooterTotalRows is the number of rows the footer rule + status + keycaps use.

@@ -108,18 +108,81 @@ func bestSharedPoolRemainingPctAt(account Account, family string, now time.Time)
 		}
 		return best.fraction * 100, true
 	}
-	var tightest *quotaGroupHealth
-	for i := range groups {
-		g := &groups[i]
-		if !poolInFamily(account, g.id, family) {
+	return tightestPoolRemainingPctAt(account, family, now, false)
+}
+
+func isLimitingWindowResetPassed(st effectivePoolState, now time.Time) bool {
+	if st.ReboundedToWeekly {
+		return false
+	}
+	switch st.LimitingWindow {
+	case "5h":
+		return st.FiveHourResetPassed
+	case "weekly":
+		return st.WeeklyResetPassed
+	default:
+		return !now.IsZero() && !st.Limiting.resetAt.IsZero() && !now.Before(st.Limiting.resetAt.Add(quotaResetReboundSlack))
+	}
+}
+
+func tightestPoolRemainingPctAt(account Account, family string, now time.Time, skipExpiredReset bool) (float64, bool) {
+	var tightest float64
+	found := false
+	for _, st := range effectivePoolResetStates(account, now) {
+		if !poolInFamily(account, st.ID, family) {
 			continue
 		}
-		if tightest == nil || g.fraction < tightest.fraction {
-			tightest = g
+		if skipExpiredReset && isPoolFractionUsedUp(st.Limiting.fraction) && isLimitingWindowResetPassed(st, now) {
+			continue
+		}
+		pct := st.Limiting.fraction * 100
+		if !found || pct < tightest {
+			tightest = pct
+			found = true
 		}
 	}
-	if tightest == nil {
+	return tightest, found
+}
+
+// snapshotFamilyRemainingPctAt returns the snapshot-only tightest remaining
+// percentage for family without letting active auto_429/log cooldowns or
+// expired limiting-window resets mask healthy quota.
+func snapshotFamilyRemainingPctAt(account Account, family string, now time.Time) (float64, bool) {
+	family = strings.ToLower(strings.TrimSpace(family))
+	if account == nil || family == "" {
 		return 0, false
 	}
-	return tightest.fraction * 100, true
+	snap := getMap(account["quota_snapshot"])
+	if snap == nil {
+		return 0, false
+	}
+	snapAcc := Account{
+		"email":          normalizeEmail(getString(account, "email")),
+		"quota_snapshot": snap,
+	}
+	return tightestPoolRemainingPctAt(snapAcc, family, now, true)
+}
+
+// bestUsableSharedPoolRemainingPctAt returns the highest remaining percentage
+// across shared pools that are not currently in cooldown.
+func bestUsableSharedPoolRemainingPctAt(account Account, now time.Time) (float64, bool) {
+	groups := quotaGroupHealthsAt(account, now)
+	var best float64
+	found := false
+	for _, g := range groups {
+		if !poolInFamily(account, g.id, "") {
+			continue
+		}
+		if !now.IsZero() {
+			if wait, hasWait := accountCooldown(account, now, g.id); hasWait && wait > 0 {
+				continue
+			}
+		}
+		pct := g.fraction * 100
+		if !found || pct > best {
+			best = pct
+			found = true
+		}
+	}
+	return best, found
 }

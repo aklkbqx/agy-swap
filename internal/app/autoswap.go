@@ -172,7 +172,8 @@ func accountTierRank(account Account) int {
 }
 
 func accountIsFreeTier(account Account) bool {
-	return resolveAccountTier(account).Class == tierClassFree
+	info := resolveAccountTier(account)
+	return info.Class == tierClassFree || (!info.Paid && info.Trial)
 }
 
 func (a *Application) loadAutoSwapState() AutoSwapState {
@@ -858,15 +859,16 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 	if snap == nil {
 		return false
 	}
-	if observedAt, err := parseUTC(getString(snap, "observed_at")); err == nil && observedAt.After(since) && !observedAt.After(now.Add(5*time.Second)) {
-		return true
-	}
+	family = strings.ToLower(strings.TrimSpace(family))
 	for _, rawGroup := range getSlice(snap["groups"]) {
 		group := getMap(rawGroup)
 		if group == nil {
 			continue
 		}
-		// Check buckets regardless of whether the group id matches the family name directly.
+		groupID := getString(group, "id")
+		if family != "" && !poolInFamily(acc, groupID, family) {
+			continue
+		}
 		for _, rawBucket := range getSlice(group["buckets"]) {
 			bucket := getMap(rawBucket)
 			if bucket == nil {

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -637,5 +638,120 @@ func TestAutoSwapContinuousLauncherWrapperAndMarker(t *testing.T) {
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
 		t.Fatalf("expected .auto-swap-enabled marker removed after disabling, err=%v", err)
+	}
+}
+
+func TestAgyLauncherWrapperClearsStaleSupervisedEnvAndHandlesUsage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper test")
+	}
+	dir := t.TempDir()
+	realLog := filepath.Join(dir, "real.log")
+	swapLog := filepath.Join(dir, "swap.log")
+	realBin := filepath.Join(dir, "agy.real")
+	swapBin := filepath.Join(dir, "agy-swap")
+	reloadMarker := filepath.Join(dir, "reload-marker")
+	autoMarker := filepath.Join(dir, ".auto-swap-enabled")
+
+	realScript := "#!/bin/sh\necho \"REAL:$*:SUP=${AGY_SWAP_SUPERVISED:-}:SKIP=${AGY_SWAP_SKIP_SYNC:-}:SPID=${AGY_SWAP_SUPERVISOR_PID:-}\" >> \"" + realLog + "\"\nexit 0\n"
+	swapScript := "#!/bin/sh\necho \"SWAP:$*:SUP=${AGY_SWAP_SUPERVISED:-}:SKIP=${AGY_SWAP_SKIP_SYNC:-}:SPID=${AGY_SWAP_SUPERVISOR_PID:-}\" >> \"" + swapLog + "\"\nexit 0\n"
+	if err := os.WriteFile(realBin, []byte(realScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(swapBin, []byte(swapScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(autoMarker, []byte("1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapperPath := filepath.Join(dir, "agy")
+	script := buildAgyLauncherScriptForPathsWithAutoSwap(realBin, swapBin, reloadMarker, autoMarker, true)
+	if err := os.WriteFile(wrapperPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dead leaked AGY_SWAP_SUPERVISOR_PID + AGY_SWAP_SUPERVISED=1 + AGY_SWAP_SKIP_SYNC=1 must unset leaked vars and delegate to agy-swap run --auto-swap.
+	cmdDead := exec.Command(wrapperPath, "-c")
+	cmdDead.Env = []string{
+		"HOME=" + dir,
+		"PATH=/usr/bin:/bin",
+		"AGY_SWAP_SUPERVISED=1",
+		"AGY_SWAP_SKIP_SYNC=1",
+		"AGY_SWAP_SUPERVISOR_PID=99999999",
+	}
+	if out, err := cmdDead.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper with dead supervisor PID failed: %v\n%s", err, out)
+	}
+	swapOut, _ := os.ReadFile(swapLog)
+	if !strings.Contains(string(swapOut), "SWAP:run --auto-swap -- --dangerously-skip-permissions -c:SUP=:SKIP=:SPID=") {
+		t.Fatalf("expected dead leaked supervisor env to clear and delegate to agy-swap, got swap=%q", string(swapOut))
+	}
+
+	// 2. Live NON-ancestor process PID in AGY_SWAP_SUPERVISOR_PID must also clear leaked vars and delegate to agy-swap.
+	_ = os.Remove(swapLog)
+	_ = os.Remove(realLog)
+	sleepCmd := exec.Command("sleep", "10")
+	if err := sleepCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if sleepCmd.Process != nil {
+			_ = sleepCmd.Process.Kill()
+		}
+		_ = sleepCmd.Wait()
+	})
+	cmdNonAnc := exec.Command(wrapperPath, "-c")
+	cmdNonAnc.Env = []string{
+		"HOME=" + dir,
+		"PATH=/usr/bin:/bin",
+		"AGY_SWAP_SUPERVISED=1",
+		"AGY_SWAP_SKIP_SYNC=1",
+		"AGY_SWAP_SUPERVISOR_PID=" + strconv.Itoa(sleepCmd.Process.Pid),
+	}
+	if out, err := cmdNonAnc.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper with non-ancestor supervisor PID failed: %v\n%s", err, out)
+	}
+	swapOut, _ = os.ReadFile(swapLog)
+	if !strings.Contains(string(swapOut), "SWAP:run --auto-swap -- --dangerously-skip-permissions -c:SUP=:SKIP=:SPID=") {
+		t.Fatalf("expected non-ancestor supervisor PID to clear leaked env and delegate, got swap=%q", string(swapOut))
+	}
+
+	// 3. Genuine live ancestor PID (this test process) must bypass wrapper delegation to real binary and preserve AGY_SWAP_SUPERVISED=1.
+	_ = os.Remove(swapLog)
+	_ = os.Remove(realLog)
+	cmdAnc := exec.Command(wrapperPath, "-c")
+	cmdAnc.Env = []string{
+		"HOME=" + dir,
+		"PATH=/usr/bin:/bin",
+		"AGY_SWAP_SUPERVISED=1",
+		"AGY_SWAP_SKIP_SYNC=1",
+		"AGY_SWAP_SUPERVISOR_PID=" + strconv.Itoa(os.Getpid()),
+	}
+	if out, err := cmdAnc.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper with valid ancestor PID failed: %v\n%s", err, out)
+	}
+	if swapBytes, _ := os.ReadFile(swapLog); len(swapBytes) > 0 {
+		t.Fatalf("expected live ancestor supervisor PID to bypass agy-swap run, got swap=%q", string(swapBytes))
+	}
+	realOut, _ := os.ReadFile(realLog)
+	if !strings.Contains(string(realOut), "REAL:--dangerously-skip-permissions -c:SUP=1:SKIP=1:SPID="+strconv.Itoa(os.Getpid())) {
+		t.Fatalf("expected live ancestor PID to preserve supervised env into real binary, got real=%q", string(realOut))
+	}
+
+	// 4. `agy usage` must be recognized as a subcommand (runs real binary directly, never wraps in agy-swap run).
+	_ = os.Remove(swapLog)
+	_ = os.Remove(realLog)
+	cmdUsage := exec.Command(wrapperPath, "usage")
+	cmdUsage.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "AGY_SWAP_SKIP_SYNC=1"}
+	if out, err := cmdUsage.CombinedOutput(); err != nil {
+		t.Fatalf("wrapper usage failed: %v\n%s", err, out)
+	}
+	if swapBytes, _ := os.ReadFile(swapLog); len(swapBytes) > 0 {
+		t.Fatalf("agy usage must not delegate to agy-swap run, got swap=%q", string(swapBytes))
+	}
+	realOut, _ = os.ReadFile(realLog)
+	if !strings.Contains(string(realOut), "REAL:usage:") {
+		t.Fatalf("expected agy usage to run real binary, got real=%q", string(realOut))
 	}
 }

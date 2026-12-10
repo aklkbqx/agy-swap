@@ -25,7 +25,7 @@ type QuotaService struct {
 	diagnostics io.Writer
 	// now is the clock, for tests.
 	now func() time.Time
-	// maxConcurrency caps simultaneous account refreshes (default 2, clamped 1..4).
+	// maxConcurrency caps simultaneous account refreshes (default 4, clamped 1..8).
 	maxConcurrency int
 	// projectMemoTTL bounds disk and memory reuse of loadCodeAssist project/tier.
 	projectMemoTTL time.Duration
@@ -64,6 +64,7 @@ type quotaProject struct {
 	tier       map[string]any
 	tierSource string
 	tierPaid   bool
+	tierTrial  bool
 	at         time.Time
 }
 
@@ -84,10 +85,10 @@ func NewQuotaService(httpService *HTTPService, store *Store) *QuotaService {
 		http:           httpService,
 		store:          store,
 		pollInterval:   500 * time.Millisecond,
-		maxConcurrency: 2,
+		maxConcurrency: 4,
 		projectMemoTTL: quotaProjectMemo,
-		jitterMin:      200 * time.Millisecond,
-		jitterMax:      500 * time.Millisecond,
+		jitterMin:      50 * time.Millisecond,
+		jitterMax:      150 * time.Millisecond,
 	}
 }
 
@@ -191,7 +192,7 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 		return quotaProject{}, false, fmt.Errorf("Google returned no Code Assist project") //nolint:staticcheck // "Google" is a proper noun
 	}
 	tier, source, paid := resolveCodeAssistTier(info, onboardedTier)
-	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid}, false, nil
+	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid, tierTrial: tierMapIsTrial(tier)}, false, nil
 }
 
 func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, err error) {
@@ -350,7 +351,11 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 	if !remembered {
 		q.rememberProject(account, email, memo)
 	}
-	tierName := firstString(tierNames[tierID], cleanText(firstString(memo.tier["name"], tierID)))
+	rawName := cleanText(getString(memo.tier, "name"))
+	tierName := firstNonEmptyText(rawName, tierNames[tierID], tierID)
+	if memo.tierTrial && !tierTextLooksTrial(tierName) {
+		tierName += " · Trial"
+	}
 	groups, notes := quotaGroupsFromSummaryAt(summary, now)
 	groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
 	groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
@@ -362,6 +367,9 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 	}
 	shiftQuotaResets(groups, -q.http.clockSkew())
 	tierSnap := map[string]any{"id": tierID, "name": tierName, "paid": memo.tierPaid, "source": memo.tierSource}
+	if memo.tierTrial {
+		tierSnap["trial"] = true
+	}
 	rawSnapshot := map[string]any{"observed_at": isoTime(now), "tier": tierSnap, "groups": groups}
 	if catalog := q.modelCatalog(account, forceModels, loadModels); catalog != nil {
 		rawSnapshot["models"] = catalog
@@ -852,6 +860,52 @@ func (q *QuotaService) RefreshEmailsForceModels(ctx context.Context, accounts *A
 	return q.refreshWhereWithOptions(ctx, accounts, true, nil, func(email string) bool { return want[email] }, false, true)
 }
 
+// RefreshSmart refreshes accounts missing, stale beyond freshWindow, or past a
+// reset boundary, bypassing artificial worker pacing while still honoring
+// eligibility, reauth_required, and BackoffUntil cooldowns.
+func (q *QuotaService) RefreshSmart(ctx context.Context, accounts *Accounts, freshWindow time.Duration, progress quotaProgress) map[string]string {
+	return q.refreshWhereFullWindow(ctx, accounts, false, progress, func(string) bool { return true }, false, false, false, freshWindow, false)
+}
+
+// RefreshActiveFromLocalHub updates the active account strictly from a matching
+// local `agy --hub` process (<20ms, 0 Google Cloud calls) and returns the
+// refreshed account copy on success.
+func (q *QuotaService) RefreshActiveFromLocalHub(ctx context.Context, accounts *Accounts, email string) (Account, bool) {
+	if q == nil || q.demo || accounts == nil || strings.TrimSpace(q.localHubHome) == "" {
+		return nil, false
+	}
+	target := normalizeEmail(email)
+	if target == "" {
+		return nil, false
+	}
+	canonicalEmail := ""
+	var original Account
+	for _, em := range accounts.Order {
+		if strings.EqualFold(em, target) {
+			canonicalEmail = em
+			original = accounts.ByEmail[em]
+			break
+		}
+	}
+	if canonicalEmail == "" || original == nil {
+		return nil, false
+	}
+	snap, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, canonicalEmail, canonicalEmail)
+	if !ok || snap == nil {
+		return nil, false
+	}
+	work := copyAccount(original)
+	full := withStoredModelCatalog(snap, work)
+	q.noteRead(canonicalEmail, nil)
+	delete(work, "backoff_until")
+	now := q.clock().UTC()
+	if q.store != nil && ctx.Err() == nil {
+		q.flushSingleHotEntry(canonicalEmail, work, full, false, time.Time{}, true, false)
+	}
+	q.applyQuotaRefreshResult(accounts, quotaRefreshItem{email: canonicalEmail, account: work}, full, nil, now, false)
+	return copyAccount(accounts.ByEmail[canonicalEmail]), true
+}
+
 // RefreshEmailsWithProgress reads the quota of these accounts now and reports
 // each account to progress as soon as its HTTP exchange finishes.
 func (q *QuotaService) RefreshEmailsWithProgress(ctx context.Context, accounts *Accounts, emails []string, progress quotaProgress) map[string]string {
@@ -913,7 +967,7 @@ func (q *QuotaService) sleepWorkerStagger(ctx context.Context, slot int) {
 	if !q.forceJitter && q.http != nil && isLoopbackEndpoint(q.http.cloudAPI) {
 		return
 	}
-	delay := time.Duration(slot) * (150*time.Millisecond + time.Duration(rand.Int64N(int64(200*time.Millisecond))))
+	delay := time.Duration(slot) * (40*time.Millisecond + time.Duration(rand.Int64N(int64(40*time.Millisecond))))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -936,6 +990,10 @@ type quotaRefreshResult struct {
 }
 
 func (q *QuotaService) selectQuotaRefreshItems(accounts *Accounts, now time.Time, force, allowOnboard bool, progress quotaProgress, pick func(string) bool) ([]quotaRefreshItem, int) {
+	return q.selectQuotaRefreshItemsWindow(accounts, now, force, allowOnboard, 0, progress, pick)
+}
+
+func (q *QuotaService) selectQuotaRefreshItemsWindow(accounts *Accounts, now time.Time, force, allowOnboard bool, freshWindow time.Duration, progress quotaProgress, pick func(string) bool) ([]quotaRefreshItem, int) {
 	var fetch []quotaRefreshItem
 	done := 0
 	for _, email := range accounts.Order {
@@ -969,7 +1027,11 @@ func (q *QuotaService) selectQuotaRefreshItems(accounts *Accounts, now time.Time
 				}
 				continue
 			}
-			if age, ok := quotaAge(account, now); ok && age < quotaCache-quotaDueSlack {
+			minAge := quotaCache - quotaDueSlack
+			if freshWindow > 0 {
+				minAge = freshWindow
+			}
+			if age, ok := quotaAge(account, now); ok && age < minAge && (freshWindow <= 0 || !accountHasUnverifiedPassedReset(account, now)) {
 				done++
 				if progress != nil {
 					progress(done, accounts.Len(), copyAccount(account), "cached")
@@ -992,7 +1054,7 @@ func (q *QuotaService) selectQuotaRefreshItems(accounts *Accounts, now time.Time
 	return fetch, done
 }
 
-func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRefreshItem, allowOnboard, forceModels bool) <-chan quotaRefreshResult {
+func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRefreshItem, allowOnboard, forceModels, pace bool) <-chan quotaRefreshResult {
 	workers := minInt(q.getConcurrency(), len(fetch))
 	jobs := make(chan quotaRefreshItem)
 	results := make(chan quotaRefreshResult, len(fetch))
@@ -1001,7 +1063,7 @@ func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRe
 		wg.Add(1)
 		go func(workerSlot int) {
 			defer wg.Done()
-			if workerSlot > 0 {
+			if pace && workerSlot > 0 {
 				q.sleepWorkerStagger(ctx, workerSlot)
 			}
 			lastWasCloud := false
@@ -1009,7 +1071,7 @@ func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRe
 				if ctx.Err() != nil {
 					continue
 				}
-				if lastWasCloud {
+				if pace && lastWasCloud {
 					q.sleepInterAccountJitter(ctx)
 					if ctx.Err() != nil {
 						continue
@@ -1037,16 +1099,20 @@ func (q *QuotaService) refreshWhereWithOptions(ctx context.Context, accounts *Ac
 }
 
 func (q *QuotaService) refreshWhereFull(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard, allowSuspended, forceModels bool) map[string]string {
+	return q.refreshWhereFullWindow(ctx, accounts, force, progress, pick, allowOnboard, allowSuspended, forceModels, 0, !force)
+}
+
+func (q *QuotaService) refreshWhereFullWindow(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard, allowSuspended, forceModels bool, freshWindow time.Duration, pace bool) map[string]string {
 	if q == nil || q.demo {
 		return nil
 	}
 	now := q.clock().UTC()
-	fetch, done := q.selectQuotaRefreshItems(accounts, now, force, allowSuspended, progress, pick)
+	fetch, done := q.selectQuotaRefreshItemsWindow(accounts, now, force, allowSuspended, freshWindow, progress, pick)
 	errorsByEmail := make(map[string]string)
 	if len(fetch) == 0 {
 		return errorsByEmail
 	}
-	results := q.runQuotaFetchWorkers(ctx, fetch, allowOnboard, forceModels)
+	results := q.runQuotaFetchWorkers(ctx, fetch, allowOnboard, forceModels, pace)
 	patches := make(map[string]quotaRefreshPatch, len(fetch))
 	changed := false
 	for res := range results {

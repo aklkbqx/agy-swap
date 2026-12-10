@@ -14,11 +14,13 @@ import (
 // balanced and live modes opt into periodic polling.
 
 const (
-	quotaActiveEvery   = 20 * time.Second
-	quotaOtherEvery    = 2 * time.Minute
-	quotaSafeActiveCap = 2 * time.Minute
-	quotaBalancedAct   = 60 * time.Second
-	quotaBalancedOther = 10 * time.Minute
+	quotaActiveEvery         = 20 * time.Second
+	quotaOtherEvery          = 2 * time.Minute
+	quotaSafeActiveCap       = 2 * time.Minute
+	quotaSmartActiveFallback = 2 * time.Minute
+	quotaSmartStaleDefault   = 10 * time.Minute
+	quotaBalancedAct         = 60 * time.Second
+	quotaBalancedOther       = 10 * time.Minute
 	// quotaResetSlack is how long after a reset Google is asked again, so the
 	// answer already shows the fresh pool.
 	quotaResetSlack = 3 * time.Second
@@ -41,8 +43,12 @@ func quotaDueAt(account Account, active bool, tried, backoffUntil time.Time) tim
 }
 
 // quotaDueAtForMode computes the next scheduled quota poll according to
-// settings.Quota.PollMode ("safe", "balanced", or "live").
+// settings.Quota.PollMode ("safe", "smart", "balanced", or "live").
 func quotaDueAtForMode(account Account, active bool, tried, backoffUntil time.Time, mode string) time.Time {
+	return quotaDueAtForModeWithStale(account, active, tried, backoffUntil, mode, quotaSmartStaleDefault)
+}
+
+func quotaDueAtForModeWithStale(account Account, active bool, tried, backoffUntil time.Time, mode string, staleWindow time.Duration) time.Time {
 	if _, ineligible := accountEligibility(account); ineligible {
 		// Never poll VERIFY or SUSPENDED accounts automatically in the background.
 		return time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -53,6 +59,8 @@ func quotaDueAtForMode(account Account, active bool, tried, backoffUntil time.Ti
 	switch mode {
 	case "safe":
 		return quotaDueAtSafeMode(account, active, tried, backoffUntil)
+	case "smart":
+		return quotaDueAtSmartMode(account, active, tried, backoffUntil, staleWindow)
 	case "balanced":
 		every := quotaBalancedOther
 		if active {
@@ -66,6 +74,59 @@ func quotaDueAtForMode(account Account, active bool, tried, backoffUntil time.Ti
 		}
 		return quotaDueAtPeriodicMode(account, every, quotaResetSlack, tried, backoffUntil)
 	}
+}
+
+func quotaDueAtSmartMode(account Account, active bool, tried, backoffUntil time.Time, staleWindow time.Duration) time.Time {
+	if staleWindow <= 0 {
+		staleWindow = quotaSmartStaleDefault
+	}
+	email := getString(account, "email")
+	jitter := safeResetJitter(email)
+	observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
+	var due time.Time
+	if err == nil {
+		if active {
+			due = observed.Add(quotaSmartActiveFallback)
+		} else {
+			due = observed.Add(staleWindow)
+		}
+		if wait, _ := quotaWait(account, observed, ""); wait > 0 {
+			waitDue := observed.Add(wait + jitter)
+			if active || waitDue.Before(due) {
+				due = waitDue
+			}
+		}
+		if reset, ok := nextQuotaReset(account, observed); ok && reset.Add(jitter).Before(due) {
+			due = reset.Add(jitter)
+		}
+	}
+	if !tried.IsZero() && tried.Add(quotaSafeActiveCap).After(due) {
+		due = tried.Add(quotaSafeActiveCap)
+	}
+	if backoffUntil.After(due) {
+		due = backoffUntil
+	}
+	return due
+}
+
+// accountHasUnverifiedPassedReset reports whether a snapshot has an observed
+// reset boundary (wait duration or reset_at) that elapsed on or before now
+// without a subsequent refresh.
+func accountHasUnverifiedPassedReset(account Account, now time.Time) bool {
+	if account == nil || now.IsZero() {
+		return false
+	}
+	observed, err := parseUTC(getString(getMap(account["quota_snapshot"]), "observed_at"))
+	if err != nil {
+		return false
+	}
+	if wait, matched := quotaWait(account, observed, ""); matched && wait > 0 && !observed.Add(wait).After(now) {
+		return true
+	}
+	if reset, ok := nextQuotaReset(account, observed); ok && !reset.After(now) {
+		return true
+	}
+	return false
 }
 
 func quotaDueAtSafeMode(account Account, active bool, tried, backoffUntil time.Time) time.Time {

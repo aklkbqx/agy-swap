@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -689,4 +690,106 @@ func appearInOrder(idx func(string) int, texts ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestTierProTrialDetectionAndCacheSelfHealing(t *testing.T) {
+	now := time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)
+
+	// 1. resolveCodeAssistTier detects trial metadata across field forms and marks paid=false.
+	for _, tc := range []struct {
+		name    string
+		paidMap map[string]any
+	}{
+		{
+			name:    "name with trial badge",
+			paidMap: map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro · Trial"},
+		},
+		{
+			name:    "isTrial bool flag",
+			paidMap: map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro", "isTrial": true},
+		},
+		{
+			name:    "upgradeSubscriptionText mentions trial",
+			paidMap: map[string]any{"id": "g1-pro-tier", "name": "Google AI Pro", "upgradeSubscriptionText": "Upgrade after free trial"},
+		},
+	} {
+		tierMap, source, paid := resolveCodeAssistTier(map[string]any{"paidTier": tc.paidMap}, nil)
+		if source != "paid" || paid || tierMap == nil {
+			t.Fatalf("%s: resolveCodeAssistTier = (tier=%v source=%q paid=%v), want source=paid paid=false", tc.name, tierMap, source, paid)
+		}
+	}
+
+	// 2. Stored Pro Trial account with stale paid:true is self-healed by resolveAccountTier & grouping.
+	trialAcc := Account{
+		"email": "tase05@example.invalid",
+		"name":  "Tase 05",
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(now),
+			"tier": map[string]any{
+				"id":     "g1-pro-tier",
+				"name":   "Google AI Pro · Trial",
+				"source": "paid",
+				"paid":   true,
+			},
+			"groups": []any{
+				poolGroup("gemini", "Gemini", poolBucket("5h", 1.0, 5*time.Hour), poolBucket("weekly", 1.0, 6*24*time.Hour)),
+			},
+		},
+	}
+	if info := resolveAccountTier(trialAcc); info.Class != tierClassPro || info.Paid {
+		t.Fatalf("resolveAccountTier(trial) = %+v, want Class=tierClassPro Paid=false", info)
+	}
+	if full := accountTierFullLabel(trialAcc); full != "Google AI Pro · Trial" {
+		t.Fatalf("accountTierFullLabel(trial) = %q, want %q", full, "Google AI Pro · Trial")
+	}
+	grp := accountTierGroupFor(trialAcc)
+	if grp.Key != "pro-trial" || grp.TUILabel != "PRO · TRIAL" || grp.CLILabel != "Google AI Pro (trial)" || grp.Paid {
+		t.Fatalf("accountTierGroupFor(trial) = %+v, want pro-trial / PRO · TRIAL / Google AI Pro (trial) / Paid=false", grp)
+	}
+	if b := accountTierBadgeForWidth(trialAcc, 9); b != "Pro·trial" {
+		t.Fatalf("accountTierBadgeForWidth(trial, 9) = %q, want Pro·trial", b)
+	}
+	if b := accountTierBadgeForWidth(trialAcc, 8); b != "Pro·tr" {
+		t.Fatalf("accountTierBadgeForWidth(trial, 8) = %q, want Pro·tr", b)
+	}
+	if b := accountTierBadgeForWidth(trialAcc, 5); b != "Pro·t" {
+		t.Fatalf("accountTierBadgeForWidth(trial, 5) = %q, want Pro·t", b)
+	}
+	if !accountIsFreeTier(trialAcc) {
+		t.Fatal("accountIsFreeTier(trial) = false, want true so exclude_free_tier filters Pro Trial")
+	}
+
+	// Non-trial unpaid Pro Student remains on pro-unpaid / PRO · NON-PAID / Pro·free.
+	studentAcc := tierSnapshotAccount("student@example.invalid", "Pro Student", "g1-pro-tier", "Google AI Pro", "current", false, true,
+		poolGroup("gemini", "Gemini", poolBucket("weekly", 0.9, 24*time.Hour)))
+	if sGrp := accountTierGroupFor(studentAcc); sGrp.Key != "pro-unpaid" || sGrp.TUILabel != "PRO · NON-PAID" {
+		t.Fatalf("student account group = %+v, want pro-unpaid / PRO · NON-PAID", sGrp)
+	}
+	if b := accountTierBadgeForWidth(studentAcc, 8); b != "Pro·free" {
+		t.Fatalf("student account badge(8) = %q, want Pro·free", b)
+	}
+	if accountIsFreeTier(studentAcc) {
+		t.Fatal("accountIsFreeTier(non-trial Pro Student) = true, want false")
+	}
+
+	// 3. rememberedProject self-heals cloud_project_cache entries with trial tier and stale paid:true.
+	q := NewQuotaService(NewHTTPService(io.Discard), nil)
+	cachedAcc := Account{
+		"email": "tase05@example.invalid",
+		"cloud_project_cache": map[string]any{
+			"project_id":  "proj-trial",
+			"cached_at":   isoTime(now.Add(-time.Minute)),
+			"tier_source": "paid",
+			"paid":        true,
+			"tier": map[string]any{
+				"id":   "g1-pro-tier",
+				"name": "Google AI Pro · Trial",
+			},
+		},
+	}
+	q.now = func() time.Time { return now }
+	memo, ok := q.rememberedProject(cachedAcc, "tase05@example.invalid")
+	if !ok || memo.tierPaid {
+		t.Fatalf("rememberedProject(trial with stale paid:true) = (%+v, ok=%v), want ok=true tierPaid=false", memo, ok)
+	}
 }

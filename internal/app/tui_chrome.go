@@ -52,10 +52,19 @@ func (a *Application) tuiStatusLines(state *tuiState, width int) []string {
 			prefix, color = "⚠ ", p.Yellow
 		}
 		content = color + prefix + cleanText(state.message) + p.Reset
+	case state != nil && state.mode == tuiBrowse && state.hover.kind == hitTab:
+		icon, labelKey, shortcut := tuiViewTabMeta(state.hover.key)
+		content = accent + icon + " " + p.Reset + p.White + p.Bold + tuiT(lang, labelKey) + p.Reset + muted + " [" + shortcut + "] · " + tuiViewHintFor(lang, state.view) + p.Reset
 	case state == nil || state.accounts == nil || state.accounts.Len() == 0:
-		content = p.Yellow + "No accounts yet · press a to add your first account" + p.Reset
+		if state != nil && state.view != tuiViewDashboard {
+			icon, labelKey, _ := tuiViewTabMeta(tuiViewID(state.view))
+			content = accent + icon + " " + p.Reset + p.White + p.Bold + tuiT(lang, labelKey) + p.Reset + muted + " · " + tuiViewHintFor(lang, state.view) + p.Reset
+		} else {
+			content = p.Yellow + tuiT(lang, "empty_status") + p.Reset
+		}
 	case state.view != tuiViewDashboard:
-		content = p.Gray + tuiViewHint(state.view) + p.Reset
+		icon, labelKey, _ := tuiViewTabMeta(tuiViewID(state.view))
+		content = accent + icon + " " + p.Reset + p.White + p.Bold + tuiT(lang, labelKey) + p.Reset + p.Gray + " · " + tuiViewHintFor(lang, state.view) + p.Reset
 	default:
 		total := state.accounts.Len()
 		pos := 1
@@ -68,38 +77,41 @@ func (a *Application) tuiStatusLines(state *tuiState, width int) []string {
 		content = p.Green + "● " + p.Reset + muted + fmt.Sprintf("%d/%d · %s · %s", pos, total, tuiT(lang, "vault_sealed"), tuiT(lang, "status_ready_hi")) + p.Reset
 	}
 
-	motionLabel := "[M] subtle"
+	motionLabel := "[M] " + tuiT(lang, "motion_subtle")
 	if state != nil && !state.motionEnabled {
-		motionLabel = "[M] off"
+		motionLabel = "[M] " + tuiT(lang, "motion_off")
 	}
 	rightMeta := muted + motionLabel + " · " + tuiT(lang, "idle_0fps") + p.Reset
 	if g.contentWidth >= 80 {
-		rightMeta = muted + motionLabel + " · " + tuiT(lang, "idle_0fps") + " · aklkbqx" + p.Reset
+		withCredit := muted + motionLabel + " · " + tuiT(lang, "idle_0fps") + " · aklkbqx" + p.Reset
+		if visibleWidth(content)+3+visibleWidth(withCredit) <= g.contentWidth {
+			rightMeta = withCredit
+		}
 	}
 	if visibleWidth(content)+3+visibleWidth(rightMeta) <= g.contentWidth {
 		content = rowSpread(content, rightMeta, g.contentWidth, p)
 	}
 	return []string{
-		a.tuiRuleRow(g, p.Track),
+		a.bodyRow("", g),
 		a.statRow(content, g),
 	}
 }
 
-// tuiViewHint is the status line of a screen other than the dashboard.
-func tuiViewHint(view tuiView) string {
+// tuiViewHintFor returns the localized status line of a screen other than the dashboard.
+func tuiViewHintFor(lang string, view tuiView) string {
 	switch view {
 	case tuiViewProfiles:
-		return "A profile picks the account for a job · c creates one"
+		return tuiT(lang, "hint_profiles")
 	case tuiViewHistory:
-		return "Switches and refreshes stay on this machine"
+		return tuiT(lang, "hint_history")
 	case tuiViewSettings:
-		return "Policy, notifications and integrations · Enter edits"
+		return tuiT(lang, "hint_settings")
 	case tuiViewDoctor:
-		return "A read-only check of this installation · Enter runs it again"
+		return tuiT(lang, "hint_doctor")
 	case tuiViewBackup:
-		return "Export or import your accounts · x, i and v"
+		return tuiT(lang, "hint_backup")
 	}
-	return "Ready"
+	return tuiT(lang, "hint_ready")
 }
 
 func (a *Application) tuiToastOverlay(base []string, state *tuiState, width, height int) []string {
@@ -199,7 +211,7 @@ func tuiAsForeground(bg string) string {
 
 func isPrimaryHorizonKey(inner string) bool {
 	switch inner {
-	case "^K", "Enter", "↵", "L", "M", "w":
+	case "^K", "Enter", "↵", "L", "M", "w", "a":
 		return true
 	}
 	return false
@@ -235,20 +247,31 @@ func (a *Application) tuiFooterLines(state *tuiState, width int) []string {
 				canVerify = true
 			}
 		}
+		if !canVerify && state.view == tuiViewDoctor {
+			for _, em := range state.accounts.Order {
+				if acc := state.accounts.ByEmail[em]; acc != nil {
+					if ineligible, ok := accountEligibility(acc); ok && ineligible.URL != "" {
+						canVerify = true
+						break
+					}
+				}
+			}
+		}
 	}
 	langLabel := strings.ToUpper(lang)
-	hints := []keyHint{
-		{"[↑↓]", tuiT(lang, "key_move"), 4},
-		{"[Enter]", tuiT(lang, "key_swap"), 5},
-		{"[/]", tuiT(lang, "key_search"), 2},
-		{"[r]", tuiT(lang, "key_sync"), 3},
-		{"[^K]", tuiT(lang, "key_palette"), 4},
-		{"[L]", langLabel, 4},
-		{"[M]", tuiT(lang, "key_motion"), 2},
-		{"[?]", tuiT(lang, "key_help"), 3},
-		{"[q]", tuiT(lang, "key_quit"), 5},
-	}
-	if canVerify {
+	emptyDashboard := state != nil && state.view == tuiViewDashboard && (state.accounts == nil || state.accounts.Len() == 0)
+	var hints []keyHint
+	switch {
+	case emptyDashboard:
+		hints = []keyHint{
+			{"[a]", tuiT(lang, "key_add"), 5},
+			{"[^K]", tuiT(lang, "key_palette"), 4},
+			{"[L]", langLabel, 4},
+			{"[M]", tuiT(lang, "key_motion"), 2},
+			{"[?]", tuiT(lang, "key_help"), 3},
+			{"[q]", tuiT(lang, "key_quit"), 5},
+		}
+	case canVerify:
 		hints = []keyHint{
 			{"[↑↓]", tuiT(lang, "key_move"), 4},
 			{"[Enter]", tuiT(lang, "key_swap"), 5},
@@ -258,21 +281,7 @@ func (a *Application) tuiFooterLines(state *tuiState, width int) []string {
 			{"[?]", tuiT(lang, "key_help"), 2},
 			{"[q]", tuiT(lang, "key_quit"), 5},
 		}
-	}
-	if state != nil && state.view == tuiViewDashboard && g.layout == tuiLayoutWide && g.contentWidth >= 96 {
-		// Fit cleanly with room on wide terminals; include [L] and [M].
-		hints = []keyHint{
-			{"[↑↓]", tuiT(lang, "key_move"), 4},
-			{"[Enter]", tuiT(lang, "key_swap"), 5},
-			{"[/]", tuiT(lang, "key_search"), 2},
-			{"[r]", tuiT(lang, "key_sync"), 3},
-			{"[^K]", tuiT(lang, "key_palette"), 4},
-			{"[L]", langLabel, 4},
-			{"[M]", tuiT(lang, "key_motion"), 2},
-			{"[?]", tuiT(lang, "key_help"), 3},
-			{"[q]", tuiT(lang, "key_quit"), 5},
-		}
-		if canVerify {
+		if state != nil && state.view == tuiViewDashboard && g.layout == tuiLayoutWide && g.contentWidth >= 96 {
 			hints = []keyHint{
 				{"[↑↓]", tuiT(lang, "key_move"), 4},
 				{"[Enter]", tuiT(lang, "key_swap"), 5},
@@ -284,24 +293,36 @@ func (a *Application) tuiFooterLines(state *tuiState, width int) []string {
 				{"[q]", tuiT(lang, "key_quit"), 5},
 			}
 		}
+	default:
+		hints = []keyHint{
+			{"[↑↓]", tuiT(lang, "key_move"), 4},
+			{"[Enter]", tuiT(lang, "key_swap"), 5},
+			{"[/]", tuiT(lang, "key_search"), 2},
+			{"[r]", tuiT(lang, "key_sync"), 3},
+			{"[^K]", tuiT(lang, "key_palette"), 4},
+			{"[L]", langLabel, 4},
+			{"[M]", tuiT(lang, "key_motion"), 2},
+			{"[?]", tuiT(lang, "key_help"), 3},
+			{"[q]", tuiT(lang, "key_quit"), 5},
+		}
 	}
 	footer := a.fitKeycaps(hints, g.contentWidth)
 	if state != nil && state.view != tuiViewDashboard {
-		viewHints := []keyHint{{"[↑↓]", "Navigate", 4}, {"[Enter]", "Edit", 5}, {"[b]", tuiT(lang, "key_back"), 4}, {"[L]", langLabel, 2}, {"[^K]", tuiT(lang, "key_actions"), 3}, {"[?]", tuiT(lang, "key_help"), 1}}
+		viewHints := []keyHint{{"[↑↓]", "Navigate", 4}, {"[Enter]", "Edit", 5}, {"[b]", "Backup", 4}, {"[L]", langLabel, 2}, {"[^K]", tuiT(lang, "key_actions"), 3}, {"[?]", tuiT(lang, "key_help"), 1}}
 		switch state.view {
 		case tuiViewBackup:
 			viewHints = []keyHint{{"[x]", "Export", 5}, {"[e]", "Encrypt export", 4}, {"[i]", "Import", 5}, {"[v]", "Verify", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewHistory:
-			viewHints = []keyHint{{"[c]", "Clear", 5}, {"[x]", "Export", 4}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
+			viewHints = []keyHint{{"[c]", "Clear", 5}, {"[x]", "Export", 4}, {"[b]", "Backup", 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewSettings:
-			viewHints = []keyHint{{"[e]", "Edit", 5}, {"[a]", "Alias", 3}, {"[f]", "Binding", 4}, {"[t]", "Target", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
+			viewHints = []keyHint{{"[e]", "Edit", 5}, {"[a]", "Alias", 3}, {"[f]", "Binding", 4}, {"[t]", "Target", 3}, {"[b]", "Backup", 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		case tuiViewDoctor:
-			viewHints = []keyHint{{"[Enter]", tuiT(lang, "key_run_again"), 5}, {"[M]", tuiT(lang, "key_motion"), 3}, {"[L]", langLabel, 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}, {"[q]", tuiT(lang, "key_quit"), 4}}
+			viewHints = []keyHint{{"[Enter]", tuiT(lang, "key_run_again"), 5}, {"[M]", tuiT(lang, "key_motion"), 3}, {"[L]", langLabel, 3}, {"[b]", "Backup", 4}, {"[^K]", tuiT(lang, "key_actions"), 2}, {"[q]", tuiT(lang, "key_quit"), 4}}
 			if canVerify {
 				viewHints = append([]keyHint{{"[w]", tuiT(lang, "key_verify"), 5}}, viewHints...)
 			}
 		case tuiViewProfiles:
-			viewHints = []keyHint{{"[c]", "Create", 5}, {"[Enter]", "Edit", 4}, {"[d]", "Delete", 3}, {"[b]", tuiT(lang, "key_back"), 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
+			viewHints = []keyHint{{"[c]", "Create", 5}, {"[Enter]", "Edit", 4}, {"[d]", "Delete", 3}, {"[b]", "Backup", 4}, {"[^K]", tuiT(lang, "key_actions"), 2}}
 		}
 		footer = a.fitKeycaps(viewHints, g.contentWidth)
 	}
@@ -347,17 +368,15 @@ func (a *Application) fitKeycaps(hints []keyHint, width int) string {
 	fits := func() bool { return visibleWidth(render()) <= width }
 	for level := 1; level <= 5 && !fits(); level++ {
 		if level <= 2 {
-			// A bare key such as [^K] says nothing, so these go whole.
-			kept := list[:0]
-			for _, hint := range list {
-				if hint.keep > level {
-					kept = append(kept, hint)
+			// A bare key such as [^K] says nothing, so these drop whole, one at a time from the right.
+			for i := len(list) - 1; i >= 0 && !fits(); i-- {
+				if list[i].keep <= level {
+					list = append(list[:i], list[i+1:]...)
 				}
 			}
-			list = kept
 			continue
 		}
-		for i := range list {
+		for i := len(list) - 1; i >= 0 && !fits(); i-- {
 			if list[i].keep == level {
 				list[i].label = ""
 			}
@@ -417,36 +436,37 @@ func (a *Application) tuiLangPickerLines(state *tuiState, width int) []string {
 }
 
 func (a *Application) tuiHelpLines(width int) []string {
+	sec := a.p.secondary()
 	lines := []string{
 		tuiWordmark(a.p) + a.p.Gray + "  v" + tuiText(stateVersion(a.Version)) + "  ·  by " + strings.TrimPrefix(tuiCredit, "credit: ") + "  ·  MIT" + a.p.Reset,
 		a.p.Gray + "github.com/aklkbqx/agy-swap" + a.p.Reset,
 		a.p.Gray + "Independent, not affiliated with Google." + a.p.Reset,
 		"",
-		a.p.Bold + "KEYBOARD GUIDE" + a.p.Reset,
-		"↑ ↓ / j k   Move through accounts",
-		"1 – 9       Select an account by number",
-		"Enter       Switch selected account",
-		"/           Search by name or email",
-		"Ctrl-K / :  Open action palette",
-		"L           Switch display language (EN/TH/JA/KO/ZH)",
-		"M           Toggle subtle motion (0fps idle)",
-		"p h s o b   Profiles, history, settings, doctor, backup",
-		"r           Refresh quota",
-		"w           Open Google's verification page (VERIFY)",
-		"n           Refresh, then pick the next account",
-		"a           Add account        d  Delete account",
-		"t           Toggle manual tier  l  Log out",
-		"m           Move tokens into the vault",
-		"e           Edit tags / selected item",
-		"x i v c     In managers: export, import, verify, create/clear",
-		"[ ] / + -   Resize the accounts split (drag, = resets)",
-		"Mouse       Click, drag and scroll; hover shows what a click does",
-		"u           Download and install the latest release",
-		"b           Return to dashboard",
-		"Esc / any   Close help",
+		a.p.White + a.p.Bold + "KEYBOARD GUIDE" + a.p.Reset,
+		sec + "↑ ↓ / j k   Move through accounts" + a.p.Reset,
+		sec + "1 – 9       Select an account by number" + a.p.Reset,
+		sec + "Enter       Switch selected account" + a.p.Reset,
+		sec + "/           Search by name or email" + a.p.Reset,
+		sec + "Ctrl-K / :  Open action palette" + a.p.Reset,
+		sec + "L           Switch display language (EN/TH/JA/KO/ZH)" + a.p.Reset,
+		sec + "M           Toggle subtle motion (0fps idle)" + a.p.Reset,
+		sec + "p h s o b   Profiles, history, settings, doctor, backup" + a.p.Reset,
+		sec + "r / R       Smart sync (R force-refresh all)" + a.p.Reset,
+		sec + "w           Open Google's verification page (VERIFY)" + a.p.Reset,
+		sec + "n           Refresh, then pick the next account" + a.p.Reset,
+		sec + "a           Add account        d  Delete account" + a.p.Reset,
+		sec + "t           Toggle manual tier  l  Log out" + a.p.Reset,
+		sec + "m           Move tokens into the vault" + a.p.Reset,
+		sec + "e           Edit tags / selected item" + a.p.Reset,
+		sec + "x i v c     In managers: export, import, verify, create/clear" + a.p.Reset,
+		sec + "[ ] / + -   Resize the accounts split (drag, = resets)" + a.p.Reset,
+		sec + "Mouse       Click, drag and scroll; hover shows what a click does" + a.p.Reset,
+		sec + "u           Download and install the latest release" + a.p.Reset,
+		sec + "b           Return to dashboard" + a.p.Reset,
+		sec + "Esc / any   Close help" + a.p.Reset,
 		"",
-		a.p.Bold + "SUPPORT" + a.p.Reset,
-		"Sponsor     github.com/sponsors/aklkbqx",
+		a.p.White + a.p.Bold + "SUPPORT" + a.p.Reset,
+		sec + "Sponsor     github.com/sponsors/aklkbqx" + a.p.Reset,
 	}
 	for i := range lines {
 		lines[i] = truncateVisible(lines[i], maxInt(18, width-8), a.p)
@@ -487,6 +507,7 @@ func (a *Application) tuiOverlayOpening(base, overlay []string, width, height in
 		if innerBg == "" {
 			return content
 		}
+		content = strings.ReplaceAll(content, "\x1b[49m", innerBg)
 		return innerBg + strings.ReplaceAll(content, a.p.Reset, a.p.Reset+innerBg)
 	}
 	dialog = append(dialog, innerBg+borderColor+"╭"+strings.Repeat("─", contentWidth)+"╮"+a.p.Reset)
@@ -516,15 +537,32 @@ func (a *Application) tuiOverlayOpening(base, overlay []string, width, height in
 
 // tuiBackdrop redraws rows [0, end) in the backdrop colour, dropping their own
 // colours, so the modal drawn over them is the only thing in full colour.
+// Pure half-block seam rows (BarBg->BodyBg) become spaces instead of bright bars.
 // Without colour there is nothing to dim and the rows are kept.
 func (a *Application) tuiBackdrop(lines []string, end int, color string) []string {
 	if a.p.Backdrop == "" {
 		return lines
 	}
 	for i := 0; i < end && i < len(lines); i++ {
-		lines[i] = color + stripEscapes(lines[i]) + a.p.Reset
+		plain := stripEscapes(lines[i])
+		if isHalfBlockSeamLine(plain) {
+			plain = strings.Repeat(" ", len([]rune(plain)))
+		}
+		lines[i] = color + plain + a.p.Reset
 	}
 	return lines
+}
+
+func isHalfBlockSeamLine(plain string) bool {
+	if plain == "" {
+		return false
+	}
+	for _, r := range plain {
+		if r != '▀' && r != '▄' {
+			return false
+		}
+	}
+	return true
 }
 
 func oneOfMode(mode tuiMode, modes ...tuiMode) bool {
@@ -559,12 +597,44 @@ func (a *Application) statRow(content string, g tuiGeometry) string {
 	return bg + strings.ReplaceAll(inner, a.p.Reset, a.p.Reset+bg) + a.p.Reset
 }
 
+func tuiBgAsFg(bg string) string {
+	switch {
+	case strings.HasPrefix(bg, "\x1b[48;"):
+		return "\x1b[38;" + bg[5:]
+	case strings.HasPrefix(bg, "\x1b[4"):
+		return "\x1b[3" + bg[3:]
+	case strings.HasPrefix(bg, "\x1b[10"):
+		return "\x1b[9" + bg[4:]
+	}
+	return ""
+}
+
+func (a *Application) bodyRow(content string, g tuiGeometry) string {
+	row := frameRow(content, g, a.p)
+	if a.p.BodyBg != "" {
+		return paintBodyBg(row, a.p.Reset, a.p.BodyBg)
+	}
+	return row
+}
+
+// tuiHalfRowHeaderSpacer paints a seamless half-cell BarBg->BodyBg step below
+// the masthead when terminal palette tokens are active, giving subtle air
+// between the header underline and the top body strip.
+func (a *Application) tuiHalfRowHeaderSpacer(g tuiGeometry) string {
+	if a.color && a.p.BarBg != "" && a.p.BodyBg != "" {
+		if fg := tuiBgAsFg(a.p.BarBg); fg != "" {
+			return a.p.BodyBg + fg + strings.Repeat("▀", maxInt(1, g.frameWidth)) + a.p.Reset
+		}
+	}
+	return a.bodyRow("", g)
+}
+
 // tuiRuleRow draws a hairline rule inside the geometry content span.
 func (a *Application) tuiRuleRow(g tuiGeometry, fg string) string {
 	if fg == "" {
 		fg = a.p.Track
 	}
-	return frameRow(fg+strings.Repeat("─", g.contentWidth)+a.p.Reset, g, a.p)
+	return a.bodyRow(fg+strings.Repeat("─", g.contentWidth)+a.p.Reset, g)
 }
 
 func frameRow(content string, g tuiGeometry, p palette) string {

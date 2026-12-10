@@ -136,3 +136,75 @@ func TestLive429LineEndsTurnAndAsksForSwitch(t *testing.T) {
 		t.Fatal("quota errors must not wait for auth readiness")
 	}
 }
+
+func TestApply429CooldownSnapshotSupersedeRules(t *testing.T) {
+	now := time.Date(2026, 12, 7, 12, 49, 0, 0, time.UTC)
+
+	// 1. Stale auto_429 (48h old) superseded by newer healthy snapshot (>=25%, wait=0).
+	staleAcc := seedFamilyQuotaAccount("stale@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95.4, 0, now)
+	staleAcc["quota_limits"] = map[string]any{
+		cooldown429Key("gemini"): map[string]any{
+			"family":      "gemini",
+			"model":       "Gemini 4 Hydrogen (High)",
+			"observed_at": isoTime(now.Add(-48 * time.Hour)),
+			"reset_at":    isoTime(now.Add(45 * time.Hour)),
+			"source":      cooldown429Source,
+		},
+		cooldown429Key("claude"): map[string]any{
+			"family":      "claude",
+			"model":       "Claude Opus 5.5 (High)",
+			"observed_at": isoTime(now.Add(-48 * time.Hour)),
+			"reset_at":    isoTime(now.Add(45 * time.Hour)),
+			"source":      cooldown429Source,
+		},
+	}
+	if wait, known := accountCooldown(staleAcc, now, "gemini"); wait != 0 || !known {
+		t.Fatalf("expected stale gemini auto_429 to be superseded, got wait=%v known=%v", wait, known)
+	}
+	if wait, known := accountCooldown(staleAcc, now, "claude"); wait <= 0 || !known {
+		t.Fatalf("expected exhausted 0%% claude auto_429 to remain active, got wait=%v known=%v", wait, known)
+	}
+	if !reconcileSnapshotLogLimits(staleAcc) {
+		t.Fatal("expected reconcileSnapshotLogLimits to prune superseded gemini auto_429 limit")
+	}
+	limitsMap := getMap(staleAcc["quota_limits"])
+	if _, hasGem := limitsMap[cooldown429Key("gemini")]; hasGem {
+		t.Fatalf("expected gemini auto_429 pruned, still present: %v", limitsMap)
+	}
+	if _, hasClaude := limitsMap[cooldown429Key("claude")]; !hasClaude {
+		t.Fatalf("expected claude auto_429 kept at 0%%, got: %v", limitsMap)
+	}
+
+	// 2. Fresh (<15m) auto_429 must remain enforced even if snapshot shows 100% (lag protection).
+	freshAcc := seedFamilyQuotaAccount("fresh@example.invalid", "g1-ultra-tier", "Google AI Ultra", 100, 100, now)
+	freshAcc["quota_limits"] = map[string]any{
+		cooldown429Key("gemini"): map[string]any{
+			"family":      "gemini",
+			"model":       "rate limit (429)",
+			"observed_at": isoTime(now.Add(-5 * time.Minute)),
+			"reset_at":    isoTime(now.Add(10 * time.Minute)),
+			"source":      cooldown429Source,
+		},
+	}
+	if wait, known := accountCooldown(freshAcc, now, "gemini"); wait <= 0 || !known {
+		t.Fatalf("expected fresh (<15m) auto_429 cooldown to remain active, got wait=%v known=%v", wait, known)
+	}
+	if reconcileSnapshotLogLimits(freshAcc) {
+		t.Fatal("reconcileSnapshotLogLimits must not prune fresh (<15m) auto_429 cooldown")
+	}
+
+	// 3. Stale auto_429 with low (<25%) quota must remain active.
+	lowAcc := seedFamilyQuotaAccount("low@example.invalid", "g1-ultra-tier", "Google AI Ultra", 15, 100, now)
+	lowAcc["quota_limits"] = map[string]any{
+		cooldown429Key("gemini"): map[string]any{
+			"family":      "gemini",
+			"model":       "rate limit (429)",
+			"observed_at": isoTime(now.Add(-2 * time.Hour)),
+			"reset_at":    isoTime(now.Add(4 * time.Hour)),
+			"source":      cooldown429Source,
+		},
+	}
+	if wait, _ := accountCooldown(lowAcc, now, "gemini"); wait <= 0 {
+		t.Fatalf("expected auto_429 cooldown with low (<25%%) quota to stay active, got %v", wait)
+	}
+}

@@ -1245,3 +1245,273 @@ func TestProactiveCompactorClearsVerifyBackoffOnPoolWake(t *testing.T) {
 		t.Fatal("verifyBackoff must be cleared after pool wake")
 	}
 }
+
+func TestProactiveCompactorIgnoresAuto429CooldownAndExpiredResetMaskingHealthyQuota(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Date(2026, 12, 9, 2, 47, 16, 0, time.UTC)
+	prevNow := autoSwapNow
+	autoSwapNow = func() time.Time { return now }
+	defer func() { autoSwapNow = prevNow }()
+
+	accs := NewAccounts()
+	healthyWith429 := Account{
+		"email": "a@example.invalid",
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(now.Add(-5 * time.Minute)),
+			"tier":        map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			"groups": []any{
+				map[string]any{
+					"id":   "gemini",
+					"name": "Gemini Models",
+					"buckets": []any{
+						map[string]any{"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.41, "reset_at": isoTime(now.Add(72 * time.Hour))},
+						map[string]any{"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.98, "reset_at": isoTime(now.Add(280 * time.Minute))},
+					},
+				},
+				map[string]any{
+					"id":   "third_party",
+					"name": "Claude and GPT models",
+					"buckets": []any{
+						map[string]any{"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.0, "reset_at": isoTime(now.Add(72 * time.Hour))},
+					},
+				},
+			},
+		},
+		"quota_limits": map[string]any{
+			cooldown429Key("gemini"): map[string]any{
+				"family":      "gemini",
+				"model":       "Orchestrator (Neon)",
+				"observed_at": now.Add(-4 * time.Minute).Format(time.RFC3339Nano),
+				"reset_at":    now.Add(55 * time.Minute).Format(time.RFC3339Nano),
+				"source":      cooldown429Source,
+			},
+		},
+	}
+	accs.Set("a@example.invalid", healthyWith429)
+	accs.Set("b@example.invalid", seedFamilyQuotaAccount("b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now))
+
+	// Expired 0% 5h snapshot with no weekly headroom -> post-reset unknown, not 0%.
+	expiredAcc := scheduledAccount(now.Add(-3*time.Hour), 0.0, 0.0, now.Add(-10*time.Minute))
+	expiredAcc["email"] = "expired@example.invalid"
+	accs.Set("expired@example.invalid", expiredAcc)
+
+	// Sub-0.5% (0.3%) expired reset snapshot also counts as used-up/post-reset unknown.
+	expiredTinyAcc := scheduledAccount(now.Add(-3*time.Hour), 0.003, 0.0, now.Add(-10*time.Minute))
+	expiredTinyAcc["email"] = "expired-tiny@example.invalid"
+	accs.Set("expired-tiny@example.invalid", expiredTinyAcc)
+
+	// Mixed-window A: expired 5h reset with genuine 0% weekly whose reset is in the future -> still 0% (weekly is limiting).
+	mixedWeeklyZeroAcc := Account{
+		"email": "mixed-weekly@example.invalid",
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(now.Add(-10 * time.Minute)),
+			"tier":        map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			"groups": []any{
+				map[string]any{
+					"id":   "gemini",
+					"name": "Gemini Models",
+					"buckets": []any{
+						map[string]any{"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.0, "reset_at": isoTime(now.Add(24 * time.Hour))},
+						map[string]any{"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.0, "reset_at": isoTime(now.Add(-5 * time.Minute))},
+					},
+				},
+			},
+		},
+	}
+	accs.Set("mixed-weekly@example.invalid", mixedWeeklyZeroAcc)
+
+	// Mixed-window B: genuine 0% 5h (future reset) with stale expired 80% weekly -> still 0% (5h is limiting).
+	mixedFiveHourZeroAcc := Account{
+		"email": "mixed-5h@example.invalid",
+		"quota_snapshot": map[string]any{
+			"observed_at": isoTime(now.Add(-10 * time.Minute)),
+			"tier":        map[string]any{"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+			"groups": []any{
+				map[string]any{
+					"id":   "gemini",
+					"name": "Gemini Models",
+					"buckets": []any{
+						map[string]any{"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.80, "reset_at": isoTime(now.Add(-5 * time.Minute))},
+						map[string]any{"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.0, "reset_at": isoTime(now.Add(2 * time.Hour))},
+					},
+				},
+			},
+		},
+	}
+	accs.Set("mixed-5h@example.invalid", mixedFiveHourZeroAcc)
+
+	// Genuine low quota (3% remaining, future reset) -> still triggers proactive compact/swap.
+	lowAcc := scheduledAccount(now.Add(-1*time.Minute), 0.03, 0.50, now.Add(24*time.Hour))
+	lowAcc["email"] = "low@example.invalid"
+	accs.Set("low@example.invalid", lowAcc)
+
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	settings.AutoSwap.Enabled = true
+	settings.AutoSwap.Mode = "turn-boundary"
+	settings.AutoSwap.PreCompactPct = 12
+	settings.AutoSwap.SwitchOutPct = 5
+	settings.AutoSwap.PreCompactMinContextTokens = 1000
+	if err := a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := newCachedStoreQuotaReader(a.store)
+	if pct, ok := reader.familyRemainingPct("a@example.invalid", "gemini"); !ok || pct < 40 || pct > 42 {
+		t.Fatalf("healthy account with sibling auto_429 got (%v, ok=%v), want (~41, true)", pct, ok)
+	}
+	if pct, ok := reader.familyRemainingPct("expired@example.invalid", "gemini"); ok {
+		t.Fatalf("expired reset 0%% account got (%v, ok=true), want unknown (ok=false)", pct)
+	}
+	if pct, ok := reader.familyRemainingPct("expired-tiny@example.invalid", "gemini"); ok {
+		t.Fatalf("expired reset 0.3%% account got (%v, ok=true), want unknown (ok=false)", pct)
+	}
+	if pct, ok := reader.familyRemainingPct("mixed-weekly@example.invalid", "gemini"); !ok || pct != 0 {
+		t.Fatalf("expired 5h + future 0%% weekly got (%v, ok=%v), want (0, true)", pct, ok)
+	}
+	if pct, ok := reader.familyRemainingPct("mixed-5h@example.invalid", "gemini"); !ok || pct != 0 {
+		t.Fatalf("future 0%% 5h + expired 80%% weekly got (%v, ok=%v), want (0, true)", pct, ok)
+	}
+	if pct, ok := reader.familyRemainingPct("low@example.invalid", "gemini"); !ok || pct != 3 {
+		t.Fatalf("genuinely low account got (%v, ok=%v), want (3, true)", pct, ok)
+	}
+
+	convID := "conv-auto429-mask"
+	writeTranscriptFixture(t, a.paths.Home, convID, "transcript_full.jsonl", []string{bigContextTurn})
+	comp := a.newProactiveCompactor(&runNowSession{
+		opts:     extendedOptions{RunArgs: []string{"--resume", convID}},
+		cwd:      a.paths.Home,
+		settings: settings,
+	})
+	if comp == nil {
+		t.Fatal("expected non-nil compactor")
+	}
+	comp.now = func() time.Time { return now }
+	comp.timing.Idle = 0
+	comp.quotaPoller.now = func() time.Time { return now }
+	comp.quotaPoller.fetchHub = func(context.Context, string, string) (map[string]any, bool) { return nil, false }
+
+	b, _ := newTestBridge(false)
+	var swaps atomic.Int32
+	sessHealthy := &monitorSession{
+		bridge: b,
+		model:  func() *sessionModel { m := &sessionModel{}; m.set("Orchestrator (Neon)", "gemini"); return m }(),
+		email:  "a@example.invalid",
+		requestSwap: func(agyErrorInfo, string, string) bool {
+			swaps.Add(1)
+			return true
+		},
+	}
+	if _, ok := comp.eligible(sessHealthy); ok {
+		t.Fatal("sibling session on healthy 98%/41% account with auto_429 must NOT trigger proactive Low quota")
+	}
+
+	sessExpired := &monitorSession{
+		bridge: b,
+		model:  sessHealthy.model,
+		email:  "expired@example.invalid",
+		requestSwap: func(agyErrorInfo, string, string) bool {
+			swaps.Add(1)
+			return true
+		},
+	}
+	if _, ok := comp.eligible(sessExpired); ok {
+		t.Fatal("expired reset 0%% account must NOT trigger proactive Low quota")
+	}
+
+	sessLow := &monitorSession{
+		bridge: b,
+		model:  sessHealthy.model,
+		email:  "low@example.invalid",
+		requestSwap: func(agyErrorInfo, string, string) bool {
+			swaps.Add(1)
+			return true
+		},
+	}
+	if _, ok := comp.eligible(sessLow); !ok {
+		t.Fatal("genuinely low 3%% account must still trigger proactive compactor")
+	}
+}
+
+func TestProactiveCompactorSwarmDrainInjectNoEchoDoesNotSwap(t *testing.T) {
+	home, convID := t.TempDir(), "conv-swarm-no-echo"
+	writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{smallContextTurn, oldCheckpoint})
+
+	// Quota at 20% only enters proactive path via swarm drain threshold boost (base=12, active=3 -> 21%).
+	p := newTestCompactor(home, convID, 20, true)
+	p.cfg.PreCompactPct = 12
+	p.cfg.SwitchOutPct = 5
+	p.cfg.PreCompactMinContextTokens = 150000
+	p.timing = injectTiming{Idle: 0, Echo: 25 * time.Millisecond, Poll: 5 * time.Millisecond, Deadline: 100 * time.Millisecond}
+
+	snap := SwarmActivitySnapshot{ActiveWorkers: 3, HasSwarm: true}
+	p.SwarmActivityFunc = func() SwarmActivitySnapshot { return snap }
+
+	var stages []string
+	p.onSwarmDrain = func(_, stage string, _ SwarmActivitySnapshot) {
+		stages = append(stages, stage)
+	}
+
+	// Simulate terminal that does NOT echo the 242-char drain prompt back (errInjectNoEcho),
+	// so Stage 1 fails before any /compact happens.
+	b, term := newTestBridge(true)
+
+	var swaps atomic.Int32
+	sess := compactTestSession(b, &swaps)
+	plan, ok := p.eligible(sess)
+	if !ok {
+		t.Fatal("expected swarm-active session at 20% (<= 21%) to be eligible for Stage 1 drain")
+	}
+	outcome := p.attemptOutcome(context.Background(), make(chan struct{}), sess, plan)
+	if outcome != compactOutcomeBackoff {
+		t.Fatalf("attemptOutcome on drain errInjectNoEcho = %v, want compactOutcomeBackoff", outcome)
+	}
+	if swaps.Load() != 0 {
+		t.Fatalf("swaps = %d, want 0 when Stage 1 drain prompt failed echo", swaps.Load())
+	}
+	if strings.Contains(term.written(), "/compact") {
+		t.Fatalf("unexpected /compact sent after drain inject failure: written=%q", term.written())
+	}
+	hasInjectFailed := false
+	for _, s := range stages {
+		if s == "inject_failed" {
+			hasInjectFailed = true
+			break
+		}
+	}
+	if !hasInjectFailed {
+		t.Fatalf("swarm drain stages = %v, want inject_failed recorded", stages)
+	}
+	if !p.inVerifyBackoff(plan.email, p.nowUTC()) {
+		t.Fatal("expected verifyBackoff to be set after Stage 1 drain inject failure")
+	}
+
+	// Standalone subagents without an active swarm must NOT inflate threshold or bypass min context tokens.
+	p2 := newTestCompactor(home, convID, 24, true)
+	p2.cfg.PreCompactPct = 12
+	p2.cfg.SwitchOutPct = 5
+	p2.cfg.PreCompactMinContextTokens = 150000
+	p2.timing = p.timing
+	p2.SwarmActivityFunc = func() SwarmActivitySnapshot {
+		return SwarmActivitySnapshot{ActiveSubagents: 5, HasSwarm: false}
+	}
+	if _, ok := p2.eligible(sess); ok {
+		t.Fatal("non-swarm session with standalone ActiveSubagents at 24% and <150k tokens must NOT trigger proactive compact/swap")
+	}
+
+	// Standalone subagents without an active swarm also must NOT bypass PreCompactMinContextTokens
+	// when quota is between SwitchOutPct and PreCompactPct (e.g. 10%).
+	p3 := newTestCompactor(home, convID, 10, true)
+	p3.cfg.PreCompactPct = 12
+	p3.cfg.SwitchOutPct = 5
+	p3.cfg.PreCompactMinContextTokens = 150000
+	p3.timing = p.timing
+	p3.SwarmActivityFunc = func() SwarmActivitySnapshot {
+		return SwarmActivitySnapshot{ActiveSubagents: 5, HasSwarm: false}
+	}
+	if _, ok := p3.eligible(sess); ok {
+		t.Fatal("non-swarm session with standalone ActiveSubagents at 10% and <150k tokens must NOT bypass min context tokens")
+	}
+}

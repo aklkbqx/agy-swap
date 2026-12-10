@@ -275,13 +275,14 @@ func TestThePressedKeyLightsItsChip(t *testing.T) {
 
 func TestTheDividerLightsWhileDragged(t *testing.T) {
 	a, state := motionColorApp()
+	accent := firstString(a.p.Blue, a.p.Orange)
 	state.dragging = true
 	lines := a.tuiLines(state, 118, 30)
-	if !strings.Contains(strings.Join(lines, ""), a.p.Orange+"─") {
+	if !strings.Contains(strings.Join(lines, ""), accent+"─") {
 		t.Fatal("the section rule is not lit while dragged")
 	}
 	state.dragging = false
-	if strings.Contains(strings.Join(a.tuiLines(state, 118, 30), ""), a.p.Orange+"─") {
+	if strings.Contains(strings.Join(a.tuiLines(state, 118, 30), ""), accent+"─") {
 		t.Fatal("the section rule stays lit")
 	}
 }
@@ -346,9 +347,9 @@ func TestAManualRefreshSweepsALightAcrossTheScreen(t *testing.T) {
 	a.p.BodyBg = "\x1b[48;2;10;12;16m"
 	a.p.KeyBg = "\x1b[48;2;55;62;71m"
 	a.p.Peak = "\x1b[38;2;168;200;255m"
-	// band is the left-most column drawn in the bright Cobalt shimmer peak on the Row 3 hairline.
+	// band is the left-most column drawn in the bright Cobalt shimmer peak on the footer spacer row.
 	band := func(lines []string) int {
-		row := maxInt(0, minInt(len(lines)-1, state.bodyTop-1))
+		row := maxInt(0, len(lines)-3)
 		line := lines[row]
 		col := 0
 		lit := false
@@ -391,7 +392,7 @@ func TestAManualRefreshSweepsALightAcrossTheScreen(t *testing.T) {
 	state.active = ""
 	f1 := frame(tuiRefreshSweep / 4)
 	f2 := frame(tuiRefreshSweep/4 + tuiFrameInterval)
-	for row := state.bodyTop; row < len(f1)-4; row++ {
+	for row := state.bodyTop; row < len(f1)-3; row++ {
 		if f1[row] != f2[row] {
 			t.Fatalf("body row %d changed during refresh sweep, defeating diff paint:\n%q\nvs\n%q", row, f1[row], f2[row])
 		}
@@ -571,4 +572,74 @@ func cellBackgrounds(line string) []string {
 		line = line[size:]
 	}
 	return cells
+}
+
+func TestTabUnderlineSlidesSmoothlyAndSettlesAtZeroFPSIdle(t *testing.T) {
+	a, state := motionColorApp()
+	state.motionEnabled = true
+	state.view = tuiViewDashboard
+
+	barCol := func(line string) int {
+		plain := stripEscapes(line)
+		idx := strings.Index(plain, "━━━")
+		if idx < 0 {
+			return -1
+		}
+		return visibleWidth(plain[:idx])
+	}
+
+	// Settle initial startup wipe and initial tab:x / tab:w.
+	t0 := poolNow.Add(time.Second)
+	a.renderClock = func() time.Time { return t0 }
+	a.tuiLines(state, 98, 34)
+	t1 := t0.Add(time.Second)
+	a.renderClock = func() time.Time { return t1 }
+	startLines := a.tuiLines(state, 98, 34)
+	if state.moving(t1) {
+		t.Fatalf("expected settled state before tab switch to be idle (0fps)")
+	}
+	startBarCol := barCol(startLines[2])
+	if startBarCol < 0 {
+		t.Fatalf("missing initial tab underline on row 2: %q", stripEscapes(startLines[2]))
+	}
+
+	// Switch to Doctor tab, render at t1 to initiate the slide tween, then inspect mid-slide frame.
+	state.view = tuiViewDoctor
+	a.renderClock = func() time.Time { return t1 }
+	a.tuiLines(state, 98, 34)
+	midTime := t1.Add(tuiMotionSlide / 2)
+	a.renderClock = func() time.Time { return midTime }
+	midLines := a.tuiLines(state, 98, 34)
+	if !state.moving(midTime) {
+		t.Fatalf("expected state.moving(midTime) == true while tab underline is sliding")
+	}
+	midBarCol := barCol(midLines[2])
+	if midBarCol <= startBarCol {
+		t.Fatalf("expected mid-slide underline col (%d) to advance past start (%d)", midBarCol, startBarCol)
+	}
+
+	// Advance past tuiMotionSlide and confirm 0fps idle and final alignment under Doctor tab.
+	endTime := t1.Add(tuiMotionSlide + 50*time.Millisecond)
+	a.renderClock = func() time.Time { return endTime }
+	endLines := a.tuiLines(state, 98, 34)
+	if state.moving(endTime) {
+		t.Fatalf("expected state.moving(endTime) == false after tuiMotionSlide (0fps idle)")
+	}
+	endBarCol := barCol(endLines[2])
+	if endBarCol <= midBarCol {
+		t.Fatalf("expected settled underline col (%d) to rest right of mid-slide (%d)", endBarCol, midBarCol)
+	}
+	var doctorHit tuiHit
+	for _, h := range state.hits {
+		if h.kind == hitTab && h.key == "doctor" {
+			doctorHit = h
+			break
+		}
+	}
+	if doctorHit.right == 0 {
+		t.Fatal("missing hitTab target for doctor")
+	}
+	if endBarCol < doctorHit.left || endBarCol >= doctorHit.right {
+		t.Fatalf("settled underline col %d does not align with doctor hitTab [%d,%d)", endBarCol, doctorHit.left, doctorHit.right)
+	}
 }

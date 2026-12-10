@@ -14,7 +14,7 @@ func (a *Application) tuiHeaderLines(title, version string, width int) []string 
 func (a *Application) tuiActiveLine(state *tuiState, width int) string {
 	g := newTUIGeometry(width, 12)
 	if state.active == "" {
-		return a.barRow(a.p.Orange+"⬢ "+a.p.Bold+a.p.White+"ACTIVE"+a.p.Reset+"  "+a.p.Gray+"— no saved session"+a.p.Reset, g)
+		return a.barRow(firstString(a.p.Blue, a.p.Orange)+"⬢ "+a.p.Bold+a.p.White+"ACTIVE"+a.p.Reset+"  "+a.p.Gray+"— no saved session"+a.p.Reset, g)
 	}
 	name := "Google User"
 	status := a.p.Yellow + "UNSAVED" + a.p.Reset
@@ -70,14 +70,16 @@ func (a *Application) tuiAccountView(state *tuiState, email string, now time.Tim
 	name := firstString(tuiText(getString(account, "name")), "Google User")
 	groups := quotaGroupHealthsAt(account, now)
 	view := tuiAccountView{
-		email:    email,
-		name:     name,
-		avatar:   avatar(name, email, a.color),
-		selected: strings.EqualFold(email, state.selectedEmail),
-		active:   strings.EqualFold(email, state.active),
-		health:   accountHealthCompactForGroups(account, groups, now),
-		tone:     tuiHealthToneForGroups(groups, account, now),
-		pools:    poolViews(account, now),
+		email:              email,
+		name:               name,
+		avatar:             avatar(name, email, a.color),
+		selected:           strings.EqualFold(email, state.selectedEmail),
+		active:             strings.EqualFold(email, state.active),
+		health:             accountHealthCompactForGroups(account, groups, now),
+		tone:               tuiHealthToneForGroups(groups, account, now),
+		pools:              poolViews(account, now),
+		geminiRestricted:   catalogLooksRestricted(account),
+		thirdPartyExcluded: accountExcludesThirdParty(account),
 	}
 	view.status = accountStatusFor(view.pools, false)
 	if state != nil {
@@ -232,19 +234,40 @@ func (a *Application) tuiTierGroupDividerRow(group accountTierGroup, count, widt
 	return fitVisible(content, width, p)
 }
 
-func (a *Application) tuiWelcomeRows(width, maxRows int) []string {
-	rows := []string{a.p.Bold + a.p.White + "Welcome to agy-swap" + a.p.Reset, "No saved accounts yet."}
-	if width >= 50 {
-		rows = append(rows, "Press "+a.p.Orange+"a"+a.p.Reset+" to sign in, or "+a.p.Cyan+"Ctrl-K"+a.p.Reset+" for every action.")
-	} else {
-		rows = append(rows, "Press "+a.p.Orange+"a"+a.p.Reset+" to sign in,", "or "+a.p.Cyan+"Ctrl-K"+a.p.Reset+" for every action.")
+func (a *Application) tuiWelcomeRows(state *tuiState, width, maxRows int) []string {
+	lang := tuiStateLang(state)
+	p := a.p
+	sec := p.secondary()
+	muted := p.muted()
+	accentKey := firstString(p.Blue, p.Orange)
+	accentPalette := firstString(p.Blue, p.Cyan)
+	rows := []string{
+		p.Bold + p.White + tuiT(lang, "welcome_title") + p.Reset,
+		sec + tuiT(lang, "welcome_empty") + p.Reset,
 	}
-	rows = append(rows, wrapWords("Your tokens go to a private local vault after sign-in.", width)...)
+	if width >= 50 {
+		rows = append(rows, sec+tuiT(lang, "welcome_action_prefix")+p.Reset+accentKey+"a"+p.Reset+sec+tuiT(lang, "welcome_action_mid")+p.Reset+accentPalette+"Ctrl-K"+p.Reset+sec+tuiT(lang, "welcome_action_suffix")+p.Reset)
+	} else {
+		rows = append(rows,
+			sec+tuiT(lang, "welcome_action_prefix")+p.Reset+accentKey+"a"+p.Reset+sec+tuiT(lang, "welcome_action_mid_short")+p.Reset,
+			sec+tuiT(lang, "welcome_action_or")+p.Reset+accentPalette+"Ctrl-K"+p.Reset+sec+tuiT(lang, "welcome_action_suffix")+p.Reset,
+		)
+	}
+	for _, line := range wrapWords(tuiT(lang, "welcome_vault"), width) {
+		rows = append(rows, muted+line+p.Reset)
+	}
+	if state != nil && state.active != "" {
+		rows = append(rows,
+			"",
+			p.Blue+"● "+p.Reset+sec+tuiT(lang, "welcome_detected_session")+" "+p.Reset+p.White+tuiText(state.active)+p.Reset,
+			muted+tuiT(lang, "welcome_detected_hint")+p.Reset,
+		)
+	}
 	if maxRows < len(rows) {
 		rows = rows[:maxRows]
 	}
 	for i := range rows {
-		rows[i] = fitVisible(rows[i], width, a.p)
+		rows[i] = fitVisible(rows[i], width, p)
 	}
 	return rows
 }

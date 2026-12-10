@@ -173,6 +173,9 @@ type tuiState struct {
 	profileIndex         int
 	history              []historyEvent
 	historyIndex         int
+	settingsIndex        int
+	doctorIndex          int
+	backupIndex          int
 	doctorChecks         []doctorCheck
 	doctorHealthy        bool
 	backupPath           string
@@ -403,7 +406,14 @@ func (s *tuiState) setAccountsWithVaultCache(accounts *Accounts, vaultCache map[
 }
 
 func (a *Application) warmVaultCache(ctx context.Context, accounts *Accounts) map[string]bool {
-	cache := make(map[string]bool)
+	return a.warmVaultCacheWithSeed(ctx, accounts, nil)
+}
+
+func (a *Application) warmVaultCacheWithSeed(ctx context.Context, accounts *Accounts, seed map[string]bool) map[string]bool {
+	cache := make(map[string]bool, len(seed))
+	for k, v := range seed {
+		cache[k] = v
+	}
 	if a == nil || a.vault == nil || accounts == nil {
 		return cache
 	}
@@ -592,14 +602,22 @@ func (s *tuiState) animationPhase() int {
 	return s.animation.phase % 4
 }
 
+func cycleIndex(index, delta, total int) int {
+	if total <= 0 {
+		return 0
+	}
+	next := (index + delta) % total
+	if next < 0 {
+		next += total
+	}
+	return next
+}
+
 func (s *tuiState) moveProfile(delta int) {
 	if len(s.profileNames) == 0 {
 		return
 	}
-	s.profileIndex = (s.profileIndex + delta) % len(s.profileNames)
-	if s.profileIndex < 0 {
-		s.profileIndex += len(s.profileNames)
-	}
+	s.profileIndex = cycleIndex(s.profileIndex, delta, len(s.profileNames))
 	s.beginAnimation("focus", 140*time.Millisecond)
 }
 
@@ -607,11 +625,41 @@ func (s *tuiState) moveHistory(delta int) {
 	if len(s.history) == 0 {
 		return
 	}
-	s.historyIndex = (s.historyIndex + delta) % len(s.history)
-	if s.historyIndex < 0 {
-		s.historyIndex += len(s.history)
-	}
+	s.historyIndex = cycleIndex(s.historyIndex, delta, len(s.history))
 	s.beginAnimation("focus", 140*time.Millisecond)
+}
+
+func (s *tuiState) moveSettings(delta int) {
+	s.settingsIndex = cycleIndex(s.settingsIndex, delta, 5)
+	s.beginAnimation("focus", 140*time.Millisecond)
+}
+
+func (s *tuiState) doctorActionCount() int {
+	if s != nil && s.accounts != nil {
+		for _, em := range s.accounts.Order {
+			if _, ok := accountEligibility(s.accounts.ByEmail[em]); ok {
+				return 4
+			}
+		}
+	}
+	return 3
+}
+
+func (s *tuiState) moveDoctor(delta int) {
+	s.doctorIndex = cycleIndex(s.doctorIndex, delta, s.doctorActionCount())
+	s.beginAnimation("focus", 140*time.Millisecond)
+}
+
+func (s *tuiState) moveBackup(delta int) {
+	s.backupIndex = cycleIndex(s.backupIndex, delta, 4)
+	s.beginAnimation("focus", 140*time.Millisecond)
+}
+
+func (s *tuiState) moveForm(delta int) {
+	if s.form == nil || len(s.form.Fields) == 0 {
+		return
+	}
+	s.form.Index = cycleIndex(s.form.Index, delta, len(s.form.Fields))
 }
 
 // adjustSplit widens (delta > 0) or narrows the list. On a stacked dashboard

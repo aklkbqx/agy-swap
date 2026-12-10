@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.2: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.0: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap
@@ -31,7 +31,7 @@ Check live 5-hour and weekly quota for Gemini and Claude/GPT, press `Enter` to s
 | Keep a long CLI run going past 0% | `agy-swap run --auto-swap` compacts idle sessions before quota runs out, writes a redacted handoff brief, and continues on the next ready account |
 | Work across repos or multiple terminals | Binds project directories to account policies (`profile` / `bind`), stops background token refreshes from overwriting your active session (`--sync-session`), and adopts already-switched accounts across terminals |
 | Protect your primary account | Keeps chosen accounts out of auto-rotation (`account protect`), isolates per-account HTTP transports and local IDs, and halts on `VERIFY` or terms-of-service challenges |
-| Script or inspect from your shell | Rotates accounts (`next --family claude`), explains recommendations (`recommend`), renders a prompt `statusline` (Starship, tmux, zsh), runs `doctor`, exports AES-GCM `backup`, and outputs `--json` |
+| Script or inspect from your shell | Rotates accounts (`next --family claude`), explains recommendations (`recommend`), renders a clickable `statusline` HUD (`Cmd+Click` fleet chips and TUI Studio), runs `doctor` and `click-debug`, exports AES-GCM `backup`, and outputs `--json` |
 
 ## Install
 
@@ -64,12 +64,11 @@ agy-swap                      # open the TUI, inspect quota, press Enter to swit
 agy-swap run --auto-swap      # optional: run agy with supervised quota handoffs
 ```
 
-## What is new in v3.0
+## What is new in v3.1
 
-- The terminal dashboard is redesigned from scratch into a 112-column Obsidian console with a multi-pool telemetry bay, tabular account ledger, narrow-pane and ASCII fallbacks, a live five-language switcher (`L` for English, Thai, Japanese, Korean, and Simplified Chinese), and `0fps` idle rendering with `M` motion control.
-- Supervised auto-swap now compacts idle interactive macOS and Linux sessions at turn boundaries (`turn-boundary`) before quota reaches zero without erasing typed input, falls back cleanly to reactive switching on timeouts or Windows, and pairs a redacted 48 KB handoff brief with up to 192 KB of private on-demand context in `~/.gemini/handoffs/`.
-- Same-account recoveries after transient errors automatically reopen the conversation (`--resume`), and paid Pro/Ultra plans support opt-in cross-account `--resume` with automatic one-shot fallback to the clean brief if the resumed turn fails.
-- Account safety and multi-terminal handling are hardened end to end: `account protect` shields primary accounts from rotation, `VERIFY` or terms-of-service halts open a fail-closed circuit breaker, each account uses isolated HTTP transports and local IDs, IDE hub reloads run asynchronously, and concurrent terminals adopt active switches without token ping-pong.
+- Unified `agy-statusline` HUD and interactive TUI Studio (`agy-swap statusline ui`) are built directly into `agy-swap`, supporting signed OSC 8 `Cmd+Click` account chip switching (`agy-swap://`), OS click-handler management (`agy-swap click-handler`), and redacted 6-stage `agy-swap click-debug` diagnostics.
+- Per-pool model availability now surfaces positive-first model support (`Pro·trial`, `gem·ltd`, and `Not included in plan`), enforces unified model-catalog matching across auto-swap and manual switches, and offers interactive same-account model switching (`auto_swap.same_account_model_policy`) when only one quota pool runs out.
+- Supervised diagnostics add a rotating, secret-safe journal (`agy-swap logs`) alongside stricter startup banner replay, token verification, and single-pool cooldown guards, building on v3.0's 112-column Obsidian console, 5-language live switcher (`L`), and turn-boundary context handoffs in `~/.gemini/handoffs/`.
 
 See the full release notes in [CHANGELOG.md](CHANGELOG.md).
 
@@ -125,6 +124,7 @@ agy-swap recommend                     # explain the safest next account choice
 agy-swap switch 2                      # switch by email, alias, or slot
 agy-swap next --family claude          # refresh and rotate to the next eligible account
 agy-swap statusline install            # configure prompt quota for Starship, tmux, or zsh
+agy-swap statusline ui                 # open interactive TUI Studio and Cmd+Click chip config
 agy-swap sessions                      # inspect active local agy sessions and macOS session budget
 ```
 
@@ -150,6 +150,8 @@ Check vault permissions, keychain readiness, wrapper integrity, circuit-breaker 
 
 ```bash
 agy-swap doctor                        # check vault, wrapper, IDE sync, and safety posture
+agy-swap click-debug                   # inspect live Cmd+Click statusline switching trace
+agy-swap logs                          # view recent secret-redacted supervisor journal events
 agy-swap verify dev@company.com        # open the Google verification URL for a VERIFY account
 agy-swap backup export                 # create an AES-GCM encrypted vault backup
 agy-swap update                        # update agy-swap to the latest verified release
@@ -175,6 +177,7 @@ Full security details, network endpoints, and vulnerability reporting live in [S
 - [Directory bindings and parallel CLI sessions](https://agy-swap.aklkbqx.com/guides/parallel-sessions/)
 - [Troubleshooting HTTP 429, Keychain, VERIFY, and corporate proxies](https://agy-swap.aklkbqx.com/guides/troubleshooting/)
 - [Shell prompt statusline for Starship, tmux, and zsh](https://agy-swap.aklkbqx.com/guides/statusline-automation/)
+- [Statusline HUD, TUI Studio, and Cmd+Click switching](docs/statusline.md)
 - [Supervised auto-swap, turn-boundary pre-compact, and context handoffs](https://agy-swap.aklkbqx.com/guides/auto-swap-handoff/)
 - [Install and run agy-swap on Windows (PowerShell, DPAPI, and session detection)](https://agy-swap.aklkbqx.com/guides/windows-setup/)
 - [Compare agy-swap with manual login and alternatives](https://agy-swap.aklkbqx.com/compare/)

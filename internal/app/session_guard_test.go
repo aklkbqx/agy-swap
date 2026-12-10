@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -796,5 +797,107 @@ func TestEnsureAgyLauncherGuardPassesHelpAndVersionAfterFlags(t *testing.T) {
 	}
 	if swapBytes, _ := os.ReadFile(swapLog); !strings.Contains(string(swapBytes), "run --auto-swap") {
 		t.Fatalf("--prompt --help should still delegate to auto-swap, got swap=%q real=%q", string(swapBytes), func() string { b, _ := os.ReadFile(realLog); return string(b) }())
+	}
+}
+
+func TestAgyLauncherWrapperUpgradeChecksSupervisorPIDAndUsage(t *testing.T) {
+	app, _, _ := newSessionGuardTestApp(t)
+	gemBin := filepath.Join(app.paths.Home, ".gemini", "bin")
+	if err := os.MkdirAll(gemBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agyBin := filepath.Join(gemBin, "agy")
+	legacyWrapper := `#!/bin/sh
+# Managed by agy-swap session guard
+real_command="` + filepath.Join(gemBin, ".agy.real") + `"
+reload_marker="/tmp/reload"
+auto_swap_marker="/tmp/auto"
+is_hub=0
+is_meta=0
+"$swap_command" --sync-session
+hub_pid=""
+AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+case "$arg" in
+  acp|agent|agents|auth|changelog|config|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+    ;;
+esac
+`
+	if err := os.WriteFile(agyBin, []byte(legacyWrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	app.ensureAgyLauncherGuardForPath(agyBin)
+	upgraded, _ := os.ReadFile(agyBin)
+	text := string(upgraded)
+	if !strings.Contains(text, "AGY_SWAP_SUPERVISOR_PID") || !strings.Contains(text, "|usage)") {
+		t.Fatalf("expected legacy wrapper missing AGY_SWAP_SUPERVISOR_PID/usage to auto-upgrade, got:\n%s", text)
+	}
+}
+
+func TestShouldSkipSyncAndSupervisorAncestorGuards(t *testing.T) {
+	origAnc := supervisorAncestorFunc
+	t.Cleanup(func() { supervisorAncestorFunc = origAnc })
+
+	// 1. AGY_SWAP_SKIP_SYNC=1 without AGY_SWAP_SUPERVISOR_PID preserves legacy internal skip behavior.
+	t.Setenv("AGY_SWAP_SKIP_SYNC", "1")
+	t.Setenv(supervisorPIDEnv, "")
+	if !shouldSkipSyncForEnv() {
+		t.Fatal("expected AGY_SWAP_SKIP_SYNC=1 without AGY_SWAP_SUPERVISOR_PID to skip sync")
+	}
+
+	// 2. AGY_SWAP_SKIP_SYNC=1 WITH dead/non-ancestor AGY_SWAP_SUPERVISOR_PID must NOT skip sync.
+	supervisorAncestorFunc = func(pid int) bool { return pid == 4242 }
+	t.Setenv(supervisorPIDEnv, "99999999")
+	if shouldSkipSyncForEnv() {
+		t.Fatal("expected leaked AGY_SWAP_SKIP_SYNC=1 with non-ancestor AGY_SWAP_SUPERVISOR_PID to stop skipping sync")
+	}
+	t.Setenv(supervisorPIDEnv, "not-a-pid")
+	if shouldSkipSyncForEnv() {
+		t.Fatal("expected malformed AGY_SWAP_SUPERVISOR_PID to stop skipping sync")
+	}
+
+	// 3. Valid live ancestor supervisor PID preserves skip-sync, resolves picker PID, and allows blocked segment.
+	t.Setenv(supervisorPIDEnv, "4242")
+	if !shouldSkipSyncForEnv() {
+		t.Fatal("expected live ancestor AGY_SWAP_SUPERVISOR_PID=4242 to allow skip sync")
+	}
+	if got := resolveTargetSupervisorPID(0); got != 4242 {
+		t.Fatalf("resolveTargetSupervisorPID(0) with ancestor = %d, want 4242", got)
+	}
+
+	// Stale non-ancestor PID must be ignored by resolveTargetSupervisorPID(0),
+	// while explicit --pid flag still overrides.
+	t.Setenv(supervisorPIDEnv, "99999999")
+	if got := resolveTargetSupervisorPID(0); got != 0 {
+		t.Fatalf("resolveTargetSupervisorPID(0) with stale pid = %d, want 0", got)
+	}
+	if got := resolveTargetSupervisorPID(7777); got != 7777 {
+		t.Fatalf("resolveTargetSupervisorPID(7777) explicit flag = %d, want 7777", got)
+	}
+
+	// 4. supervisorBlockedSegment must ignore leaked dead AGY_SWAP_SUPERVISOR_PID.
+	app, _, _ := newSessionGuardTestApp(t)
+	now := time.Now().UTC()
+	if err := WriteSessionStateFile(app.paths, SessionStateRecord{
+		PID:        99999999,
+		Account:    "a@example.com",
+		State:      "blocked",
+		WaitReason: "cooldown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if seg := app.supervisorBlockedSegment(now); seg != "" {
+		t.Fatalf("expected stale supervisor PID not to render blocked segment, got %q", seg)
+	}
+	if err := WriteSessionStateFile(app.paths, SessionStateRecord{
+		PID:        4242,
+		Account:    "a@example.com",
+		State:      "blocked",
+		WaitReason: "cooldown",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(supervisorPIDEnv, strconv.Itoa(4242))
+	if seg := app.supervisorBlockedSegment(now); !strings.Contains(seg, "cooldown") {
+		t.Fatalf("expected live ancestor supervisor PID to render blocked segment, got %q", seg)
 	}
 }

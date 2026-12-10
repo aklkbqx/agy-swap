@@ -33,6 +33,7 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 	row, _ := strconv.Atoi(parts[3])
 	line, x := state.pointerAt(col, row)
 	hit, onTarget := state.hitAt(line, x)
+	rawHitKind := hit.kind
 	switch state.mode {
 	case tuiDialogOpen:
 		if hit.kind != hitButton {
@@ -46,8 +47,12 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 		if hit.kind != hitLang {
 			hit, onTarget = tuiHit{}, false
 		}
-	case tuiForm, tuiSearch:
-		// Under text input modals, never leak footer chip clicks as keystrokes.
+	case tuiForm:
+		if hit.kind != hitAction {
+			hit, onTarget = tuiHit{}, false
+		}
+	case tuiSearch:
+		// Under search input mode, never leak footer chip clicks as keystrokes.
 		hit, onTarget = tuiHit{}, false
 	}
 	now := time.Now()
@@ -90,8 +95,9 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 	double := now.Sub(*ptr.lastTime) < 350*time.Millisecond && absInt(col-*ptr.lastCol) <= 2 && absInt(row-*ptr.lastRow) <= 1
 	*ptr.lastTime, *ptr.lastCol, *ptr.lastRow = now, col, row
 	if !onTarget {
-		// A click beside a dialog, palette, or language switcher closes it, as Esc does.
-		if state.mode == tuiDialogOpen || state.mode == tuiPalette || state.mode == tuiLangPicker {
+		// A click beside a dialog, palette, language switcher, or form closes it, as Esc does.
+		// Never treat footer chip clicks inside tuiForm as keystrokes or form dismissals.
+		if state.mode == tuiDialogOpen || state.mode == tuiPalette || state.mode == tuiLangPicker || (state.mode == tuiForm && rawHitKind != hitChip) {
 			ptr.press("esc")
 		}
 		return false
@@ -171,6 +177,61 @@ func (a *Application) tuiPointer(state *tuiState, key string, ptr *tuiPointerSta
 			}
 		}
 		return false
+	case hitAction:
+		switch {
+		case state.mode == tuiForm && state.form != nil:
+			switch hit.key {
+			case "form-field":
+				if hit.index >= 0 && hit.index < len(state.form.Fields) {
+					already := state.form.Index == hit.index
+					state.form.Index = hit.index
+					if already && len(state.form.Fields[hit.index].Options) > 0 {
+						ptr.press("right")
+						return false
+					}
+				}
+			case "form-submit":
+				ptr.press("ctrl-s")
+				return false
+			case "form-cancel":
+				ptr.press("esc")
+				return false
+			default:
+				return false
+			}
+		case state.mode != tuiBrowse:
+			return false
+		case hit.key == "profile-select":
+			if hit.index == state.profileIndex && double {
+				ptr.press("e")
+				return false
+			}
+			state.profileIndex = hit.index
+			state.beginAnimation("focus", 140*time.Millisecond)
+		case hit.key == "history-select":
+			state.historyIndex = hit.index
+			state.beginAnimation("focus", 140*time.Millisecond)
+		case hit.key == "settings-section":
+			if hit.index == state.settingsIndex && double {
+				ptr.press("enter")
+				return false
+			}
+			state.settingsIndex = hit.index
+			state.beginAnimation("focus", 140*time.Millisecond)
+		case hit.key == "doctor-action":
+			state.doctorIndex = hit.index
+			ptr.press("enter")
+			return false
+		case hit.key == "backup-action":
+			state.backupIndex = hit.index
+			ptr.press("enter")
+			return false
+		case strings.HasPrefix(hit.key, "key:"):
+			ptr.press(strings.TrimPrefix(hit.key, "key:"))
+			return false
+		default:
+			return false
+		}
 	default:
 		return false
 	}

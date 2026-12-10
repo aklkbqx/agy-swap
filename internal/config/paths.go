@@ -69,7 +69,12 @@ type Paths struct {
 	MCPOAuthTokens       string
 	MCPOAuthTokensBackup string
 	MCPOAuthGuardLock    string
+	MCPOAuthGuardState   string
 	SessionsDir          string
+	PaneCheckpointsDir   string
+	RecoveryLedger       string
+	RecoveryLock         string
+	WatchdogState        string
 	ChainsDir            string
 	PoolWake             string
 	LoginInProgress      string
@@ -106,7 +111,12 @@ func DefaultPaths() (Paths, error) {
 		MCPOAuthTokens:       filepath.Join(home, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json"),
 		MCPOAuthTokensBackup: filepath.Join(config, "mcp-oauth-tokens.lkg.bak"),
 		MCPOAuthGuardLock:    filepath.Join(config, ".mcp-oauth-guard.lock"),
+		MCPOAuthGuardState:   filepath.Join(config, "mcp-oauth-guard-state.json"),
 		SessionsDir:          filepath.Join(config, "sessions"),
+		PaneCheckpointsDir:   filepath.Join(config, "pane-checkpoints"),
+		RecoveryLedger:       filepath.Join(config, "recovery-ledger-v1.json"),
+		RecoveryLock:         filepath.Join(config, ".recover.lock"),
+		WatchdogState:        filepath.Join(config, "oom-watchdog-v1.json"),
 		ChainsDir:            filepath.Join(config, "handoffs", "chains"),
 		PoolWake:             filepath.Join(config, ".pool-wake"),
 		LoginInProgress:      filepath.Join(config, ".login-in-progress"),
@@ -168,6 +178,17 @@ func (p Paths) MCPOAuthGuardLockPath() string {
 	return ""
 }
 
+// MCPOAuthGuardStatePath returns the configured MCP OAuth guard state path or derives it from ConfigDir.
+func (p Paths) MCPOAuthGuardStatePath() string {
+	if s := strings.TrimSpace(p.MCPOAuthGuardState); s != "" {
+		return s
+	}
+	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
+		return filepath.Join(dir, "mcp-oauth-guard-state.json")
+	}
+	return ""
+}
+
 // SessionsDirPath returns the configured per-PID sessions directory or derives it from ConfigDir.
 func (p Paths) SessionsDirPath() string {
 	if s := strings.TrimSpace(p.SessionsDir); s != "" {
@@ -175,6 +196,50 @@ func (p Paths) SessionsDirPath() string {
 	}
 	if dir := strings.TrimSpace(p.ConfigDir); dir != "" {
 		return filepath.Join(dir, "sessions")
+	}
+	return ""
+}
+
+// PaneCheckpointsDirPath returns the configured per-pane checkpoint directory or derives it from ConfigDir.
+func (p Paths) PaneCheckpointsDirPath() string {
+	if s := strings.TrimSpace(p.PaneCheckpointsDir); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, "pane-checkpoints")
+	}
+	return ""
+}
+
+// RecoveryLedgerPath returns the configured recovery ledger path or derives it from ConfigDir.
+func (p Paths) RecoveryLedgerPath() string {
+	if s := strings.TrimSpace(p.RecoveryLedger); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, "recovery-ledger-v1.json")
+	}
+	return ""
+}
+
+// RecoveryLockPath returns the configured crash-recovery lock path or derives it from ConfigDir.
+func (p Paths) RecoveryLockPath() string {
+	if s := strings.TrimSpace(p.RecoveryLock); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, ".recover.lock")
+	}
+	return ""
+}
+
+// WatchdogStatePath returns the configured pre-OOM watchdog state path or derives it from ConfigDir.
+func (p Paths) WatchdogStatePath() string {
+	if s := strings.TrimSpace(p.WatchdogState); s != "" {
+		return s
+	}
+	if dir := p.fallbackConfigDir(); dir != "" {
+		return filepath.Join(dir, "oom-watchdog-v1.json")
 	}
 	return ""
 }

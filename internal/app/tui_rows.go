@@ -472,10 +472,37 @@ func tuiLedgerLongestEmail(state *tuiState) int {
 	return longest
 }
 
+func tuiLedgerHasWideTier(state *tuiState) bool {
+	if state == nil || state.accounts == nil {
+		return false
+	}
+	for _, email := range state.visibleEmails() {
+		acc, ok := state.accounts.Get(email)
+		if !ok {
+			continue
+		}
+		if visibleWidth(accountTierBadgeForWidth(acc, 9)) > 8 {
+			return true
+		}
+	}
+	return false
+}
+
 // tuiLedgerRowMetricsFor splits a ledger row into columns. The email column
 // opens at the width of the longest email (capped) and only when the name
 // column keeps a readable width beside it.
 func tuiLedgerRowMetricsFor(rowW, longestEmail int) tuiLedgerRowMetrics {
+	return tuiLedgerRowMetricsWithTier(rowW, longestEmail, false)
+}
+
+func tuiLedgerColumnGaps(rowW int) (afterName, afterTier string) {
+	if rowW >= 84 {
+		return "   ", "   "
+	}
+	return "  ", "  "
+}
+
+func tuiLedgerRowMetricsWithTier(rowW, longestEmail int, wideTier bool) tuiLedgerRowMetrics {
 	railW := 10
 	switch {
 	case rowW < 74:
@@ -485,13 +512,16 @@ func tuiLedgerRowMetricsFor(rowW, longestEmail int) tuiLedgerRowMetrics {
 	}
 	poolCellW := 4 + 1 + railW
 	tierW, resetW, stateW := 6, 8, 12
-	if rowW >= 84 {
+	if wideTier && rowW >= 88 {
+		tierW = 9
+	} else if rowW >= 84 {
 		tierW = 8
 	}
 	if rowW < 86 {
 		stateW, resetW = 10, 7
 	}
-	fixedW := 4 + tierW + 2 + poolCellW + 2 + poolCellW + 2 + resetW + 2 + stateW + 2
+	afterName, afterTier := tuiLedgerColumnGaps(rowW)
+	fixedW := 4 + tierW + len(afterName) + poolCellW + len(afterTier) + poolCellW + 2 + resetW + 2 + stateW + 2
 	nameW := maxInt(8, rowW-fixedW)
 	emailW := minInt(longestEmail, ledgerEmailMaxW)
 	showEmail := emailW > 0 && rowW >= 96 && nameW-(emailW+1) >= 14
@@ -517,6 +547,9 @@ func tuiLedgerPoolCell(p palette, view tuiAccountView, id string, railW, poolCel
 	}
 	pv, ok := findPool(view.pools, id)
 	if !ok {
+		if id == poolThirdParty && view.thirdPartyExcluded {
+			return fitVisible(muted+" n/a "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
+		}
 		return fitVisible(muted+"  —  "+p.Track+strings.Repeat("─", railW)+p.Reset, poolCellW, p)
 	}
 	tone := tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
@@ -584,7 +617,7 @@ func (a *Application) tuiHorizonLedgerRow(state *tuiState, m tuiLedgerRowMetrics
 	}
 	resetCell := fitVisible(resetFg+tuiLedgerResetText(view, lang, m.resetW, now)+p.Reset, m.resetW, p)
 
-	stText := view.status.localized(lang)
+	stText := tuiAccountLocalizedStatus(view, lang)
 	stFg := a.tuiStatusColor(view.status)
 	switch {
 	case view.active && view.status == statusReady:
@@ -598,7 +631,8 @@ func (a *Application) tuiHorizonLedgerRow(state *tuiState, m tuiLedgerRowMetrics
 	}
 	stCell := stFg + boldIf + stText + p.Reset
 	padState := strings.Repeat(" ", maxInt(0, m.stateW-visibleWidth(stCell))) + stCell
-	raw := "  " + tuiStatusGlyph(view, p) + " " + nameStr + emailCell + "  " + tierStr + "  " + gemCell + "  " + cgCell + "  " + resetCell + "  " + padState
+	afterName, afterTier := tuiLedgerColumnGaps(m.rowW)
+	raw := "  " + tuiStatusGlyph(view, p) + " " + nameStr + emailCell + afterName + tierStr + afterTier + gemCell + "  " + cgCell + "  " + resetCell + "  " + padState
 	hovered := state.hover.kind == hitAccount && strings.EqualFold(state.hover.key, email)
 	return a.applyLedgerRowSurface(raw, m.rowW, view.selected, hovered)
 }
@@ -611,12 +645,16 @@ func tuiScrollFocusTop(hits []string, selIdx, maxRows int) int {
 }
 
 func (a *Application) tuiHorizonAllTabularRows(state *tuiState, rowW int, lang string, now time.Time) ([]string, []string) {
-	m := tuiLedgerRowMetricsFor(rowW, tuiLedgerLongestEmail(state))
+	m := tuiLedgerRowMetricsWithTier(rowW, tuiLedgerLongestEmail(state), tuiLedgerHasWideTier(state))
 	ready, attention := state.partitionedEmails()
 	var allRows, allHits []string
 	sections := groupAccountEmailsByTier(state.accounts, ready)
 	if shouldShowTierGroupHeaders(sections) {
-		for _, sec := range sections {
+		for secIdx, sec := range sections {
+			if secIdx > 0 {
+				allRows = append(allRows, strings.Repeat(" ", rowW))
+				allHits = append(allHits, "")
+			}
 			allRows = append(allRows, a.tuiTierGroupDividerRow(sec.Group, len(sec.Emails), rowW))
 			allHits = append(allHits, "")
 			for _, email := range sec.Emails {
@@ -797,6 +835,13 @@ func (a *Application) tuiHorizonCompactRowsHits(state *tuiState, width, maxRows 
 		return a.tuiScrollWindow(rows, offset, maxRows, width), hits
 	}
 	return rows[offset:minInt(len(rows), offset+maxRows)], hits
+}
+
+func tuiAccountLocalizedStatus(view tuiAccountView, lang string) string {
+	if view.status == statusGeminiOnly && view.thirdPartyExcluded && view.geminiRestricted {
+		return tuiT(lang, "status_gemini_limited")
+	}
+	return view.status.localized(lang)
 }
 
 func (s tuiAccountStatus) localized(lang string) string {

@@ -105,6 +105,16 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 	if len(argv) > 0 && argv[0] == "serve" {
 		return a.cmdServe(ctx, argv[1:])
 	}
+	if len(argv) > 0 && argv[0] == "recover" {
+		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+		return a.cmdRecover(cmdCtx, argv[1:])
+	}
+	if len(argv) > 0 && argv[0] == "watchdog" {
+		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+		return a.cmdWatchdog(cmdCtx, argv[1:])
+	}
 	if isExtendedCommand(argv) {
 		a.syncQuotaSettings()
 		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -224,7 +234,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
                  doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
-                 history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,install-agy,donate} ...
+                 history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,recover,watchdog,install-agy,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
 
@@ -248,7 +258,9 @@ extended commands:
   alias/tag          Create account aliases and searchable tags
   profile/bind        Define project profiles and directory bindings
   recommend          Explain the safest account choice; --apply is opt-in
-  statusline          Render or install a JSON-driven statusline
+  statusline          Render, configure, or switch accounts via statusline
+  click-handler       Manage silent OS handler for agy-swap:// statusline clicks
+  click-debug         Inspect live click-to-switch state and sanitized debug trace (--clear)
   watch/history       Poll quota, notify on thresholds, and inspect bounded history
   stats/forecast      Summarize history and show reset forecasts
   backup/metrics      Export/import backups and expose local Prometheus metrics
@@ -258,6 +270,8 @@ extended commands:
   logs                Show recent supervisor diagnostic journal events
   auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
   serve               Run the loopback multi-provider swap daemon ('serve plist' prints LaunchAgent XML)
+  recover             Resume interrupted SysHold agy sessions with slot cap & crash breaker
+  watchdog            Monitor macOS memory pressure and park idle sessions before OOM
   install-agy         Download, verify, and install the Antigravity CLI (agy)
   donate              Show GitHub Sponsors support link (--open)
   completion          Print bash, zsh, fish, or PowerShell completion

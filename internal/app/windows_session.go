@@ -14,6 +14,57 @@ import (
 // CRED_MAX_CREDENTIAL_BLOB_SIZE, in bytes (wincred.h).
 const windowsCredentialBlobLimit = 2560
 
+func isAntigravityWindowsCredentialUser(user string) bool {
+	switch user {
+	case "antigravity", "antigravity-cli", "jetski":
+		return true
+	default:
+		return false
+	}
+}
+
+// isAntigravityWindowsCredentialTarget reports whether a Windows Credential
+// Manager entry could hold an active Antigravity/Gemini CLI OAuth session,
+// explicitly excluding agy-swap's own vault entries and unrelated OS credentials.
+func isAntigravityWindowsCredentialTarget(targetName, userName string) bool {
+	target := strings.ToLower(strings.TrimSpace(targetName))
+	user := strings.ToLower(strings.TrimSpace(userName))
+	if target == "" && user == "" {
+		return false
+	}
+	if strings.Contains(target, "agy-swap") || strings.Contains(user, "agy-swap") {
+		return false
+	}
+	for _, excludedPrefix := range []string{"git:", "vscode:", "gh:", "npm:", "docker:"} {
+		if strings.HasPrefix(target, excludedPrefix) {
+			return false
+		}
+	}
+	if strings.Contains(target, "antigravity") || strings.Contains(target, "jetski") || isAntigravityWindowsCredentialUser(user) {
+		return true
+	}
+	return strings.Contains(target, "gemini-cli") ||
+		strings.HasPrefix(target, "gemini:") ||
+		strings.HasPrefix(target, "gemini/")
+}
+
+// windowsCredentialTargetPriority ranks candidate Windows Credential Manager
+// targets when CredEnumerateW discovers multiple valid Antigravity sessions.
+func windowsCredentialTargetPriority(targetName, userName string) int {
+	target := strings.ToLower(strings.TrimSpace(targetName))
+	user := strings.ToLower(strings.TrimSpace(userName))
+	if !isAntigravityWindowsCredentialTarget(target, user) {
+		return 0
+	}
+	if target == "gemini:antigravity" || target == "gemini/antigravity" {
+		return 3
+	}
+	if strings.Contains(target, "antigravity") || strings.Contains(target, "jetski") || isAntigravityWindowsCredentialUser(user) {
+		return 2
+	}
+	return 1
+}
+
 // decodeWindowsCredentialBlob normalizes raw bytes read from Windows Credential
 // Manager into a trimmed UTF-8 string. It handles plain UTF-8, UTF-8 with BOM or
 // trailing NUL bytes, and UTF-16LE blobs (with or without BOM) written by Win32,

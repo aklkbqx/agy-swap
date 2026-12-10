@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func selectionState() (*Application, *tuiState) {
@@ -79,11 +80,13 @@ func TestTheGraysAreOneRampAboveABlackBody(t *testing.T) {
 			t.Fatalf("%v is not a cool gray (blue ≥ green ≥ red)", c)
 		}
 	}
-	t.Setenv("COLORTERM", "")
+	clearTrueColorEnv(t)
 	t.Setenv("TERM", "xterm-256color")
 	p = makePalette(true)
-	if p.BodyBg == "" || p.BarBg == p.SelectBg || p.SelectBg == p.KeyBg {
-		t.Fatalf("256-colour ramp collapses: %q %q %q %q", p.BodyBg, p.BarBg, p.SelectBg, p.KeyBg)
+	if p.BodyBg == "" || p.StatBg == "" || p.WellBg == "" ||
+		p.StatBg == p.BodyBg || p.BodyBg == p.BarBg || p.BarBg == p.SelectBg || p.SelectBg == p.KeyBg {
+		t.Fatalf("256-colour ramp collapses: well=%q stat=%q body=%q bar=%q sel=%q key=%q",
+			p.WellBg, p.StatBg, p.BodyBg, p.BarBg, p.SelectBg, p.KeyBg)
 	}
 }
 
@@ -91,21 +94,186 @@ func TestTheBodyIsPaintedBlackEdgeToEdge(t *testing.T) {
 	a, state := barApp()
 	a.p.BodyBg = "\x1b[48;5;232m"
 	lines := a.tuiLines(state, 98, 40)
-	for i := state.bodyTop; i < len(lines)-4; i++ {
-		line := lines[i]
-		if !strings.HasPrefix(line, a.p.BodyBg) && !strings.HasPrefix(line, "\x1b[48;") {
-			t.Fatalf("body row %d does not start black: %q", i, line)
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "\x1b[48;") {
+			t.Fatalf("row %d does not start with explicit background: %q", i, line)
 		}
 		if strings.Contains(line, "\x1b[49m") {
-			t.Fatalf("body row %d leaked default bg reset: %q", i, line)
+			t.Fatalf("row %d leaked default bg reset: %q", i, line)
 		}
 		rest := strings.TrimSuffix(line, "\x1b[0m")
 		for j := strings.Index(rest, "\x1b[0m"); j >= 0; j = strings.Index(rest, "\x1b[0m") {
 			rest = rest[j+len("\x1b[0m"):]
 			if !strings.HasPrefix(rest, "\x1b[48;") {
-				t.Fatalf("body row %d drops back to the terminal colour after a reset: %q", i, line)
+				t.Fatalf("row %d drops back to the terminal colour after a reset: %q", i, line)
 			}
 		}
+	}
+}
+
+func TestDialogSlidingButtonsKeepPanelBg(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string
+	}{
+		{name: "truecolor", env: "truecolor"},
+		{name: "256color", env: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTrueColorEnv(t)
+			t.Setenv("NO_COLOR", "")
+			t.Setenv("TERM", "xterm-256color")
+			if tc.env != "" {
+				t.Setenv("COLORTERM", tc.env)
+			}
+			a, state := selectionState()
+			a.p = makePalette(true)
+			a.color = true
+			state.motionEnabled = true
+			state.openDialog(confirmDialog("switch", "beta@example.invalid", "Beta User"))
+			state.modalOpenedAt = time.Time{}
+			// Trigger mid-flight tuiSlidingButtons via chosen=0.5 (dialog:switch from 1 -> 0).
+			d := state.dialog
+			d.Index = 0
+			_ = state.follow("dialog:switch", 1, tuiMotionSlide, poolNow)
+			a.renderClock = func() time.Time { return poolNow.Add(tuiMotionSlide / 2) }
+
+			lines := a.tuiLines(state, 98, 34)
+			for i, line := range lines {
+				if strings.Contains(line, "\x1b[49m") {
+					t.Fatalf("row %d leaked \\x1b[49m during sliding buttons: %q", i, line)
+				}
+				if strings.Contains(stripEscapes(line), "Switch") && strings.Contains(stripEscapes(line), "Cancel") {
+					// Inside the modal border, button spacing must stay on PanelBg (not punched to BodyBg).
+					if strings.Contains(line, a.p.BodyBg+"  ") && strings.Contains(line, a.p.PanelBg) {
+						_, inside, _ := strings.Cut(line, a.p.PanelBg)
+						if idx := strings.Index(inside, a.p.BodyBg); idx >= 0 && strings.Contains(inside[idx:], a.p.PanelBg) {
+							t.Fatalf("dialog button row %d punched BodyBg hole inside PanelBg: %q", i, line)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func hasExplicitForegroundForSubstring(line, target string) bool {
+	idx := strings.Index(stripEscapes(line), target)
+	if idx < 0 {
+		return false
+	}
+	fg := ""
+	byteIdx := 0
+	for len(line) > 0 {
+		if size := ansiPrefixLen(line); size > 0 {
+			code := line[:size]
+			switch {
+			case code == "\x1b[0m" || code == "\x1b[m" || code == "\x1b[39m":
+				fg = ""
+			case strings.HasPrefix(code, "\x1b[38;"):
+				fg = code
+			case len(code) >= 4 && code[0] == '\x1b' && code[1] == '[':
+				inner := code[2 : len(code)-1]
+				if len(inner) == 2 && ((inner[0] == '3' && inner[1] >= '0' && inner[1] <= '7') || (inner[0] == '9' && inner[1] >= '0' && inner[1] <= '7')) {
+					fg = code
+				}
+			}
+			line = line[size:]
+			continue
+		}
+		if byteIdx >= idx {
+			return fg != ""
+		}
+		_, size := utf8.DecodeRuneInString(line)
+		byteIdx += size
+		line = line[size:]
+	}
+	return false
+}
+
+func TestHorizonChromeUsesExplicitFgAndNoLegacyOrange(t *testing.T) {
+	clearTrueColorEnv(t)
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("COLORTERM", "truecolor")
+	p := makePalette(true)
+	a := &Application{Version: "3.0.2", p: p, color: true, renderClock: func() time.Time { return poolNow }}
+
+	// Empty state welcome copy must have explicit FG and zero p.Orange.
+	emptyState := newTUIState(NewAccounts(), "")
+	welcome := a.tuiLines(emptyState, 98, 34)
+	welcomeJoined := strings.Join(welcome, "\n")
+	if strings.Contains(welcomeJoined, p.Orange) {
+		t.Fatalf("welcome screen emitted legacy p.Orange")
+	}
+	for _, sub := range []string{"No saved accounts yet.", "to sign in", "Your tokens go to a private local vault"} {
+		found := false
+		for _, line := range welcome {
+			if strings.Contains(stripEscapes(line), sub) {
+				found = true
+				if !hasExplicitForegroundForSubstring(line, sub) {
+					t.Fatalf("welcome text %q missing explicit foreground color: %q", sub, line)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("welcome text %q not found", sub)
+		}
+	}
+
+	// Help lines, dialog lines, form lines, and subviews must have explicit FG and zero p.Orange.
+	helpLines := a.tuiHelpLines(80)
+	if !hasExplicitForegroundForSubstring(helpLines[4], "KEYBOARD GUIDE") || !hasExplicitForegroundForSubstring(helpLines[5], "Move through accounts") {
+		t.Fatalf("help lines missing explicit foreground color: %q / %q", helpLines[4], helpLines[5])
+	}
+
+	d := confirmDialog("switch", "work@studio.dev", "Studio")
+	dlgLines := a.tuiDialogLines(&d)
+	if !hasExplicitForegroundForSubstring(dlgLines[0], "Switch to Studio") || !hasExplicitForegroundForSubstring(dlgLines[2], "Antigravity will use") {
+		t.Fatalf("dialog lines missing explicit foreground color: %q / %q", dlgLines[0], dlgLines[2])
+	}
+
+	emptyState.form = &tuiFormState{Title: "Add Profile", Fields: []tuiFormField{{Label: "Name", Value: "work"}}}
+	formLines := a.tuiFormLines(emptyState, 80)
+	if strings.Contains(strings.Join(formLines, "\n"), p.Orange) {
+		t.Fatalf("form lines emitted legacy p.Orange")
+	}
+	if !hasExplicitForegroundForSubstring(formLines[0], "Add Profile") || !hasExplicitForegroundForSubstring(formLines[2], "work") {
+		t.Fatalf("form lines missing explicit foreground color: %#v", formLines)
+	}
+
+	emptyState.settingsLoaded = true
+	profRows := a.tuiProfileViewRows(emptyState, 80, 20)
+	if len(profRows) < 3 || !hasExplicitForegroundForSubstring(profRows[2], stripEscapes(profRows[2])) {
+		t.Fatalf("profiles subview prompt missing explicit foreground: %#v", profRows)
+	}
+	for _, check := range []struct {
+		name  string
+		lines []string
+		sub   string
+	}{
+		{name: "profiles", lines: profRows, sub: "No profiles yet."},
+		{name: "history", lines: a.tuiHistoryViewRows(emptyState, 80, 20), sub: "History is written"},
+		{name: "settings", lines: a.tuiSettingsViewRows(emptyState, 80, 20), sub: "Policy"},
+		{name: "backup", lines: a.tuiBackupViewRows(emptyState, 80, 20), sub: "Export a metadata-only"},
+	} {
+		found := false
+		for _, line := range check.lines {
+			if strings.Contains(stripEscapes(line), check.sub) {
+				found = true
+				if !hasExplicitForegroundForSubstring(line, check.sub) {
+					t.Fatalf("%s subview line missing explicit foreground for %q: %q", check.name, check.sub, line)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("%s subview missing %q", check.name, check.sub)
+		}
+	}
+
+	emptyState.dragging = true
+	if got := a.tuiGripColor(emptyState, hitRule); got == p.Orange {
+		t.Fatalf("tuiGripColor returned legacy p.Orange when dragging")
 	}
 }
 

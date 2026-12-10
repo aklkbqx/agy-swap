@@ -187,10 +187,20 @@ func (p *swarmActivityProbe) pausedCount() int {
 	return p.tracker.PausedWorkers()
 }
 
+// hasSwarmDrainWork reports whether the session has active or paused swarm work
+// that warrants running Stage 1/2 drain before compacting or swapping. Standalone
+// subagents outside a swarm do not qualify.
+func hasSwarmDrainWork(snap SwarmActivitySnapshot) bool {
+	return snap.ActiveWorkers > 0 || (snap.HasSwarm && snap.ActiveSubagents > 0) || snap.PausedWorkers > 0
+}
+
 // computeSwarmDrainThresholdPct raises the proactive pre-compact quota
-// threshold when active swarm workers or live subagents are in flight so the
+// threshold when active swarm workers or swarm subagents are in flight so the
 // coordinator has enough remaining headroom to drain cleanly before swapping.
 func computeSwarmDrainThresholdPct(basePreCompactPct int, snap SwarmActivitySnapshot) int {
+	if !snap.HasSwarm && snap.ActiveWorkers <= 0 {
+		return basePreCompactPct
+	}
 	active := max(0, snap.ActiveWorkers) + max(0, snap.ActiveSubagents)
 	if active == 0 {
 		return basePreCompactPct
@@ -250,7 +260,11 @@ func parseSwarmMembersJSON(raw []byte, set *HandoffRedactionSet) []SwarmMemberRe
 		}
 	case map[string]any:
 		foundList := false
+		sawWrapperKey := false
 		for _, k := range []string{"members", "roster", "agents", "workers"} {
+			if _, exists := typed[k]; exists {
+				sawWrapperKey = true
+			}
 			if list := getSlice(typed[k]); len(list) > 0 {
 				foundList = true
 				for _, elem := range list {
@@ -260,27 +274,14 @@ func parseSwarmMembersJSON(raw []byte, set *HandoffRedactionSet) []SwarmMemberRe
 				}
 				break
 			}
+			if nested := getMap(typed[k]); len(nested) > 0 {
+				foundList = true
+				entries = appendNamedMemberMapEntries(entries, nested)
+				break
+			}
 		}
-		if !foundList {
-			keys := make([]string, 0, len(typed))
-			for k := range typed {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				if m := getMap(typed[k]); m != nil {
-					if firstNonEmptyText(m["name"], m["id"]) == "" {
-						cloned := make(map[string]any, len(m)+1)
-						for mk, mv := range m {
-							cloned[mk] = mv
-						}
-						cloned["name"] = k
-						entries = append(entries, cloned)
-					} else {
-						entries = append(entries, m)
-					}
-				}
-			}
+		if !foundList && !sawWrapperKey {
+			entries = appendNamedMemberMapEntries(entries, typed)
 		}
 	}
 
@@ -304,6 +305,31 @@ func parseSwarmMembersJSON(raw []byte, set *HandoffRedactionSet) []SwarmMemberRe
 		return members[i].ConversationID < members[j].ConversationID
 	})
 	return members
+}
+
+func appendNamedMemberMapEntries(entries []map[string]any, raw map[string]any) []map[string]any {
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		m := getMap(raw[k])
+		if m == nil {
+			continue
+		}
+		if firstNonEmptyText(m["name"], m["member_name"], m["memberName"], m["id"]) == "" {
+			cloned := make(map[string]any, len(m)+1)
+			for mk, mv := range m {
+				cloned[mk] = mv
+			}
+			cloned["name"] = k
+			entries = append(entries, cloned)
+			continue
+		}
+		entries = append(entries, m)
+	}
+	return entries
 }
 
 func decodeSwarmMemberMap(m map[string]any, set *HandoffRedactionSet) SwarmMemberRecord {

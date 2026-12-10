@@ -41,7 +41,9 @@ func TestSiteStoryFramesTerminalEnvironment(t *testing.T) {
 			for _, entry := range os.Environ() {
 				key, _, _ := strings.Cut(entry, "=")
 				switch key {
-				case "TERM", "COLORTERM", "NO_COLOR", "AGY_SWAP_UPDATE_STORY_FRAMES":
+				case "TERM", "COLORTERM", "NO_COLOR", "AGY_SWAP_UPDATE_STORY_FRAMES",
+					"TERM_PROGRAM", "WT_SESSION", "KONSOLE_VERSION", "VTE_VERSION",
+					"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "AGY_SWAP_TRUECOLOR":
 					continue
 				}
 				cmd.Env = append(cmd.Env, entry)

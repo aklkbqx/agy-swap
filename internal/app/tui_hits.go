@@ -26,6 +26,7 @@ const (
 	hitPalette                         // a palette row; index is the action
 	hitTab                             // a centered masthead view tab; key is view id
 	hitLang                            // a language switcher row; index is locale index
+	hitAction                          // an interactive subview row, action pill, or form control
 )
 
 type tuiHit struct {
@@ -76,6 +77,11 @@ func (s *tuiState) pointerAt(col, row int) (line, x int) {
 // hovering says the pointer rests on this target.
 func (s *tuiState) hovering(kind tuiHitKind, key string) bool {
 	return s.hover.kind == kind && s.hover.key == key
+}
+
+// hoveringIndex says the pointer rests on a specific indexed item.
+func (s *tuiState) hoveringIndex(kind tuiHitKind, key string, index int) bool {
+	return s != nil && s.hover.kind == kind && s.hover.key == key && s.hover.index == index
 }
 
 // tuiKeyChip is a key hint drawn in the footer: what it shows and where.
@@ -257,7 +263,7 @@ func pointerShape(kind tuiHitKind) string {
 		return "ew-resize"
 	case hitRule:
 		return "ns-resize"
-	case hitAccount, hitChip, hitButton, hitPalette, hitScrollbar, hitTab, hitLang:
+	case hitAccount, hitChip, hitButton, hitPalette, hitScrollbar, hitTab, hitLang, hitAction:
 		return "pointer"
 	}
 	return "default"

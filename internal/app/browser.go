@@ -50,6 +50,16 @@ func (a *Application) openVerification(ctx context.Context, account Account) (st
 // w key and the palette both use it.
 func (a *Application) tuiVerifySelected(ctx context.Context, state *tuiState) {
 	_, account, ok := state.selectedAccount()
+	if state != nil && state.view == tuiViewDoctor && state.accounts != nil {
+		for _, em := range state.accounts.Order {
+			if acc := state.accounts.ByEmail[em]; acc != nil {
+				if _, needs := accountEligibility(acc); needs {
+					account, ok = acc, true
+					break
+				}
+			}
+		}
+	}
 	if !ok {
 		state.message, state.messageType = "Select an account first.", "warning"
 		return

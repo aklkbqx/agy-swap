@@ -23,7 +23,7 @@ func TestPhaseBCircuitBreakerPerAccountAndPoolReset(t *testing.T) {
 		if reason, tripped := st.recordSwapTransitionAndCheckPingPong("a@example.invalid", "b@example.invalid", "quota", 900, now); tripped {
 			t.Fatalf("first swap should not trip: %q", reason)
 		}
-		accA := seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 100, 100, now.Add(5*time.Minute))
+		accA := seedDualWindowPoolAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 100, now.Add(5*time.Minute), 100, now.Add(5*24*time.Hour), now.Add(6*time.Minute))
 		reason, tripped := st.recordSwapTransitionAndCheckPingPongWithReset(
 			"b@example.invalid", "a@example.invalid", "quota", 900, now.Add(10*time.Minute),
 			func(prevAt time.Time) bool {

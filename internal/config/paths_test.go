@@ -16,6 +16,7 @@ func TestDefaultPathsV3Fields(t *testing.T) {
 		"MCPOAuthTokens":       {paths.MCPOAuthTokens, filepath.Join(paths.Home, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json")},
 		"MCPOAuthTokensBackup": {paths.MCPOAuthTokensBackup, filepath.Join(paths.ConfigDir, "mcp-oauth-tokens.lkg.bak")},
 		"MCPOAuthGuardLock":    {paths.MCPOAuthGuardLock, filepath.Join(paths.ConfigDir, ".mcp-oauth-guard.lock")},
+		"MCPOAuthGuardState":   {paths.MCPOAuthGuardState, filepath.Join(paths.ConfigDir, "mcp-oauth-guard-state.json")},
 		"SessionsDir":          {paths.SessionsDir, filepath.Join(paths.ConfigDir, "sessions")},
 		"ChainsDir":            {paths.ChainsDir, filepath.Join(paths.ConfigDir, "handoffs", "chains")},
 		"PoolWake":             {paths.PoolWake, filepath.Join(paths.ConfigDir, ".pool-wake")},
@@ -48,6 +49,9 @@ func TestPathsFallbackResolvers(t *testing.T) {
 	if got, want := partial.MCPOAuthGuardLockPath(), filepath.Join(cfg, ".mcp-oauth-guard.lock"); got != want {
 		t.Errorf("MCPOAuthGuardLockPath() = %q, want %q", got, want)
 	}
+	if got, want := partial.MCPOAuthGuardStatePath(), filepath.Join(cfg, "mcp-oauth-guard-state.json"); got != want {
+		t.Errorf("MCPOAuthGuardStatePath() = %q, want %q", got, want)
+	}
 	if got, want := partial.SessionsDirPath(), filepath.Join(cfg, "sessions"); got != want {
 		t.Errorf("SessionsDirPath() = %q, want %q", got, want)
 	}
@@ -62,7 +66,7 @@ func TestPathsFallbackResolvers(t *testing.T) {
 	}
 
 	empty := Paths{}
-	if empty.BootGateLockPath() != "" || empty.MCPOAuthTokensPath() != "" || empty.SessionsDirPath() != "" || empty.ChainsDirPath() != "" || empty.PoolWakePath() != "" || empty.LoginInProgressPath() != "" {
+	if empty.BootGateLockPath() != "" || empty.MCPOAuthTokensPath() != "" || empty.MCPOAuthGuardStatePath() != "" || empty.SessionsDirPath() != "" || empty.ChainsDirPath() != "" || empty.PoolWakePath() != "" || empty.LoginInProgressPath() != "" {
 		t.Fatalf("empty Paths resolvers should return empty strings, got %+v", empty)
 	}
 }

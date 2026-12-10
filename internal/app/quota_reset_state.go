@@ -36,25 +36,7 @@ type effectivePoolState struct {
 // using the raw (zero-time) snapshot so poolCooldownDetails never recurses back
 // into effectivePoolResetStates via accountFamilyRemainingPct.
 func isLogLimitSupersededByRawSnapshot(account Account, limit map[string]any) bool {
-	if account == nil || limit == nil || getString(limit, "source") != "log" {
-		return false
-	}
-	snapshot := getMap(account["quota_snapshot"])
-	if snapshot == nil {
-		return false
-	}
-	snapObs, err1 := parseUTC(getString(snapshot, "observed_at"))
-	limitObs, err2 := parseUTC(getString(limit, "observed_at"))
-	if err1 != nil || err2 != nil || !snapObs.After(limitObs) {
-		return false
-	}
-	limitFamily := getString(limit, "family")
-	wait, matched := quotaWait(account, snapObs, limitFamily)
-	if !matched || wait > 0 {
-		return false
-	}
-	pct, known := rawAccountFamilyRemainingPct(account, limitFamily)
-	return known && pct >= 5.0
+	return isLimitSupersededBySnapshot(account, limit, rawAccountFamilyRemainingPct)
 }
 
 type poolCooldownInfo struct {
@@ -85,7 +67,9 @@ func poolCooldownDetails(account Account, poolID string, now time.Time) poolCool
 			info.maxWait = limit.Remaining
 		}
 		limitObs, obsErr := parseUTC(getString(limit.Limit, "observed_at"))
-		if obsErr == nil && (snapObs.IsZero() || !limitObs.Before(snapObs)) {
+		isFreshAuto429 := getString(limit.Limit, "source") == cooldown429Source &&
+			obsErr == nil && !snapObs.IsZero() && snapObs.Sub(limitObs) < auto429SnapshotSupersedeMinAge
+		if (obsErr == nil && (snapObs.IsZero() || !limitObs.Before(snapObs))) || isFreshAuto429 {
 			info.hasFresher = true
 			if limit.Remaining > info.fresherWait {
 				info.fresherWait = limit.Remaining

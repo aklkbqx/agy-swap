@@ -2,7 +2,7 @@
 # Install the native agy-swap binary. No Python runtime is required.
 set -euo pipefail
 
-VERSION="${AGY_SWAP_VERSION:-3.0.3}"
+VERSION="${AGY_SWAP_VERSION:-3.1.0}"
 VERSION="${VERSION#v}"
 TARGET_DIR="${AGY_SWAP_TARGET_DIR:-${HOME}/.local/bin}"
 TARGET_FILE="${TARGET_DIR}/agy-swap"
@@ -197,6 +197,7 @@ if ! mv -f "${tmp_dir}/${asset_name}" "$TARGET_FILE"; then
   exit 1
 fi
 rm -f "${TARGET_FILE}.bak"
+ln -sf "$(basename "$TARGET_FILE")" "${TARGET_DIR}/agy-statusline"
 
 trap - EXIT
 rm -rf "$tmp_dir"
@@ -204,6 +205,7 @@ rm -rf "$tmp_dir"
 "$TARGET_FILE" --sync-session >/dev/null 2>&1 || true
 
 printf "  %b✓%b Installed binary to %b%s%b\n" "$GREEN" "$NC" "$BOLD" "$TARGET_FILE" "$NC"
+printf "  %b✓%b Linked companion CLI at %b%s%b -> %s\n" "$GREEN" "$NC" "$BOLD" "${TARGET_DIR}/agy-statusline" "$NC" "$(basename "$TARGET_FILE")"
 if [[ ":${PATH}:" != *":${TARGET_DIR}:"* ]]; then
   printf "\n%bNote: %s is not in your current PATH. Add this line to your shell profile (~/.zshrc or ~/.bashrc):%b\n" "$YELLOW" "$TARGET_DIR" "$NC"
   printf '  export PATH="%s:$PATH"\n' "$TARGET_DIR"

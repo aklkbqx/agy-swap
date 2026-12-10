@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -60,20 +62,23 @@ func TestHorizonV7MastheadShowsArchLogoCenteredTabsAndLangChip(t *testing.T) {
 	}
 
 	topPlain := stripEscapes(strings.Join(lines[:4], "\n"))
-	for _, want := range []string{"━━┓──·", "  ┗━━●", "agy/swap", "v2.28.0", "Accounts", "Profiles", "History", "Settings", "Doctor", "work@studio.dev", "L:EN"} {
+	for _, want := range []string{"━━┓──·", "  ┗━━●", "agy/swap", "v2.28.0", "◉", "◫", "◷", "❖", "✚", "▣", "work@studio.dev", "L:EN"} {
 		if !strings.Contains(topPlain, want) {
 			t.Fatalf("masthead missing %q:\n%s", want, topPlain)
 		}
 	}
-	// Active tab underline appears under Accounts, and hairline sits on row 3 (state.bodyTop - 1).
-	if !strings.Contains(stripEscapes(lines[2]), "━━━━━━━━") {
+	// Active tab underline appears under Accounts; bodyTop starts at row 4 after the half-row spacer.
+	if !strings.Contains(stripEscapes(lines[2]), "━━━") {
 		t.Fatalf("expected Cobalt underline on active tab row 2: %q", stripEscapes(lines[2]))
 	}
 	if state.bodyTop != 4 {
-		t.Fatalf("tall 34-row terminal bodyTop = %d, want 4 (3 masthead rows + 1 hairline)", state.bodyTop)
+		t.Fatalf("tall 34-row terminal bodyTop = %d, want 4 (top pad + 2 masthead rows + 1 half-row spacer)", state.bodyTop)
 	}
-	if !strings.Contains(stripEscapes(lines[3]), strings.Repeat("─", 20)) {
-		t.Fatalf("row 3 should be the hairline divider: %q", stripEscapes(lines[3]))
+	if strings.Contains(stripEscapes(lines[3]), "────────") {
+		t.Fatalf("row 3 must not draw a static horizontal hairline: %q", stripEscapes(lines[3]))
+	}
+	if statusLines := a.tuiStatusLines(state, 108); len(statusLines) > 0 && strings.Contains(stripEscapes(statusLines[0]), "────────") {
+		t.Fatalf("status strip should omit static hairline divider above status bar: %q", stripEscapes(statusLines[0]))
 	}
 
 	// Verify hitTab and hitChip targets were recorded for tabs and L:EN chip.
@@ -87,8 +92,8 @@ func TestHorizonV7MastheadShowsArchLogoCenteredTabsAndLangChip(t *testing.T) {
 			hasLangChip = true
 		}
 	}
-	if tabCount != 5 {
-		t.Fatalf("recorded %d hitTab targets, want 5", tabCount)
+	if tabCount != 6 {
+		t.Fatalf("recorded %d hitTab targets, want 6", tabCount)
 	}
 	if !hasLangChip {
 		t.Fatalf("expected clickable L:EN chip hit target, got %+v", state.hits)
@@ -117,7 +122,7 @@ func TestHorizonV7Row3OrbitalShimmerAndZeroFPSIdle(t *testing.T) {
 		t.Fatal("settled Horizon v7 state must report moving=false")
 	}
 
-	// During active refresh with motion enabled, ONLY the single hairline row (bodyTop - 1) shimmers.
+	// During active refresh with motion enabled, ONLY the footer spacer row (len-4 on 34-row frame) shimmers.
 	state.refreshing = true
 	state.refreshStartedAt = poolNow
 	a.renderClock = func() time.Time { return poolNow.Add(tuiRefreshSweep / 3) }
@@ -125,19 +130,19 @@ func TestHorizonV7Row3OrbitalShimmerAndZeroFPSIdle(t *testing.T) {
 	a.renderClock = func() time.Time { return poolNow.Add(tuiRefreshSweep/3 + tuiFrameInterval) }
 	f2 := a.tuiLines(state, 110, 34)
 
-	shimmerRow := state.bodyTop - 1
+	shimmerRow := len(f1) - 4
 	if f1[shimmerRow] == f2[shimmerRow] {
 		t.Fatalf("expected row %d Orbital Cobalt shimmer to animate between ticks", shimmerRow)
 	}
 	if !strings.Contains(f1[shimmerRow], a.p.Peak) && !strings.Contains(f1[shimmerRow], a.p.Blue) {
 		t.Fatalf("shimmer row missing Cobalt/Peak highlight: %q", f1[shimmerRow])
 	}
-	for r := 0; r < state.bodyTop-1; r++ {
+	for r := 0; r < state.bodyTop; r++ {
 		if !strings.Contains(f1[r], "◇") && f1[r] != f2[r] {
-			t.Fatalf("masthead content row %d should remain stable while hairline shimmers", r)
+			t.Fatalf("masthead content row %d should remain stable while shimmer sweeps", r)
 		}
 	}
-	for r := state.bodyTop; r < len(f1)-3; r++ {
+	for r := state.bodyTop; r < shimmerRow; r++ {
 		if f1[r] != f2[r] {
 			t.Fatalf("body row %d changed during refresh shimmer", r)
 		}
@@ -769,16 +774,180 @@ func TestHorizonV7SinglePoolGeminiOnlyAndDisabledCatalogHint(t *testing.T) {
 			}
 		}
 		plain := stripEscapes(strings.Join(lines, "\n"))
-		if !strings.Contains(plain, "gem only") {
-			t.Fatalf("%dx%d ledger must label single-pool Gemini account as 'gem only':\n%s", sz[0], sz[1], plain)
+		if !strings.Contains(plain, "gem·ltd") {
+			t.Fatalf("%dx%d ledger must label restricted single-pool Gemini account as 'gem·ltd':\n%s", sz[0], sz[1], plain)
 		}
-		if !strings.Contains(plain, "no opus-5-5") {
-			t.Fatalf("%dx%d telemetry bay missing disabled-model catalog hint:\n%s", sz[0], sz[1], plain)
+		if !strings.Contains(plain, "models: 3-flash only") {
+			t.Fatalf("%dx%d telemetry bay missing positive-first Gemini model hint:\n%s", sz[0], sz[1], plain)
+		}
+		if !strings.Contains(plain, "Not included in plan") || !strings.Contains(plain, "no opus-5-5, sonnet-5-5") {
+			t.Fatalf("%dx%d telemetry bay missing muted 3P exclusion column:\n%s", sz[0], sz[1], plain)
 		}
 	}
 
 	cli := accountStatus(acc, palette{}, poolNow)
-	if !strings.Contains(cli, "no opus-5-5, sonnet-5-5, carbon, neon") {
-		t.Fatalf("CLI accountStatus missing disabled-model hint: %q", cli)
+	if !strings.Contains(cli, "models: 3-flash only") {
+		t.Fatalf("CLI accountStatus missing positive-first model hint: %q", cli)
 	}
+}
+
+func TestKeyboard100PercentNavigationAcrossAllSixViewsAndModals(t *testing.T) {
+	f := newCLIFixture(t, "work@studio.dev", "sandbox@studio.dev")
+	accounts, err := f.a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := newTUIState(accounts, "work@studio.dev")
+	state.backupPath = filepath.Join(t.TempDir(), "backup.json")
+	var startedJobs []string
+	ctrl := &tuiController{
+		app:               f.a,
+		state:             state,
+		ctx:               context.Background,
+		invalidateRefresh: func() {},
+		finish:            func() {},
+		confirmSwitch:     func() {},
+		startRefresh:      func(bool, bool) {},
+		startJob: func(kind, label string, work func(context.Context) tuiJobResult) {
+			startedJobs = append(startedJobs, kind)
+			if kind == "doctor" {
+				state.doctorHealthy = true
+				state.doctorChecks = []doctorCheck{{Name: "vault", Status: "ok", Message: "ready"}}
+				return
+			}
+			if work != nil {
+				res := work(context.Background())
+				if res.message != "" {
+					state.message = res.message
+				}
+			}
+		},
+	}
+	noopArm := func() {}
+
+	// 1. Tab cycles cleanly through all 6 views and back, auto-running Doctor.
+	wantOrder := []tuiView{
+		tuiViewProfiles,
+		tuiViewHistory,
+		tuiViewSettings,
+		tuiViewDoctor,
+		tuiViewBackup,
+		tuiViewDashboard,
+	}
+	for _, want := range wantOrder {
+		ctrl.handleKeyEvent("tab", "tab", noopArm)
+		if state.view != want {
+			t.Fatalf("Tab -> view %v, want %v", state.view, want)
+		}
+	}
+	if len(state.doctorChecks) == 0 || !strings.Contains(strings.Join(startedJobs, ","), "doctor") {
+		t.Fatalf("expected cycling into Doctor view to auto-run doctor checks (jobs=%v checks=%d)", startedJobs, len(state.doctorChecks))
+	}
+
+	// Shift-Tab cycles backward into Backup.
+	ctrl.handleKeyEvent("shift-tab", "shift-tab", noopArm)
+	if state.view != tuiViewBackup {
+		t.Fatalf("Shift-Tab from Dashboard -> view %v, want Backup", state.view)
+	}
+
+	// 2. Backup view: Up/Down/Home/End + Enter opens form; Ctrl+S submits form.
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	if state.backupIndex != 1 {
+		t.Fatalf("Backup down -> index %d, want 1", state.backupIndex)
+	}
+	ctrl.handleKeyEvent("end", "end", noopArm)
+	if state.backupIndex != 3 {
+		t.Fatalf("Backup end -> index %d, want 3", state.backupIndex)
+	}
+	ctrl.handleKeyEvent("home", "home", noopArm)
+	if state.backupIndex != 0 {
+		t.Fatalf("Backup home -> index %d, want 0", state.backupIndex)
+	}
+	ctrl.handleKeyEvent("enter", "enter", noopArm)
+	if state.mode != tuiForm || state.form == nil {
+		t.Fatalf("Backup Enter did not open export form: mode=%v form=%v", state.mode, state.form)
+	}
+	ctrl.handleKeyEvent("ctrl-s", "ctrl-s", noopArm)
+	if state.mode != tuiBrowse {
+		t.Fatalf("Ctrl+S did not submit/close form: mode=%v msg=%q", state.mode, state.message)
+	}
+
+	// 3. Profiles -> pressing 'b' jumps to Backup view.
+	ctrl.setView(tuiViewProfiles)
+	ctrl.handleKeyEvent("b", "b", noopArm)
+	if state.view != tuiViewBackup {
+		t.Fatalf("pressing 'b' in Profiles -> view %v, want Backup", state.view)
+	}
+
+	// 4. Doctor: Down -> Enter toggles Motion; 'w' triggers verification notice cleanly.
+	ctrl.setView(tuiViewDoctor)
+	state.motionEnabled = true
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	if state.doctorIndex != 1 {
+		t.Fatalf("Doctor down -> index %d, want 1", state.doctorIndex)
+	}
+	ctrl.handleKeyEvent("enter", "enter", noopArm)
+	if state.motionEnabled {
+		t.Fatal("Doctor Enter on M Motion did not toggle motionEnabled off")
+	}
+	ctrl.handleKeyEvent("w", "w", noopArm)
+	if !strings.Contains(state.message, "verification") {
+		t.Fatalf("Doctor 'w' message = %q, want verification status", state.message)
+	}
+
+	// 5. Settings: index 1 opens LangPicker, index 2 opens settings form; Esc cancels back.
+	ctrl.setView(tuiViewSettings)
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	if state.settingsIndex != 1 {
+		t.Fatalf("Settings down -> index %d, want 1", state.settingsIndex)
+	}
+	ctrl.handleKeyEvent("enter", "enter", noopArm)
+	if state.mode != tuiLangPicker {
+		t.Fatalf("Settings index 1 Enter did not open LangPicker: mode=%v", state.mode)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
+	if state.mode != tuiBrowse || state.view != tuiViewSettings {
+		t.Fatalf("LangPicker Esc did not return to Settings: mode=%v view=%v", state.mode, state.view)
+	}
+	ctrl.handleKeyEvent("down", "down", noopArm)
+	if state.settingsIndex != 2 {
+		t.Fatalf("Settings second down -> index %d, want 2", state.settingsIndex)
+	}
+	ctrl.handleKeyEvent("enter", "enter", noopArm)
+	if state.mode != tuiForm || state.form == nil {
+		t.Fatalf("Settings index 2 Enter did not open form: mode=%v", state.mode)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
+	if state.mode != tuiBrowse || state.view != tuiViewSettings {
+		t.Fatalf("Form Esc did not return to Settings: mode=%v view=%v", state.mode, state.view)
+	}
+
+	// 6. Palette & LangPicker support Tab / Shift-Tab navigation.
+	ctrl.handleKeyEvent("ctrl-k", "ctrl-k", noopArm)
+	if state.mode != tuiPalette {
+		t.Fatalf("Ctrl+K did not open Palette: mode=%v", state.mode)
+	}
+	ctrl.handleKeyEvent("tab", "tab", noopArm)
+	if state.paletteIndex != 1 {
+		t.Fatalf("Palette Tab -> index %d, want 1", state.paletteIndex)
+	}
+	ctrl.handleKeyEvent("shift-tab", "shift-tab", noopArm)
+	if state.paletteIndex != 0 {
+		t.Fatalf("Palette Shift-Tab -> index %d, want 0", state.paletteIndex)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
+
+	ctrl.handleKeyEvent("L", "l", noopArm)
+	if state.mode != tuiLangPicker {
+		t.Fatalf("L did not open LangPicker: mode=%v", state.mode)
+	}
+	ctrl.handleKeyEvent("tab", "tab", noopArm)
+	if state.langIndex != 1 {
+		t.Fatalf("LangPicker Tab -> index %d, want 1", state.langIndex)
+	}
+	ctrl.handleKeyEvent("shift-tab", "shift-tab", noopArm)
+	if state.langIndex != 0 {
+		t.Fatalf("LangPicker Shift-Tab -> index %d, want 0", state.langIndex)
+	}
+	ctrl.handleKeyEvent("esc", "esc", noopArm)
 }

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/hudipc"
 )
 
 var (
@@ -39,6 +41,29 @@ var (
 	autoSwapDrainHardCap      = 2 * time.Second
 	autoSwapSwarmDrainHardCap = 5 * time.Second
 )
+
+const (
+	mcpDrainWriteFreshWindow = 500 * time.Millisecond
+	mcpDrainDeferStep        = 100 * time.Millisecond
+)
+
+var mcpDrainDeferHook func()
+
+func mcpOAuthTokenWriteInProgress(paths Paths, now time.Time) bool {
+	p := paths.MCPOAuthTokensPath()
+	if p == "" {
+		return false
+	}
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if info.Size() == 0 {
+		return true
+	}
+	age := now.Sub(info.ModTime())
+	return age >= -time.Second && age < mcpDrainWriteFreshWindow
+}
 
 func effectiveAutoSwapDrainHardCap(hasSwarm bool) time.Duration {
 	if hasSwarm && autoSwapSwarmDrainHardCap > autoSwapDrainHardCap {
@@ -68,6 +93,8 @@ type runChildOutcome struct {
 	ObservedUserInputs   []string      // real HandleUserInput user texts captured during this attempt
 	ResumeFallback       bool          // true when post-resume fatal error triggered 1-shot clean fallback
 	ResumeFallbackReason string        // human-readable reason for 1-shot clean fallback
+	ManualTargetEmail    string        // target account email when stopped by manual switch trigger
+	ManualTargetAlias    string        // display alias for target account when stopped by manual switch
 	WaitErr              error
 }
 
@@ -277,6 +304,9 @@ func accountTierDisplayLabel(acc Account) string {
 	if acc == nil {
 		return ""
 	}
+	if info := resolveAccountTier(acc); info.Trial && !info.Paid && info.Class != tierClassUnknown {
+		return accountTierFullLabel(acc)
+	}
 	snapshot := getMap(acc["quota_snapshot"])
 	tier := getMap(snapshot["tier"])
 	name := cleanText(getString(tier, "name"))
@@ -358,7 +388,9 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 			a.warnStaleBackgroundSessions(ctx)
 		}
 		maybePrintWindowsCleanSummaryBanner(a.Err, s.interactiveTTY, s.autoSwapActive, s.isAgyTarget, runtime.GOOS, a.color)
-		a.warnLocalSessionBudget()
+		if _, allowed := a.checkLocalSessionAdmission(s); !allowed {
+			return budgetAdmissionExitCode
+		}
 	}
 	if s.autoSwapActive {
 		a.warnAutoSwapCircuitOpen()
@@ -476,7 +508,7 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	execPath, args, watchQuota := l.ExecPath, l.Args, l.WatchQuota
 	build := func() *exec.Cmd {
 		cmd := exec.Command(execPath, args...)
-		cmd.Env = childEnvForLaunch(watchQuota, os.Environ(), runtime.GOOS, os.Getpid())
+		cmd.Env = childEnvForLaunch(watchQuota || opts.WatchManualSwitch, os.Environ(), runtime.GOOS, os.Getpid())
 		return cmd
 	}
 	interactiveTTY := a.stdinTTY && a.stdoutTTY
@@ -490,7 +522,25 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	if !onPTY {
 		cmd = build()
 		handle = configureManagedChild(cmd, interactiveTTY)
+	} else if bridge != nil && (watchQuota || opts.WatchManualSwitch) {
+		bridge.enableManualClick(hudipc.ResolveHUDStateDir(os.Getenv), a.paths.ConfigDir, os.Getpid())
 	}
+	ptyOutcome := "pipe_fallback"
+	if onPTY {
+		ptyOutcome = "pty_started"
+	}
+	a.logClickDebug(os.Getpid(), "supervisor", "pty_decision", ptyOutcome, "", map[string]any{
+		"stage":               "child_launch",
+		"l_pty":               l.PTY,
+		"on_pty":              onPTY,
+		"stdin_tty":           a.stdinTTY,
+		"stdout_tty":          a.stdoutTTY,
+		"watch_quota":         watchQuota,
+		"watch_manual_switch": opts.WatchManualSwitch,
+		"enable_manual_click": onPTY && bridge != nil && (watchQuota || opts.WatchManualSwitch),
+		"term_program":        strings.TrimSpace(os.Getenv("TERM_PROGRAM")),
+		"term":                strings.TrimSpace(os.Getenv("TERM")),
+	})
 	defer handle.close()
 	defer bridge.close()
 	model := &sessionModel{}
@@ -508,6 +558,9 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 			return runChildOutcome{WaitErr: err}
 		}
 		handle.attachStarted(cmd)
+	}
+	if opts.OnChildStart != nil && cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 {
+		opts.OnChildStart(cmd.Process.Pid)
 	}
 	stopPipeDrain := a.attachChildPipeDrainHooks(ctx, l, cmd, handle, trig, opts.HasSwarm)
 
@@ -545,15 +598,12 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 		close(logStop)
 		<-logDone
 	}
-	stopPipeDrain()
 	cancelMonitor()
 	if monitorDone != nil {
 		<-monitorDone
 	}
+	stopPipeDrain()
 	outcome := trig.snapshot()
-	if bridge != nil && outcome.ResetIn <= 0 && (outcome.Class == agyErrClassQuota || outcome.Class == agyErrClassRateLimit) {
-		outcome.ResetIn = bridge.lastResetIn()
-	}
 	bridge.close()
 	var modelFam string
 	if outcome.ActiveModelLabel == "" || outcome.ActiveModelFamily == "" {
@@ -686,6 +736,14 @@ func (a *Application) escalateChildDrainWithCap(
 			a.traceJournal("drain", "completed", "", "", "hard_cap_force_kill", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
 		case <-graceCh:
+			if a != nil && mcpOAuthTokenWriteInProgress(a.paths, time.Now()) {
+				if mcpDrainDeferHook != nil {
+					mcpDrainDeferHook()
+				}
+				graceTimer = time.NewTimer(mcpDrainDeferStep)
+				graceCh = graceTimer.C
+				continue
+			}
 			handle.forceKill(cmd)
 			a.traceJournal("drain", "completed", "", "", "flush_grace_force_kill", 0, time.Since(drainStart).Milliseconds(), nil)
 			return
@@ -742,17 +800,23 @@ func (a *Application) watchChildLogFileWithOpts(
 	offset := initialOffset
 	var partial string
 	st := childLogWatchState{
-		onAuthReady:     opts.OnAuthReady,
-		onCompletedTurn: opts.OnCompletedTurn,
+		ptyActivity:       opts.ptyActivity(),
+		onAuthReady:       opts.OnAuthReady,
+		onCompletedTurn:   opts.OnCompletedTurn,
+		onTurnStateChange: opts.OnTurnStateChange,
 	}
 	retried := newRetriedErrorGate()
 	swarmPaused := opts.SwarmTracker
 	if swarmPaused == nil {
 		swarmPaused = newSwarmWorkerQuotaTracker()
 	}
-	guardCache := newReactiveGuardCache()
+	guardCache := opts.GuardCache
+	if guardCache == nil {
+		guardCache = newReactiveGuardCache()
+	}
 	notifier := opts.liveNotifier()
 	stateWatch := a.newReactiveStateWatch()
+	var lastReevalAt time.Time
 
 	drainChild := func() {
 		timer := time.NewTimer(autoSwapSettleDelay)
@@ -774,6 +838,9 @@ func (a *Application) watchChildLogFileWithOpts(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if trig.snapshot().Class != agyErrClassNone {
+				return
+			}
 			chunk, nextOffset := readLogChunkFrom(logPath, offset, 2*1024*1024)
 			if nextOffset < offset {
 				offset = nextOffset
@@ -790,6 +857,9 @@ func (a *Application) watchChildLogFileWithOpts(
 					partial = ""
 				}
 				for _, line := range lines {
+					if trig.snapshot().Class != agyErrClassNone {
+						return
+					}
 					if !a.handleChildLogLineWithNotifier(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, notifier, assessRecover) {
 						continue
 					}
@@ -799,18 +869,27 @@ func (a *Application) watchChildLogFileWithOpts(
 					return
 				}
 			}
+			if trig.snapshot().Class != agyErrClassNone {
+				return
+			}
 			// Re-evaluate a previously blocked reactive trigger periodically
 			// (every reactiveGuardReevalInterval) or immediately when disk
 			// state (accounts, quota cache, or runtime state) changes.
 			if assessRecover != nil && trig.isBlocked() {
 				if blocked, ok := trig.blockedSnapshot(); ok {
 					now := time.Now()
+					if !blocked.at.IsZero() && now.Sub(blocked.at) >= blockedTriggerTTL {
+						trig.clearBlocked()
+						continue
+					}
 					filesChanged := stateWatch != nil && stateWatch.Changed()
 					interval := reactiveGuardReevalInterval
 					if interval <= 0 {
 						interval = reactiveGuardNegativeCooldown
 					}
-					if filesChanged || now.Sub(blocked.at) >= interval {
+					minFilesGap := min(time.Second, interval)
+					if (filesChanged && (lastReevalAt.IsZero() || now.Sub(lastReevalAt) >= minFilesGap)) || now.Sub(blocked.at) >= interval {
+						lastReevalAt = now
 						key := reactiveGuardKey{
 							class:        blocked.info.Class,
 							family:       blocked.family,
@@ -818,12 +897,18 @@ func (a *Application) watchChildLogFileWithOpts(
 							model:        firstString(blocked.label, blocked.info.Model),
 						}
 						guardCache.clear(key)
-						if admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, blocked.info, blocked.label, blocked.family, now) {
+						admitted := admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, blocked.info, blocked.label, blocked.family, now)
+						if stateWatch != nil {
+							stateWatch.Changed()
+						}
+						if admitted {
+							if !trig.set(blocked.info, blocked.label, blocked.family) {
+								return
+							}
 							a.traceJournal("guard", "reeval_fired", expectedEmail, "", string(blocked.info.Class), 0, 0, map[string]any{
 								"files_changed": filesChanged,
 								"family":        blocked.family,
 							})
-							trig.set(blocked.info, blocked.label, blocked.family)
 							if snap := trig.snapshot(); !snap.FatalPersisted && !snap.ResumeFallback {
 								drainChild()
 							}

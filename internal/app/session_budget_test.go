@@ -333,3 +333,110 @@ func TestSuperviseRunNowPrunesDeadSessionStateFilesOnStart(t *testing.T) {
 		t.Fatalf("expected dead session state file %s to be pruned, err=%v", deadPath, err)
 	}
 }
+
+func TestLocalSessionAdmissionModesAndForceBypass(t *testing.T) {
+	t.Setenv("AGY_SWAP_SESSION_GUARD", "")
+
+	softOver := evaluateLocalSessionBudgetWithMemory(4, 2, HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      16384,
+		CompressorMB:    1800,
+		SwapUsedMB:      512,
+		VMPressureLevel: vmPressureNormal,
+	}, 6, 3072)
+
+	// auto mode: soft over-budget warns only.
+	dec := evaluateLocalSessionAdmission(softOver, "auto", false, true)
+	if !dec.Allowed || dec.HardBlocked {
+		t.Fatalf("auto mode must allow soft over-budget, got %+v", dec)
+	}
+
+	// hard mode: blocks at sessions>=6 even at pressure=1.
+	decHard := evaluateLocalSessionAdmission(softOver, "hard", false, true)
+	if decHard.Allowed || !decHard.HardBlocked {
+		t.Fatalf("hard mode must block sessions>=6, got %+v", decHard)
+	}
+
+	// auto mode: blocks on critical pressure (4), sessions>=6 + pressure>=2, or sessions>=6 + swap>=4096.
+	crit := evaluateLocalSessionBudgetWithMemory(1, 0, HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      16384,
+		CompressorMB:    1000,
+		SwapUsedMB:      1024,
+		VMPressureLevel: vmPressureCritical,
+	}, 6, 3072)
+	if d := evaluateLocalSessionAdmission(crit, "auto", false, true); d.Allowed || !d.HardBlocked {
+		t.Fatalf("auto mode must block critical pressure=4, got %+v", d)
+	}
+
+	warnBurst := evaluateLocalSessionBudgetWithMemory(5, 1, HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      16384,
+		CompressorMB:    2000,
+		SwapUsedMB:      1500,
+		VMPressureLevel: vmPressureWarn,
+	}, 6, 3072)
+	if d := evaluateLocalSessionAdmission(warnBurst, "auto", false, true); d.Allowed || !d.HardBlocked {
+		t.Fatalf("auto mode must block sessions>=6 with vm_pressure=2, got %+v", d)
+	}
+
+	swapBurst := evaluateLocalSessionBudgetWithMemory(6, 0, HostMemorySnapshot{
+		Supported:       true,
+		TotalMemMB:      16384,
+		CompressorMB:    2000,
+		SwapUsedMB:      4096,
+		VMPressureLevel: vmPressureNormal,
+	}, 6, 3072)
+	if d := evaluateLocalSessionAdmission(swapBurst, "auto", false, true); d.Allowed || !d.HardBlocked {
+		t.Fatalf("auto mode must block sessions>=6 with swap>=4096, got %+v", d)
+	}
+
+	// Fake non-agy binary in auto mode is not blocked (unit-test safety).
+	if d := evaluateLocalSessionAdmission(crit, "auto", false, false); !d.Allowed || d.HardBlocked {
+		t.Fatalf("auto mode must not hard-block non-agy test binary, got %+v", d)
+	}
+
+	// --force and warn mode bypass hard block.
+	if d := evaluateLocalSessionAdmission(crit, "auto", true, true); !d.Allowed || d.HardBlocked {
+		t.Fatalf("force=true must bypass hard block, got %+v", d)
+	}
+	if d := evaluateLocalSessionAdmission(crit, "warn", false, true); !d.Allowed || d.HardBlocked {
+		t.Fatalf("warn mode must bypass hard block, got %+v", d)
+	}
+}
+
+func TestCmdRunNowHardBlocksWithExit75UnlessForced(t *testing.T) {
+	origProbe := probeLocalSessionBudgetFunc
+	t.Cleanup(func() { probeLocalSessionBudgetFunc = origProbe })
+	probeLocalSessionBudgetFunc = func(maxSessions int, maxCompMB int64) LocalSessionBudget {
+		return evaluateLocalSessionBudgetWithMemory(6, 0, HostMemorySnapshot{
+			Supported:       true,
+			TotalMemMB:      16384,
+			CompressorMB:    3600,
+			SwapUsedMB:      5120,
+			VMPressureLevel: vmPressureWarn,
+		}, 6, maxCompMB)
+	}
+
+	f := newCLIFixture(t, "alpha@example.invalid")
+	binDir := t.TempDir()
+	fakeAgy := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(fakeAgy, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AGY_SWAP_BUDGET_ENFORCE", "auto")
+	t.Setenv("AGY_SWAP_SESSION_GUARD", "")
+
+	if code := f.a.Run(context.Background(), []string{"run", "--target", "agy", "--", "--version"}); code != budgetAdmissionExitCode {
+		t.Fatalf("expected hard block exit %d, got %d (stderr=%q)", budgetAdmissionExitCode, code, f.errOut.String())
+	}
+	if !strings.Contains(f.errOut.String(), "[local-budget BLOCKED]") || !strings.Contains(f.errOut.String(), "agy-swap watchdog --once") {
+		t.Fatalf("expected block message with remediation, got %q", f.errOut.String())
+	}
+
+	f.errOut.Reset()
+	if code := f.a.Run(context.Background(), []string{"run", "--force", "--target", "agy", "--", "--version"}); code != 0 {
+		t.Fatalf("expected --force to bypass hard block (exit 0), got %d (stderr=%q)", code, f.errOut.String())
+	}
+}

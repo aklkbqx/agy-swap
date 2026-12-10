@@ -205,24 +205,34 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 		elig, isIneligible := accountEligibility(acc)
 		suspended := accountIsSuspended(acc)
 		reauth := isAccountReauthRequired(acc)
+		tierInfo := resolveAccountTier(acc)
+		paidVal := tierInfo.Paid
 
 		entry := providers.AccountSnapshot{
-			Provider:  "agy",
-			ID:        email,
-			Email:     email,
-			Alias:     alias,
-			Label:     providers.ShortEmailLabel(email, alias),
-			Slot:      i + 1,
-			Tier:      accountTierDisplayLabel(acc),
-			Active:    strings.EqualFold(active, email),
-			Protected: accountIsProtected(acc),
-			Eligible:  !isIneligible && !suspended && !reauth,
-			Health:    providers.HealthUnknown,
+			Provider:     "agy",
+			ID:           email,
+			Email:        email,
+			Alias:        alias,
+			Label:        providers.ShortEmailLabel(email, alias),
+			Slot:         i + 1,
+			Tier:         accountTierDisplayLabel(acc),
+			Paid:         &paidVal,
+			Trial:        tierInfo.Trial,
+			Restricted:   catalogLooksRestricted(acc) || accountExcludesThirdParty(acc),
+			ModelSummary: accountPositiveModelSummary(acc),
+			Active:       strings.EqualFold(active, email),
+			Protected:    accountIsProtected(acc),
+			Eligible:     !isIneligible && !suspended && !reauth,
+			Health:       providers.HealthUnknown,
 		}
 		if qSnap := getMap(acc["quota_snapshot"]); qSnap != nil {
 			entry.ObservedAt = getString(qSnap, "observed_at")
 			entry.Pools = buildDaemonPoolsFromGroups(quotaGroups(acc))
 			entry.RemainingPct, entry.EarliestResetAt = providers.FinalizePools(entry.Pools)
+			if usablePct, ok := bestUsableSharedPoolRemainingPctAt(acc, time.Now().UTC()); ok {
+				u := usablePct
+				entry.UsableRemainingPct = &u
+			}
 			entry.Health = providers.HealthFromRemaining(entry.RemainingPct)
 		}
 		switch {

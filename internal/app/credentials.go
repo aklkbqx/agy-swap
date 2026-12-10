@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,7 +106,7 @@ func (c *Credentials) shouldReloadIDEHubsForBinary(swapBin string) bool {
 	if c == nil || runtime.GOOS == "windows" || strings.TrimSpace(swapBin) == "" || strings.TrimSpace(c.paths.Home) == "" {
 		return false
 	}
-	if os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" || os.Getenv("AGY_SWAP_SKIP_HUB_RELOAD") == "1" {
+	if shouldSkipSyncForEnv() || os.Getenv("AGY_SWAP_SKIP_HUB_RELOAD") == "1" {
 		return false
 	}
 	realHome, err := os.UserHomeDir()
@@ -243,12 +244,27 @@ func (c *Credentials) ensureKeyringBypassMarker() {
 	c.writeKeyringBypassMarker()
 }
 
+func (c *Credentials) readSecureSession(ctx context.Context) string {
+	if c == nil {
+		return ""
+	}
+	return normalizeSessionToken(c.Secure(ctx))
+}
+
 func (c *Credentials) Current(ctx context.Context) string {
-	if token := c.readOAuthToken(); token != "" {
-		return token
+	if fileTok := c.readOAuthToken(); fileTok != "" {
+		if !c.useFileSessionStore() {
+			if secure := c.readSecureSession(ctx); secure != "" {
+				fileRefresh := tokenRefreshToken(fileTok)
+				if fileRefresh != "" && tokenRefreshToken(secure) == fileRefresh && tokenIsStrictlyFresher(fileTok, secure) {
+					return secure
+				}
+			}
+		}
+		return fileTok
 	}
 	if !c.useFileSessionStore() {
-		if secure := c.Secure(ctx); secure != "" {
+		if secure := c.readSecureSession(ctx); secure != "" {
 			return secure
 		}
 	}
@@ -289,8 +305,9 @@ func (c *Credentials) oauthTokenPaths() []string {
 }
 
 func (c *Credentials) sessionFilePaths(includeGoogleAccounts bool) []string {
-	paths := make([]string, 0, 5)
+	paths := make([]string, 0, 7)
 	paths = append(paths, c.oauthTokenPaths()...)
+	paths = append(paths, c.readOnlyExtraTokenPaths()...)
 	if c != nil && c.paths.OAuthCredentials != "" {
 		paths = append(paths, c.paths.OAuthCredentials)
 	}
@@ -300,57 +317,74 @@ func (c *Credentials) sessionFilePaths(includeGoogleAccounts bool) []string {
 	return paths
 }
 
-func readOAuthTokenFromFile(path string) string {
-	if path == "" {
-		return ""
+func (c *Credentials) readOnlyExtraTokenPaths() []string {
+	if c == nil || strings.TrimSpace(c.paths.Home) == "" {
+		return nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
+	existing := make(map[string]struct{}, 4)
+	for _, p := range c.oauthTokenPaths() {
+		existing[filepath.Clean(p)] = struct{}{}
 	}
-	cleaned := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
-	if len(cleaned) == 0 {
-		return ""
-	}
-	if strings.HasPrefix(string(cleaned), "go-keyring-base64:") {
-		if decodeToken(string(cleaned)) != nil {
-			return string(cleaned)
+	var extras []string
+	add := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
 		}
-		return ""
+		clean := filepath.Clean(p)
+		if _, dup := existing[clean]; dup {
+			return
+		}
+		existing[clean] = struct{}{}
+		extras = append(extras, clean)
 	}
-	var parsed any
-	if json.Unmarshal(cleaned, &parsed) != nil {
-		return ""
+	add(filepath.Join(c.paths.Home, ".gemini", "antigravity-oauth-token"))
+	if runtime.GOOS == "windows" && currentSwapExecutable() != "" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			if realHome, err := os.UserHomeDir(); err == nil && strings.EqualFold(filepath.Clean(c.paths.Home), filepath.Clean(realHome)) {
+				add(filepath.Join(appData, ".gemini", "antigravity-oauth-token"))
+			}
+		}
 	}
-	return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(cleaned)
+	return extras
 }
 
-// readOAuthCredentialsFallback reads ~/.gemini/oauth_creds.json as a last-resort
-// session source when neither antigravity-oauth-token nor the OS keyring holds a
-// session (for example after an existing Windows CLI login). Flat OAuth JSON is
-// wrapped into the canonical {"token": {...}, "auth_method": ...} structure so
-// downstream token/userinfo/save helpers handle it identically.
-func readOAuthCredentialsFallback(path string) string {
-	if path == "" {
-		return ""
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	cleaned := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+func normalizeSessionToken(raw string) string {
+	cleaned := bytes.TrimSpace(bytes.TrimPrefix([]byte(raw), []byte{0xEF, 0xBB, 0xBF}))
 	if len(cleaned) == 0 {
 		return ""
 	}
+	text := string(cleaned)
+	payload := cleaned
+	canReuseText := false
+	if strings.HasPrefix(text, "go-keyring-base64:") {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(text, "go-keyring-base64:"))
+		if err != nil {
+			return ""
+		}
+		payload = bytes.TrimSpace(bytes.TrimPrefix(decoded, []byte{0xEF, 0xBB, 0xBF}))
+		if len(payload) == 0 {
+			return ""
+		}
+		// Only reuse the original wrapper when decoded bytes had no inner BOM/whitespace
+		// that downstream decodeToken() would reject.
+		canReuseText = bytes.Equal(decoded, payload)
+	}
 	var parsed map[string]any
-	dec := json.NewDecoder(bytes.NewReader(cleaned))
+	dec := json.NewDecoder(bytes.NewReader(payload))
 	dec.UseNumber()
 	if dec.Decode(&parsed) != nil || parsed == nil {
 		return ""
 	}
+	var trailing any
+	if dec.Decode(&trailing) != io.EOF {
+		return ""
+	}
 	if inner := tokenObject(parsed); inner != nil {
 		if strings.TrimSpace(getString(inner, "access_token")) != "" || strings.TrimSpace(getString(inner, "refresh_token")) != "" {
-			return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(cleaned)
+			if canReuseText {
+				return text
+			}
+			return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(payload)
 		}
 		return ""
 	}
@@ -370,6 +404,33 @@ func readOAuthCredentialsFallback(path string) string {
 		return ""
 	}
 	return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(encoded)
+}
+
+func readOAuthTokenFromFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return normalizeSessionToken(string(data))
+}
+
+// readOAuthCredentialsFallback reads ~/.gemini/oauth_creds.json as a last-resort
+// session source when neither antigravity-oauth-token nor the OS keyring holds a
+// session (for example after an existing Windows CLI login). Flat OAuth JSON is
+// wrapped into the canonical {"token": {...}, "auth_method": ...} structure so
+// downstream token/userinfo/save helpers handle it identically.
+func readOAuthCredentialsFallback(path string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return normalizeSessionToken(string(data))
 }
 
 func tokenIsStrictlyFresher(existingToken, candidateToken string) bool {
@@ -392,7 +453,8 @@ func tokenIsStrictlyFresher(existingToken, candidateToken string) bool {
 func (c *Credentials) readOAuthToken() string {
 	best := ""
 	bestRefresh := ""
-	for _, path := range c.oauthTokenPaths() {
+	allPaths := append(c.oauthTokenPaths(), c.readOnlyExtraTokenPaths()...)
+	for _, path := range allPaths {
 		candidate := readOAuthTokenFromFile(path)
 		if !hasOAuthSession(candidate) {
 			continue

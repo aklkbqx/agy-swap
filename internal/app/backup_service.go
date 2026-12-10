@@ -23,7 +23,10 @@ type backupContents struct {
 // OAuth guard artifact that must never be exported or imported by backups.
 func isExcludedFromBackupExport(path string) bool {
 	base := strings.ToLower(strings.TrimSpace(filepath.Base(path)))
-	return base == "mcp-oauth-tokens.lkg.bak" || base == "mcp_oauth_tokens.json" || base == ".mcp-oauth-guard.lock"
+	return base == "mcp-oauth-tokens.lkg.bak" ||
+		base == "mcp_oauth_tokens.json" ||
+		base == ".mcp-oauth-guard.lock" ||
+		base == "mcp-oauth-guard-state.json"
 }
 
 // filterBackupExportPaths removes machine-local MCP OAuth guard files from any

@@ -52,18 +52,6 @@ func isQuotaExhaustedOutputLine(line string) bool {
 	return false
 }
 
-func isGlogFatalPrefix(s string) bool {
-	if len(s) < 6 || s[0] != 'F' || s[5] != ' ' {
-		return false
-	}
-	for i := 1; i <= 4; i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 // isRealAgyLogErrorLine filters out informational monitor/runner lines and
 // harmless startup polling noise so only genuine error log entries trigger auto-swap.
 func isRealAgyLogErrorLine(line string) bool {
@@ -78,25 +66,83 @@ func isRealAgyLogErrorLine(line string) bool {
 		strings.Contains(trimmed, "Singleflight refresh failed") {
 		return false
 	}
-	return strings.HasPrefix(trimmed, "E") ||
-		isGlogFatalPrefix(trimmed) ||
+	return isGlogErrorOrFatalPrefix(trimmed) ||
 		strings.Contains(trimmed, "errorreport.go") ||
 		strings.Contains(trimmed, "agent executor error:") ||
 		strings.Contains(trimmed, "pre-invocation hook:") ||
 		strings.Contains(trimmed, "transport error (")
 }
 
+// isLogScannerErrorLine allows structured [IWEF]dddd glog log lines (including
+// I-prefixed RESOURCE_EXHAUSTED entries) and real error-log markers while rejecting
+// agy noise sources and unprefixed prose in historical log scans.
+func isLogScannerErrorLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false
+	}
+	if m := agyLogLinePattern.FindStringSubmatch(trimmed); m != nil {
+		source := m[2]
+		if agyNoiseSources[source] || agyExternalNoiseSources[source] {
+			return false
+		}
+	}
+	if strings.Contains(trimmed, "llm_monitor.go") ||
+		strings.Contains(trimmed, "runner.go") ||
+		strings.Contains(trimmed, "conversation_title.go") ||
+		strings.Contains(trimmed, "Failed to poll ListExperiments") ||
+		strings.Contains(trimmed, "Singleflight refresh failed") {
+		return false
+	}
+	if len(trimmed) >= 6 &&
+		(trimmed[0] == 'I' || trimmed[0] == 'W' || trimmed[0] == 'E' || trimmed[0] == 'F') &&
+		trimmed[5] == ' ' &&
+		trimmed[1] >= '0' && trimmed[1] <= '9' &&
+		trimmed[2] >= '0' && trimmed[2] <= '9' &&
+		trimmed[3] >= '0' && trimmed[3] <= '9' &&
+		trimmed[4] >= '0' && trimmed[4] <= '9' {
+		return true
+	}
+	return isRealAgyLogErrorLine(trimmed)
+}
+
 // inferExhaustedFamilyFromLine infers the affected quota family from an
-// exhaustion line ("claude" for third-party, "gemini" for individual/Gemini).
+// exhaustion line ("claude" for third-party, "argon" for Argon, "gemini" for
+// individual/Gemini).
 func inferExhaustedFamilyFromLine(line string) string {
 	lower := strings.ToLower(line)
 	if strings.Contains(lower, "third-party quota") || strings.Contains(lower, "3p quota") ||
-		strings.Contains(lower, "claude") || strings.Contains(lower, "anthropic") ||
-		strings.Contains(lower, "gpt") || strings.Contains(lower, "openai") {
+		wordPresent(lower, "claude") || wordPresent(lower, "anthropic") ||
+		wordPresent(lower, "opus") || wordPresent(lower, "sonnet") || wordPresent(lower, "haiku") ||
+		wordPresent(lower, "gpt") || wordPresent(lower, "openai") {
 		return "claude"
 	}
-	if strings.Contains(lower, "individual quota") || strings.Contains(lower, "gemini") {
+	if wordPresent(lower, "argon") {
+		return "argon"
+	}
+	if strings.Contains(lower, "individual quota") ||
+		wordPresent(lower, "gemini") || wordPresent(lower, "neon") ||
+		wordPresent(lower, "carbon") || wordPresent(lower, "hydrogen") || wordPresent(lower, "flash") {
 		return "gemini"
 	}
 	return ""
+}
+
+// resolveEffectiveTriggerFamily combines a parsed error family with the active
+// session family so generic "individual quota" banners do not clobber an active
+// non-Gemini pool such as Argon.
+func resolveEffectiveTriggerFamily(errFamily, rawText, curFamily string) string {
+	errFam := strings.ToLower(strings.TrimSpace(errFamily))
+	curFam := strings.ToLower(strings.TrimSpace(curFamily))
+	if errFam == "" {
+		return curFam
+	}
+	if errFam == "gemini" && curFam == "argon" {
+		lower := strings.ToLower(rawText)
+		if !wordPresent(lower, "gemini") && !wordPresent(lower, "neon") &&
+			!wordPresent(lower, "carbon") && !wordPresent(lower, "hydrogen") && !wordPresent(lower, "flash") {
+			return "argon"
+		}
+	}
+	return errFam
 }

@@ -43,13 +43,15 @@ func tuiActions(state *tuiState) []tuiAction {
 		{ID: "watch-once", Label: "Run notification check", Description: "Check thresholds once and notify when configured", Shortcut: "", Section: "Tools", Enabled: hasAccounts},
 		{ID: "metrics", Label: "Export metrics", Description: "Print a Prometheus-compatible snapshot", Shortcut: "", Section: "Tools", Enabled: true},
 		{ID: "run-now", Label: "Run AGY now", Description: "Launch the configured Antigravity CLI immediately", Shortcut: "", Section: "Tools", Enabled: true},
-		{ID: "statusline-install", Label: "Install statusline hint", Description: "Save the statusline integration command", Shortcut: "", Section: "Integrations", Enabled: true},
+		{ID: "statusline-install", Label: "Install statusline HUD", Description: "Configure fail-open statusLine hook and native click-switch handler", Shortcut: "", Section: "Integrations", Enabled: true},
+		{ID: "statusline-studio", Label: "Open statusline Studio", Description: "Customize statusline themes, layout, and click-to-switch controls", Shortcut: "", Section: "Integrations", Enabled: true},
 		{ID: "completion", Label: "Print shell completion", Description: "Generate bash completion for setup", Shortcut: "", Section: "Integrations", Enabled: true},
 		{ID: "add-account", Label: "Add account", Description: "Sign in and save another account", Shortcut: "a", Section: "Accounts", Enabled: true},
 		{ID: "switch-account", Label: "Switch selected account", Description: "Make the selected account active", Shortcut: "enter", Section: "Accounts", Enabled: hasAccounts},
 		{ID: "next-account", Label: "Choose next available", Description: "Pick the next healthy account", Shortcut: "n", Section: "Accounts", Enabled: hasAccounts},
 		{ID: "verify", Label: "Open verification page", Description: "Open Google's page for an account that needs verification", Shortcut: "w", Section: "Accounts", Enabled: needsVerification},
-		{ID: "refresh", Label: "Refresh quota", Description: "Fetch fresh usage from the provider", Shortcut: "r", Section: "Accounts", Enabled: hasAccounts},
+		{ID: "refresh", Label: "Smart sync quota", Description: "Reuse fresh cache (<15s) and fetch stale/reset accounts", Shortcut: "r", Section: "Accounts", Enabled: hasAccounts},
+		{ID: "force-refresh", Label: "Force refresh all", Description: "Bypass cache and re-fetch every account now", Shortcut: "R", Section: "Accounts", Enabled: hasAccounts},
 		{ID: "edit-tags", Label: "Edit account tags", Description: "Add searchable labels to the selected account", Shortcut: "e", Section: "Accounts", Enabled: hasAccounts},
 		{ID: "toggle-tier", Label: "Toggle tier / paid status", Description: "Override paid/non-paid status (or manual tier before sync)", Shortcut: "t", Section: "Accounts", Enabled: hasAccounts},
 		{ID: "migrate-vault", Label: "Move tokens into the vault", Description: "Move legacy tokens from accounts.json into the vault", Shortcut: "m", Section: "Security", Enabled: hasAccounts},
@@ -205,6 +207,9 @@ func (s *tuiState) formKey(key string) (submit, cancel bool) {
 		}
 		return true, false
 	}
+	if key == "ctrl-s" {
+		return true, false
+	}
 	if key == "backspace" {
 		if len(field.Value) > 0 {
 			field.Value = removeLastRune(field.Value)
@@ -308,20 +313,119 @@ func (a *Application) tuiPaletteLines(state *tuiState, width int) []string {
 	return lines
 }
 
-func (a *Application) tuiFormLines(state *tuiState, width int) []string {
-	form := state.form
-	if form == nil {
-		return []string{"FORM", "", "No form is active."}
+type tuiActionPillSpec struct {
+	key    string
+	index  int
+	label  string
+	active bool
+}
+
+func (a *Application) tuiActionPill(state *tuiState, spec tuiActionPillSpec) string {
+	p := a.p
+	text := " " + tuiText(spec.label) + " "
+	hovered := state != nil && state.hoveringIndex(hitAction, spec.key, spec.index)
+	switch {
+	case spec.active:
+		bg := firstString(p.SelectBg, p.WellBg)
+		return bg + firstString(p.Blue, p.White) + p.Bold + text + p.Reset
+	case hovered:
+		bg := firstString(p.WellBg, tuiAsBackground(p.Backdrop))
+		return bg + p.White + p.Bold + text + p.Reset
+	default:
+		bg := firstString(p.KeyBg, p.WellBg)
+		return bg + p.secondary() + text + p.Reset
 	}
-	lines := []string{a.p.Bold + tuiText(form.Title) + a.p.Reset}
+}
+
+func (a *Application) tuiActionBarRow(state *tuiState, localRow, width int, specs []tuiActionPillSpec) (string, []tuiHit) {
+	if len(specs) == 0 || width <= 0 {
+		return "", nil
+	}
+	var b strings.Builder
+	var hits []tuiHit
+	col := 0
+	for _, spec := range specs {
+		pill := a.tuiActionPill(state, spec)
+		pw := visibleWidth(pill)
+		gap := 0
+		if col > 0 {
+			gap = 1
+		}
+		if col+gap+pw > width {
+			if col == 0 {
+				pill = truncateVisible(pill, width, a.p)
+				pw = visibleWidth(pill)
+			} else {
+				break
+			}
+		}
+		if gap > 0 {
+			b.WriteByte(' ')
+			col += gap
+		}
+		b.WriteString(pill)
+		hits = append(hits, tuiHit{
+			kind:   hitAction,
+			key:    spec.key,
+			index:  spec.index,
+			top:    localRow,
+			bottom: localRow + 1,
+			left:   col,
+			right:  col + pw,
+		})
+		col += pw
+	}
+	return b.String(), hits
+}
+
+func (a *Application) tuiFormLines(state *tuiState, width int) []string {
+	lines, _ := a.tuiFormContent(state, width, 64)
+	return lines
+}
+
+func (a *Application) tuiFormContent(state *tuiState, width, maxRows int) ([]string, []tuiHit) {
+	form := state.form
+	sec := a.p.secondary()
+	muted := a.p.muted()
+	boxInner := minInt(64, maxInt(18, width-8))
+	rowW := maxInt(16, boxInner-2)
+	if form == nil {
+		return []string{a.p.White + a.p.Bold + "FORM" + a.p.Reset, "", sec + "No form is active." + a.p.Reset}, nil
+	}
+	lines := []string{a.p.White + a.p.Bold + tuiText(form.Title) + a.p.Reset}
 	if form.Description != "" {
 		lines = append(lines, a.p.Gray+tuiText(form.Description)+a.p.Reset)
 	}
 	lines = append(lines, "")
-	for index, field := range form.Fields {
+
+	headerRows := len(lines)
+	footerReserve := 4 // blank + buttons + hint + optional help
+	if form.Index >= 0 && form.Index < len(form.Fields) && form.Fields[form.Index].Help != "" {
+		footerReserve++
+	}
+	fieldBudget := maxInt(1, maxRows-headerRows-footerReserve)
+	if len(form.Fields) > fieldBudget {
+		fieldBudget = maxInt(1, fieldBudget-2)
+	}
+	start, end := 0, len(form.Fields)
+	if len(form.Fields) > fieldBudget {
+		start = maxInt(0, form.Index-fieldBudget/2)
+		end = minInt(len(form.Fields), start+fieldBudget)
+		if end-start < fieldBudget {
+			start = maxInt(0, end-fieldBudget)
+		}
+	}
+	if start > 0 {
+		lines = append(lines, muted+fmt.Sprintf("  ↑ %d more fields above", start)+a.p.Reset)
+	}
+	var hits []tuiHit
+	for index := start; index < end; index++ {
+		field := form.Fields[index]
+		sel := index == form.Index
+		hov := state != nil && state.hoveringIndex(hitAction, "form-field", index)
 		marker := "  "
-		if index == form.Index {
-			marker = a.p.Orange + "> " + a.p.Reset
+		if sel {
+			marker = firstString(a.p.Blue, a.p.Orange) + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
 		}
 		value := field.Value
 		if field.Secret && value != "" {
@@ -329,107 +433,172 @@ func (a *Application) tuiFormLines(state *tuiState, width int) []string {
 		}
 		if value == "" {
 			value = a.p.DarkGray + "(type a value)" + a.p.Reset
+		} else {
+			value = sec + value + a.p.Reset
 		}
-		lines = append(lines, marker+a.p.Cyan+tuiText(field.Label)+a.p.Reset+"  "+fitVisible(value, maxInt(10, width-26), a.p))
-		if index == form.Index && field.Help != "" {
+		if len(field.Options) > 0 && sel {
+			value += " " + muted + "◂▸" + a.p.Reset
+		}
+		row := len(lines)
+		line := marker + firstString(a.p.Blue, a.p.Cyan) + tuiText(field.Label) + a.p.Reset + "  " + fitVisible(value, maxInt(10, width-28), a.p)
+		if sel && a.p.SelectBg != "" {
+			line = a.p.SelectBg + strings.ReplaceAll(fitVisible(line, rowW, a.p), a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		} else if hov && a.p.WellBg != "" {
+			line = a.p.WellBg + strings.ReplaceAll(fitVisible(line, rowW, a.p), a.p.Reset, a.p.Reset+a.p.WellBg) + a.p.Reset
+		}
+		lines = append(lines, line)
+		hits = append(hits, tuiHit{kind: hitAction, key: "form-field", index: index, top: row, bottom: row + 1, left: 0, right: rowW})
+		if sel && field.Help != "" {
 			lines = append(lines, "   "+a.p.Gray+tuiText(field.Help)+a.p.Reset)
 		}
 	}
-	lines = append(lines, "", a.p.Gray+"↑↓ Field  ←→ Choose  Enter Next/Save  Esc Cancel"+a.p.Reset)
+	if end < len(form.Fields) {
+		lines = append(lines, muted+fmt.Sprintf("  ↓ %d more fields below", len(form.Fields)-end)+a.p.Reset)
+	}
+	lines = append(lines, "")
+	btnRow := len(lines)
+	btnLine, btnHits := a.tuiActionBarRow(state, btnRow, rowW, []tuiActionPillSpec{
+		{key: "form-submit", index: 0, label: "Save [Enter]", active: true},
+		{key: "form-cancel", index: 1, label: "Cancel [Esc]"},
+	})
+	lines = append(lines, btnLine)
+	hits = append(hits, btnHits...)
+	lines = append(lines, a.p.Gray+"↑↓ Field  ←→ Choose  ^S Save  Esc Cancel"+a.p.Reset)
 	for i := range lines {
 		lines[i] = truncateVisible(lines[i], maxInt(18, width-8), a.p)
 	}
-	return lines
+	return lines, hits
 }
 
 func (a *Application) tuiViewBody(state *tuiState, width, height int) []string {
 	g := newTUIGeometry(width, height+8)
 	g.bodyRows = maxInt(1, height)
-	// A row of air above and below the content, like the dashboard's, matches
-	// the two columns either side.
-	rows := a.tuiViewRows(state, g.contentWidth, maxInt(1, g.bodyRows-2))
-	if len(rows) > g.bodyRows-2 {
-		rows = rows[:maxInt(0, g.bodyRows-2)]
+	// Top air comes from the shared masthead spacer; reserve one row below content.
+	rows, headerLen, localHits := a.tuiViewRowsWithHits(state, g.contentWidth, maxInt(1, g.bodyRows-1))
+	if len(rows) > g.bodyRows-1 {
+		rows = rows[:maxInt(0, g.bodyRows-1)]
 	}
-	framed := make([]string, 0, len(rows)+1)
-	framed = append(framed, frameRow("", g, a.p))
+	visibleContentRows := maxInt(0, len(rows)-headerLen)
+	for _, h := range localHits {
+		if h.bottom <= 0 || h.top >= visibleContentRows {
+			continue
+		}
+		h.top = maxInt(0, h.top) + state.bodyTop + headerLen
+		h.bottom = minInt(visibleContentRows, h.bottom) + state.bodyTop + headerLen
+		h.left += g.sidePad
+		h.right += g.sidePad
+		state.addHit(h)
+	}
+	framed := make([]string, 0, len(rows))
 	for _, row := range rows {
 		framed = append(framed, frameRow(row, g, a.p))
 	}
 	return fitBodyLines(framed, g, a.p)
 }
 
-func (a *Application) tuiViewRows(state *tuiState, width, height int) []string {
-	title, subtitle := tuiViewTitle(state.view), tuiViewSubtitle(state.view)
+func (a *Application) tuiViewRowsWithHits(state *tuiState, width, height int) ([]string, int, []tuiHit) {
+	lang := tuiStateLang(state)
+	title, subtitle := tuiViewTitleFor(lang, state.view), tuiViewSubtitleFor(lang, state.view)
 	rows := []string{a.tuiSectionTitle(title)}
 	if subtitle != "" {
 		rows = append(rows, a.p.Gray+tuiText(subtitle)+a.p.Reset)
 	}
-	rows = append(rows, a.p.DarkGray+strings.Repeat("─", maxInt(1, width))+a.p.Reset)
-	remaining := maxInt(1, height-len(rows))
+	rows = append(rows, "")
+	headerLen := len(rows)
+	remaining := maxInt(1, height-headerLen)
 	var content []string
+	var hits []tuiHit
 	switch state.view {
 	case tuiViewProfiles:
-		content = a.tuiProfileViewRows(state, width, remaining)
+		content, hits = a.tuiProfileViewContent(state, width, remaining)
 	case tuiViewHistory:
-		content = a.tuiHistoryViewRows(state, width, remaining)
+		content, hits = a.tuiHistoryViewContent(state, width, remaining)
 	case tuiViewSettings:
-		content = a.tuiSettingsViewRows(state, width, remaining)
+		content, hits = a.tuiSettingsViewContent(state, width, remaining)
 	case tuiViewDoctor:
-		content = a.tuiDoctorViewRows(state, width, remaining)
+		content, hits = a.tuiDoctorViewContent(state, width, remaining)
 	case tuiViewBackup:
-		content = a.tuiBackupViewRows(state, width, remaining)
+		content, hits = a.tuiBackupViewContent(state, width, remaining)
 	}
-	return append(rows, content...)
+	return append(rows, content...), headerLen, hits
+}
+
+func tuiViewTitleFor(lang string, view tuiView) string {
+	switch view {
+	case tuiViewProfiles:
+		return tuiT(lang, "view_profiles_title")
+	case tuiViewHistory:
+		return tuiT(lang, "view_history_title")
+	case tuiViewSettings:
+		return tuiT(lang, "view_settings_title")
+	case tuiViewDoctor:
+		return tuiT(lang, "view_doctor_title")
+	case tuiViewBackup:
+		return tuiT(lang, "view_backup_title")
+	default:
+		return tuiT(lang, "view_dashboard_title")
+	}
 }
 
 func tuiViewTitle(view tuiView) string {
-	switch view {
-	case tuiViewProfiles:
-		return "PROFILES"
-	case tuiViewHistory:
-		return "HISTORY"
-	case tuiViewSettings:
-		return "SETTINGS"
-	case tuiViewDoctor:
-		return "HEALTH CHECK"
-	case tuiViewBackup:
-		return "BACKUP & RESTORE"
-	default:
-		return "DASHBOARD"
-	}
+	return tuiViewTitleFor("en", view)
 }
 
-func tuiViewSubtitle(view tuiView) string {
+func tuiViewSubtitleFor(lang string, view tuiView) string {
 	switch view {
 	case tuiViewProfiles:
-		return "Profiles make repeatable account selection simple."
+		return tuiT(lang, "view_profiles_sub")
 	case tuiViewHistory:
-		return "Recent switches, refreshes, and health events stay local."
+		return tuiT(lang, "view_history_sub")
 	case tuiViewSettings:
-		return "Local policy, notifications, retention, and integration settings."
+		return tuiT(lang, "view_settings_sub")
 	case tuiViewDoctor:
-		return "A safe read-only check of the local installation."
+		return tuiT(lang, "view_doctor_sub")
 	case tuiViewBackup:
-		return "Move this setup between machines without remembering CLI flags."
+		return tuiT(lang, "view_backup_sub")
 	default:
 		return ""
 	}
 }
 
 func (a *Application) tuiProfileViewRows(state *tuiState, width, height int) []string {
+	rows, _ := a.tuiProfileViewContent(state, width, height)
+	return rows
+}
+
+func (a *Application) tuiProfileViewContent(state *tuiState, width, height int) ([]string, []tuiHit) {
+	lang := tuiStateLang(state)
+	sec := a.p.secondary()
+	muted := a.p.muted()
 	if len(state.profileNames) == 0 {
-		return []string{a.p.Gray + "No profiles yet." + a.p.Reset, "", "Press c to create a profile for the selected account."}
+		if state == nil || state.accounts == nil || state.accounts.Len() == 0 {
+			return []string{muted + "No profiles yet." + a.p.Reset, "", sec + tuiT(lang, "view_profiles_empty_no_accounts") + a.p.Reset}, nil
+		}
+		bar, barHits := a.tuiActionBarRow(state, 4, width, []tuiActionPillSpec{
+			{key: "key:c", index: 0, label: "c New Profile", active: true},
+		})
+		return []string{muted + "No profiles yet." + a.p.Reset, "", sec + "Press c to create a profile for the selected account." + a.p.Reset, "", bar}, barHits
 	}
-	showSelected := state.profileIndex >= 0 && state.profileIndex < len(state.profileNames) && height >= 6
-	listBudget := height
+	actionReserve := 0
+	if height >= 4 {
+		actionReserve = 2
+	}
+	availH := maxInt(1, height-actionReserve)
+	showSelected := state.profileIndex >= 0 && state.profileIndex < len(state.profileNames) && availH >= 6
+	listBudget := availH
 	if showSelected {
-		listBudget = maxInt(1, height-4)
+		listBudget = maxInt(1, availH-4)
+	}
+	hasBar := len(state.profileNames) > listBudget && width > 12
+	itemW := width
+	if hasBar {
+		itemW = width - 2
 	}
 	allRows := make([]string, 0, len(state.profileNames))
 	for index, name := range state.profileNames {
 		profile := state.settings.Profiles[name]
 		sel := index == state.profileIndex
+		hov := state.hoveringIndex(hitAction, "profile-select", index)
 		marker := "  "
 		if sel {
 			marker = firstString(a.p.Blue, a.p.Orange) + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
@@ -438,35 +607,74 @@ func (a *Application) tuiProfileViewRows(state *tuiState, width, height int) []s
 		if family == "" {
 			family = "any model family"
 		}
-		line := fitVisible(marker+a.p.Bold+tuiText(name)+a.p.Reset+"  "+a.p.Gray+tuiText(profile.Account)+" · "+tuiText(family)+a.p.Reset, width, a.p)
+		line := fitVisible(marker+a.p.White+a.p.Bold+tuiText(name)+a.p.Reset+"  "+muted+tuiText(profile.Account)+" · "+tuiText(family)+a.p.Reset, itemW, a.p)
 		if sel && a.p.SelectBg != "" {
 			line = a.p.SelectBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		} else if hov && a.p.WellBg != "" {
+			line = a.p.WellBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.WellBg) + a.p.Reset
 		}
 		allRows = append(allRows, line)
 	}
 	offset := state.scrollTo("profiles", strconv.Itoa(state.profileIndex), state.profileIndex, state.profileIndex+1, len(allRows), listBudget, true)
 	var rows []string
-	if len(allRows) > listBudget && width > 12 {
+	if hasBar {
 		rows = a.tuiScrollWindow(allRows, offset, listBudget, width)
 	} else {
 		end := minInt(len(allRows), offset+listBudget)
 		rows = append(rows, allRows[offset:end]...)
 	}
+	var hits []tuiHit
+	shown := len(rows)
+	hits = append(hits, tuiHit{kind: hitScroll, key: "profiles", top: 0, bottom: shown, left: 0, right: width})
+	if hasBar {
+		hits = append(hits, tuiHit{kind: hitScrollbar, key: "profiles", top: 0, bottom: shown, left: width - 1, right: width})
+	}
+	for r := 0; r < shown; r++ {
+		hits = append(hits, tuiHit{kind: hitAction, key: "profile-select", index: offset + r, top: r, bottom: r + 1, left: 0, right: itemW})
+	}
 	if showSelected {
 		name := state.profileNames[state.profileIndex]
 		profile := state.settings.Profiles[name]
-		rows = append(rows, "", a.p.Cyan+"Selected profile"+a.p.Reset, "  account: "+tuiText(profile.Account), "  policy: "+tuiText(firstString(profile.Policy, state.settings.Policy.Name)))
+		rows = append(rows, "", firstString(a.p.Blue, a.p.Cyan)+"Selected profile"+a.p.Reset, sec+"  account: "+tuiText(profile.Account)+a.p.Reset, sec+"  policy: "+tuiText(firstString(profile.Policy, state.settings.Policy.Name))+a.p.Reset)
 	}
-	return rows
+	if actionReserve > 0 {
+		rows = append(rows, "")
+		bar, barHits := a.tuiActionBarRow(state, len(rows), width, []tuiActionPillSpec{
+			{key: "key:c", index: 0, label: "c New"},
+			{key: "key:e", index: 1, label: "e Edit", active: true},
+			{key: "key:d", index: 2, label: "d Remove"},
+		})
+		rows = append(rows, bar)
+		hits = append(hits, barHits...)
+	}
+	return rows, hits
 }
 
 func (a *Application) tuiHistoryViewRows(state *tuiState, width, height int) []string {
+	rows, _ := a.tuiHistoryViewContent(state, width, height)
+	return rows
+}
+
+func (a *Application) tuiHistoryViewContent(state *tuiState, width, height int) ([]string, []tuiHit) {
+	sec := a.p.secondary()
+	muted := a.p.muted()
 	if len(state.history) == 0 {
-		return []string{a.p.Gray + "No local history yet." + a.p.Reset, "", "History is written as actions happen."}
+		return []string{muted + "No local history yet." + a.p.Reset, "", sec + "History is written as actions happen." + a.p.Reset}, nil
+	}
+	actionReserve := 0
+	if height >= 4 {
+		actionReserve = 2
+	}
+	listBudget := maxInt(1, height-actionReserve)
+	hasBar := len(state.history) > listBudget && width > 12
+	itemW := width
+	if hasBar {
+		itemW = width - 2
 	}
 	allRows := make([]string, 0, len(state.history))
 	for index, event := range state.history {
 		sel := index == state.historyIndex
+		hov := state.hoveringIndex(hitAction, "history-select", index)
 		marker := "  "
 		if sel {
 			marker = firstString(a.p.Blue, a.p.Orange) + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
@@ -479,49 +687,140 @@ func (a *Application) tuiHistoryViewRows(state *tuiState, width, height int) []s
 		if target == "" {
 			target = "system"
 		}
-		line := fitVisible(marker+a.p.Gray+at+a.p.Reset+"  "+firstString(a.p.Blue, a.p.Cyan)+fitVisible(event.Kind, 16, a.p)+a.p.Reset+"  "+tuiText(target), width, a.p)
+		line := fitVisible(marker+muted+at+a.p.Reset+"  "+firstString(a.p.Blue, a.p.Cyan)+fitVisible(event.Kind, 16, a.p)+a.p.Reset+"  "+sec+tuiText(target)+a.p.Reset, itemW, a.p)
 		if sel && a.p.SelectBg != "" {
 			line = a.p.SelectBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		} else if hov && a.p.WellBg != "" {
+			line = a.p.WellBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.WellBg) + a.p.Reset
 		}
 		allRows = append(allRows, line)
 	}
-	offset := state.scrollTo("history", strconv.Itoa(state.historyIndex), state.historyIndex, state.historyIndex+1, len(allRows), height, true)
-	if len(allRows) > height && width > 12 {
-		return a.tuiScrollWindow(allRows, offset, height, width)
+	offset := state.scrollTo("history", strconv.Itoa(state.historyIndex), state.historyIndex, state.historyIndex+1, len(allRows), listBudget, true)
+	var rows []string
+	if hasBar {
+		rows = a.tuiScrollWindow(allRows, offset, listBudget, width)
+	} else {
+		end := minInt(len(allRows), offset+listBudget)
+		rows = append(rows, allRows[offset:end]...)
 	}
-	end := minInt(len(allRows), offset+height)
-	return allRows[offset:end]
+	var hits []tuiHit
+	shown := len(rows)
+	hits = append(hits, tuiHit{kind: hitScroll, key: "history", top: 0, bottom: shown, left: 0, right: width})
+	if hasBar {
+		hits = append(hits, tuiHit{kind: hitScrollbar, key: "history", top: 0, bottom: shown, left: width - 1, right: width})
+	}
+	for r := 0; r < shown; r++ {
+		hits = append(hits, tuiHit{kind: hitAction, key: "history-select", index: offset + r, top: r, bottom: r + 1, left: 0, right: itemW})
+	}
+	if actionReserve > 0 {
+		rows = append(rows, "")
+		bar, barHits := a.tuiActionBarRow(state, len(rows), width, []tuiActionPillSpec{
+			{key: "key:x", index: 0, label: "x Export", active: true},
+			{key: "key:c", index: 1, label: "c Clear"},
+		})
+		rows = append(rows, bar)
+		hits = append(hits, barHits...)
+	}
+	return rows, hits
 }
 
 func (a *Application) tuiSettingsViewRows(state *tuiState, width, height int) []string {
+	rows, _ := a.tuiSettingsViewContent(state, width, height)
+	return rows
+}
+
+func (a *Application) tuiSettingsViewContent(state *tuiState, width, height int) ([]string, []tuiHit) {
 	if !state.settingsLoaded {
-		return []string{a.p.Yellow + "Loading settings…" + a.p.Reset}
+		return []string{a.p.Yellow + "Loading settings…" + a.p.Reset}, nil
 	}
 	s := state.settings
 	uiMotion := firstString(s.UI.Motion, "subtle")
 	uiLang := strings.ToUpper(normalizeTUILanguage(firstString(state.lang, s.UI.Language)))
-	rows := []string{
-		"Policy",
-		"  name: " + tuiText(s.Policy.Name),
-		"  preferred family: " + firstString(tuiText(s.Policy.PreferFamily), "any"),
-		fmt.Sprintf("  minimum remaining: %d%% · auto apply: %s", s.Policy.MinRemainingPct, onOff(s.Policy.AllowApply)),
-		"Interface",
-		fmt.Sprintf("  language: %s [L] · motion: %s [M]", uiLang, uiMotion),
-		"Notifications",
-		"  enabled: " + onOff(s.Notifications.Enabled) + " · threshold: " + strconv.Itoa(s.Notifications.Threshold) + "%",
-		"  reset: " + onOff(s.Notifications.Reset) + " · auth: " + onOff(s.Notifications.AuthFailure) + " · stale: " + onOff(s.Notifications.Stale),
-		"History",
-		"  enabled: " + onOff(s.History.Enabled) + " · retention: " + strconv.Itoa(s.History.RetentionDays) + " days · max: " + strconv.Itoa(s.History.MaxBytes) + " bytes",
-		"Integrations",
-		fmt.Sprintf("  aliases: %d · tags: %d · bindings: %d · targets: %d", len(s.Aliases), len(s.Tags), len(s.Bindings), len(s.Targets)),
+	head := a.p.White + a.p.Bold
+	sec := a.p.secondary()
+	accent := firstString(a.p.Blue, a.p.Orange)
+
+	type settingsGroup struct {
+		title string
+		lines []string
+	}
+	groups := []settingsGroup{
+		{
+			title: "Policy",
+			lines: []string{
+				sec + "  name: " + tuiText(s.Policy.Name) + a.p.Reset,
+				sec + "  preferred family: " + firstString(tuiText(s.Policy.PreferFamily), "any") + a.p.Reset,
+				sec + fmt.Sprintf("  minimum remaining: %d%% · auto apply: %s", s.Policy.MinRemainingPct, onOff(s.Policy.AllowApply)) + a.p.Reset,
+			},
+		},
+		{
+			title: "Interface",
+			lines: []string{
+				sec + fmt.Sprintf("  language: %s [L] · motion: %s [M]", uiLang, uiMotion) + a.p.Reset,
+			},
+		},
+		{
+			title: "Notifications",
+			lines: []string{
+				sec + "  enabled: " + onOff(s.Notifications.Enabled) + " · threshold: " + strconv.Itoa(s.Notifications.Threshold) + "%" + a.p.Reset,
+				sec + "  reset: " + onOff(s.Notifications.Reset) + " · auth: " + onOff(s.Notifications.AuthFailure) + " · stale: " + onOff(s.Notifications.Stale) + a.p.Reset,
+			},
+		},
+		{
+			title: "History",
+			lines: []string{
+				sec + "  enabled: " + onOff(s.History.Enabled) + " · retention: " + strconv.Itoa(s.History.RetentionDays) + " days · max: " + strconv.Itoa(s.History.MaxBytes) + " bytes" + a.p.Reset,
+			},
+		},
+		{
+			title: "Integrations",
+			lines: []string{
+				sec + fmt.Sprintf("  aliases: %d · tags: %d · bindings: %d · targets: %d", len(s.Aliases), len(s.Tags), len(s.Bindings), len(s.Targets)) + a.p.Reset,
+			},
+		},
+	}
+
+	var rows []string
+	var hits []tuiHit
+	if height >= 15 {
+		bar, barHits := a.tuiActionBarRow(state, 0, width, []tuiActionPillSpec{
+			{key: "key:e", index: 0, label: "e Edit All", active: true},
+			{key: "key:L", index: 1, label: "L Language"},
+			{key: "key:M", index: 2, label: "M Motion"},
+			{key: "key:a", index: 3, label: "a Alias"},
+			{key: "key:f", index: 4, label: "f Binding"},
+			{key: "key:t", index: 5, label: "t Target"},
+		})
+		rows = append(rows, bar, "")
+		hits = append(hits, barHits...)
+	}
+	for idx, g := range groups {
+		sel := idx == state.settingsIndex
+		hov := state.hoveringIndex(hitAction, "settings-section", idx)
+		marker := "  "
+		if sel {
+			marker = accent + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
+		}
+		hdr := fitVisible(marker+head+g.title+a.p.Reset, width, a.p)
+		if sel && a.p.SelectBg != "" {
+			hdr = a.p.SelectBg + strings.ReplaceAll(hdr, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		} else if hov && a.p.WellBg != "" {
+			hdr = a.p.WellBg + strings.ReplaceAll(hdr, a.p.Reset, a.p.Reset+a.p.WellBg) + a.p.Reset
+		}
+		startRow := len(rows)
+		rows = append(rows, hdr)
+		for _, dl := range g.lines {
+			rows = append(rows, fitVisible(dl, width, a.p))
+		}
+		hits = append(hits, tuiHit{kind: hitAction, key: "settings-section", index: idx, top: startRow, bottom: len(rows), left: 0, right: width})
 	}
 	if len(rows) > height {
 		rows = rows[:height]
 	}
-	return rows
+	return rows, hits
 }
 
-func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []string {
+func (a *Application) tuiDoctorViewContent(state *tuiState, width, height int) ([]string, []tuiHit) {
 	lang := tuiStateLang(state)
 	p := a.p
 	muted := p.muted()
@@ -542,8 +841,10 @@ func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []st
 		}
 	}
 
-	buildChecksCol := func(colW int) []string {
+	var actionHits []tuiHit
+	buildChecksCol := func(colW int) ([]string, []tuiHit) {
 		var rows []string
+		var colHits []tuiHit
 		if verEmail != "" {
 			linkBtn := ""
 			if verHasURL && p.Blue != "" {
@@ -552,6 +853,8 @@ func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []st
 			line1 := fitVisible("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, colW, p)
 			if linkBtn != "" {
 				line1 = rowSpread("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, linkBtn+" ", colW, p)
+				btnW := visibleWidth(linkBtn)
+				colHits = append(colHits, tuiHit{kind: hitAction, key: "key:w", index: 3, top: 0, bottom: 2, left: maxInt(0, colW-btnW-2), right: colW})
 			}
 			line2 := fitVisible("  "+p.secondary()+"Google check: "+verEmail+p.Reset, colW, p)
 			rows = append(rows, tuiWrapPanelSurface(p, []string{line1, line2}, colW, p.Red)...)
@@ -598,21 +901,34 @@ func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []st
 				rows = append(rows, statusColor+"Overall: "+statusText+p.Reset)
 			}
 		}
-		return rows
+		rows = append(rows, "")
+		specs := []tuiActionPillSpec{
+			{key: "doctor-action", index: 0, label: "r Check", active: state.doctorIndex == 0},
+			{key: "doctor-action", index: 1, label: "M Motion", active: state.doctorIndex == 1},
+			{key: "doctor-action", index: 2, label: "L Language", active: state.doctorIndex == 2},
+		}
+		if verEmail != "" {
+			specs = append(specs, tuiActionPillSpec{key: "doctor-action", index: 3, label: "w Verify", active: state.doctorIndex == 3})
+		}
+		bar, barHits := a.tuiActionBarRow(state, len(rows), colW, specs)
+		rows = append(rows, bar)
+		colHits = append(colHits, barHits...)
+		return rows, colHits
 	}
 
 	// Single-column fallback on < 84 cols.
 	if width < 84 {
-		rows := buildChecksCol(width)
+		rows, colHits := buildChecksCol(width)
 		if len(rows) > height {
 			rows = rows[:height]
 		}
-		return rows
+		return rows, colHits
 	}
 
 	leftW := maxInt(36, (width-3)*50/100)
 	rightW := maxInt(34, width-3-leftW)
-	leftCol := buildChecksCol(leftW)
+	leftCol, leftHits := buildChecksCol(leftW)
+	actionHits = append(actionHits, leftHits...)
 
 	// Right Column: Horizon v7 Runtime & Interface Contract
 	motionMode := "subtle · 160ms · 0fps idle"
@@ -641,6 +957,17 @@ func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []st
 		"",
 	}
 	rightCol = append(rightCol, contractCard...)
+	// Record clickable [M] and [L] badges inside the Contract card.
+	panelPad := 0
+	if p.PanelBg == "" {
+		panelPad = 1
+	}
+	motionRow := 4 + panelPad
+	langRow := 6 + panelPad
+	actionHits = append(actionHits,
+		tuiHit{kind: hitAction, key: "key:M", index: 1, top: motionRow, bottom: motionRow + 1, left: leftW + 3 + maxInt(0, rightW-7), right: leftW + 3 + rightW},
+		tuiHit{kind: hitAction, key: "key:L", index: 2, top: langRow, bottom: langRow + 1, left: leftW + 3 + maxInt(0, rightW-7), right: leftW + 3 + rightW},
+	)
 	rightCol = append(rightCol,
 		"",
 		muted+tuiT(lang, "doctor_glyph_key")+p.Reset,
@@ -661,31 +988,64 @@ func (a *Application) tuiDoctorViewRows(state *tuiState, width, height int) []st
 		}
 		combined = append(combined, l+sep+r)
 	}
-	return combined
+	return combined, actionHits
 }
 
 func (a *Application) tuiBackupViewRows(state *tuiState, width, height int) []string {
+	rows, _ := a.tuiBackupViewContent(state, width, height)
+	return rows
+}
+
+func (a *Application) tuiBackupViewContent(state *tuiState, width, height int) ([]string, []tuiHit) {
 	path := state.backupPath
 	if path == "" {
 		path = "agy-swap-backup.json"
 	}
-	rows := []string{
-		"Export a metadata-only backup with x.",
-		"Export an encrypted backup with e.",
-		"Import a backup with i, or verify one with v.",
-		"",
-		"Metadata-only backups never contain account tokens.",
-		"Encrypted exports require a passphrase of 8+ characters.",
-		"",
-		"Last path: " + tuiText(path),
+	sec := a.p.secondary()
+	muted := a.p.muted()
+	accent := firstString(a.p.Blue, a.p.Cyan)
+
+	actions := []struct {
+		key, desc string
+	}{
+		{"x", "Export a metadata-only backup"},
+		{"e", "Export an encrypted backup with secrets"},
+		{"i", "Import a backup"},
+		{"v", "Verify a backup without importing"},
 	}
+	var rows []string
+	var hits []tuiHit
+	for idx, act := range actions {
+		sel := idx == state.backupIndex
+		hov := state.hoveringIndex(hitAction, "backup-action", idx)
+		marker := "  "
+		if sel {
+			marker = accent + a.p.Bold + tuiSelectionBar + " " + a.p.Reset
+		}
+		badge := accent + a.p.Bold + "[" + act.key + "]" + a.p.Reset
+		line := fitVisible(marker+badge+" "+sec+act.desc+a.p.Reset, width, a.p)
+		if sel && a.p.SelectBg != "" {
+			line = a.p.SelectBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
+		} else if hov && a.p.WellBg != "" {
+			line = a.p.WellBg + strings.ReplaceAll(line, a.p.Reset, a.p.Reset+a.p.WellBg) + a.p.Reset
+		}
+		hits = append(hits, tuiHit{kind: hitAction, key: "backup-action", index: idx, top: len(rows), bottom: len(rows) + 1, left: 0, right: width})
+		rows = append(rows, line)
+	}
+	rows = append(rows,
+		"",
+		muted+"Metadata-only backups never contain account tokens."+a.p.Reset,
+		muted+"Encrypted exports require a passphrase of 8+ characters."+a.p.Reset,
+		"",
+		muted+"Last path: "+a.p.Reset+sec+tuiText(path)+a.p.Reset,
+	)
 	if state.job != nil && state.job.Done && state.job.Message != "" {
 		rows = append(rows, "", a.p.Green+"✓ "+tuiText(state.job.Message)+a.p.Reset)
 	}
 	if len(rows) > height {
 		rows = rows[:height]
 	}
-	return rows
+	return rows, hits
 }
 
 func onOff(value bool) string {

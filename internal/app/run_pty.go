@@ -150,21 +150,47 @@ func probeAgyPTYVersion(ctx context.Context, execPath string) (string, error) {
 // Side-effect-free checks run first; the agy version probe runs last because
 // it executes the binary.
 func (a *Application) shouldEnableSessionPTY(ctx context.Context, s *runNowSession) bool {
-	if s == nil || !s.autoSwapActive || !s.interactiveTTY || !s.isAgyTarget || runtime.GOOS == "windows" {
-		return false
+	ok, _ := a.evaluateSessionPTY(ctx, s)
+	return ok
+}
+
+func (a *Application) evaluateSessionPTY(ctx context.Context, s *runNowSession) (bool, string) {
+	if s == nil {
+		return false, "nil_session"
+	}
+	if !s.autoSwapActive {
+		return false, "auto_swap_inactive"
+	}
+	if !s.interactiveTTY {
+		return false, "not_interactive_tty"
+	}
+	if !s.isAgyTarget {
+		return false, "not_agy_target"
+	}
+	if runtime.GOOS == "windows" {
+		return false, "windows"
 	}
 	if !isProactiveCompactMode(s.settings.AutoSwap.Mode) {
-		return false
+		return false, "non_proactive_mode"
 	}
-	if !isRealAgyBinary(s.execPath) || !readerIsTerminalFile(a.In) {
-		return false
+	if !isRealAgyBinary(s.execPath) {
+		return false, "not_real_agy_binary"
+	}
+	if !readerIsTerminalFile(a.In) {
+		return false, "stdin_not_tty"
 	}
 	raw, err := probeAgyPTYVersionFunc(ctx, s.execPath)
 	if err != nil {
-		return false
+		return false, "version_probe_failed"
 	}
-	ok, _ := checkAgyPTYVersionString(raw)
-	return ok
+	ok, reason := checkAgyPTYVersionString(raw)
+	if !ok {
+		if strings.Contains(reason, "<") {
+			return false, "agy_version_too_old"
+		}
+		return false, "unrecognized_agy_version"
+	}
+	return true, "ok"
 }
 
 func readerIsTerminalFile(in io.Reader) bool {
@@ -486,18 +512,34 @@ func (a *Application) maybeTriggerPTYQuotaBanner(
 	if trig.snapshot().Class != agyErrClassNone {
 		return false
 	}
-	info, _, ok := bridge.scanQuotaBanner()
+	if strings.TrimSpace(l.SessionLogPath) != "" {
+		if activity := opts.ptyActivity(); activity == nil || !activity.hasTurnStarted() {
+			bridge.seedVisibleBanners()
+			return false
+		}
+	}
+	info, rawBanner, ok := bridge.scanQuotaBanner()
 	if !ok || !info.Class.canSwap() {
 		return false
 	}
 	curLabel, curFamily := model.get()
-	effFamily := firstString(info.Family, curFamily)
-	effLabel := triggerModelLabelForFamily(curLabel, curFamily, info.Family)
+	effFamily := resolveEffectiveTriggerFamily(info.Family, rawBanner, curFamily)
+	effLabel := triggerModelLabelForFamily(curLabel, curFamily, effFamily)
 	if activeFam := strings.ToLower(strings.TrimSpace(firstString(curFamily, modelFamily(curLabel)))); activeFam != "" {
 		info.ActiveModelFamily = activeFam
 	}
 	if !admitReactiveRecoveryWithNotifier(ctx, guardCache, notifier, assess, trig, info, effLabel, effFamily, now) {
 		return false
+	}
+	// Re-read model metadata after potentially blocking network admission probes
+	// so late-arriving model override logs are not lost.
+	if latestLabel, latestFamily := model.get(); latestLabel != "" || latestFamily != "" {
+		curLabel, curFamily = latestLabel, latestFamily
+		effFamily = resolveEffectiveTriggerFamily(info.Family, rawBanner, curFamily)
+		effLabel = triggerModelLabelForFamily(curLabel, curFamily, effFamily)
+		if activeFam := strings.ToLower(strings.TrimSpace(firstString(curFamily, modelFamily(curLabel)))); activeFam != "" {
+			info.ActiveModelFamily = activeFam
+		}
 	}
 	if !trig.set(info, effLabel, effFamily) {
 		return false
@@ -540,7 +582,10 @@ func (a *Application) watchPTYQuotaBanners(
 	poll := max(autoSwapPollInterval, 250*time.Millisecond)
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
-	guardCache := newReactiveGuardCache()
+	guardCache := opts.GuardCache
+	if guardCache == nil {
+		guardCache = newReactiveGuardCache()
+	}
 	notifier := opts.liveNotifier()
 	for {
 		select {
@@ -577,6 +622,27 @@ func (a *Application) startManagedWatchersWithOpts(
 	if opts.Notifier == nil {
 		opts.Notifier = newLiveBlockedNotifier(opts.OnBlockedChange)
 	}
+	if opts.GuardCache == nil {
+		opts.GuardCache = newReactiveGuardCache()
+	}
+	_ = opts.ptyActivity()
+	turnDoneCh := make(chan struct{}, 1)
+	if origOnCompleted := opts.OnCompletedTurn; origOnCompleted != nil {
+		opts.OnCompletedTurn = func() {
+			select {
+			case turnDoneCh <- struct{}{}:
+			default:
+			}
+			origOnCompleted()
+		}
+	} else {
+		opts.OnCompletedTurn = func() {
+			select {
+			case turnDoneCh <- struct{}{}:
+			default:
+			}
+		}
+	}
 	if watchQuota && interactiveTTY {
 		logStop = make(chan struct{})
 		done := make(chan struct{})
@@ -593,7 +659,8 @@ func (a *Application) startManagedWatchersWithOpts(
 			a.pollAntigravityQuotaLogs(ctx, logStop, cmd, handle, l.SessionEmail, l.LaunchTime, trig, opts.Notifier, assess)
 		}()
 	}
-	if onPTY && logStop != nil {
+	shouldWatchManual := (watchQuota || opts.WatchManualSwitch) && a != nil && strings.TrimSpace(a.paths.ConfigDir) != ""
+	if (onPTY && logStop != nil) || shouldWatchManual {
 		assess := l.recoverAssessor()
 		if bridge != nil && l.SessionLogPath != "" {
 			tracker := newLogTurnTrackerWithSignals(l.SessionLogPath, l.InitialLogOffset, bridge.screen, a.paths.Home)
@@ -602,14 +669,14 @@ func (a *Application) startManagedWatchersWithOpts(
 		var monWg sync.WaitGroup
 		done := make(chan struct{})
 		monitorDone = done
-		if bridge != nil && watchQuota {
+		if onPTY && logStop != nil && bridge != nil && watchQuota {
 			monWg.Add(1)
 			go func() {
 				defer monWg.Done()
 				a.watchPTYQuotaBanners(monitorCtx, logStop, cmd, handle, bridge, model, trig, errOut, assess, l, opts)
 			}()
 		}
-		if l.Monitor != nil {
+		if onPTY && logStop != nil && l.Monitor != nil {
 			sess := &monitorSession{
 				bridge:      bridge,
 				model:       model,
@@ -623,6 +690,13 @@ func (a *Application) startManagedWatchersWithOpts(
 			go func() {
 				defer monWg.Done()
 				l.Monitor(monitorCtx, logStop, sess)
+			}()
+		}
+		if shouldWatchManual {
+			monWg.Add(1)
+			go func() {
+				defer monWg.Done()
+				a.watchManualSwitchRequests(monitorCtx, logStop, l, opts, bridge, trig, turnDoneCh)
 			}()
 		}
 		go func() {

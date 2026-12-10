@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.0: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.0: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (한국어)
@@ -31,7 +31,7 @@ Gemini와 Claude/GPT의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로
 | 긴 CLI 세션을 0%에서 끊지 않고 유지 | `agy-swap run --auto-swap`이 유휴 턴 경계에서 사전 압축 후 개인정보가 가려진 인수인계 요약을 만들고 다음 여유 계정으로 이어갑니다 |
 | 프로젝트별·다중 터미널 운영 | `profile` / `bind`로 저장소별 정책을 묶고, `--sync-session`으로 백그라운드 갱신 덮어쓰기를 막으며, 다른 터미널의 전환도 자동으로 동기화합니다 |
 | 기본 계정 및 토큰 보호 | `account protect`로 주 계정을 자동 순환에서 제외하고 계정별 HTTP 전송과 로컬 ID를 분리하며, `VERIFY`나 약관 중단 시 서킷 브레이커로 즉시 멈춥니다 |
-| 스크립트 자동화 및 진단 | `next --family claude`, `recommend`, Starship/tmux/zsh용 `statusline`, `doctor`, AES-GCM 암호화 `backup`, `--json` 출력을 지원합니다 |
+| 스크립트 자동화 및 진단 | `next --family claude`, `recommend`, 클릭 전환 지원 `statusline` HUD / TUI Studio, `click-debug`, `logs`, `doctor`, AES-GCM 암호화 `backup`, `--json` 출력을 지원합니다 |
 
 ## 설치 방법
 
@@ -64,12 +64,11 @@ agy-swap                      # TUI를 열고 할당량 확인 후 Enter로 전�
 agy-swap run --auto-swap      # 선택: 감독형 자동 계정 전환으로 agy 실행
 ```
 
-## v3.0 주요 변경 사항
+## v3.1 주요 변경 사항
 
-- 터미널 대시보드를 112열 Obsidian 콘솔로 전면 재설계하여 다중 풀 계기판, 단일 행 계정 표, 좁은 창/ASCII 폴백, `L` 키 5개 언어 실시간 전환(EN/TH/JA/KO/ZH), 유휴 `0fps` 및 `M` 모션 제어를 제공합니다.
-- 감독형 `auto-swap`이 macOS와 Linux 대화형 세션에서 턴 경계(`turn-boundary`) 사전 압축을 지원하며(입력을 시작하면 즉시 중단), 시간 초과나 Windows에서는 반응형 전환으로 폴백하고 `~/.gemini/handoffs/`에 `0600` 권한의 48 KB 요약과 최대 192 KB 상세 컨텍스트를 생성합니다.
-- 동일 계정 일시 오류 복구 시 `--resume`으로 기존 대화를 이어가고, Pro/Ultra 요금제에서는 옵트인 교차 계정 `--resume`과 첫 턴 실패 시 클린 요약 폴백을 지원합니다.
-- `account protect`, `VERIFY`/약관 중단 시 페일클로즈 서킷 브레이커, 계정별 HTTP 격리, 비동기 IDE 허브 리로드, `agy-swap sessions` / `auto-swap sessions`를 추가했습니다.
+- 통합 `agy-statusline` HUD와 대화형 TUI Studio(`agy-swap statusline ui`)를 내장해 서명된 OSC 8 `Cmd+Click` 계정 전환(`agy-swap://`), OS 핸들러 관리(`click-handler`), 6단계 마스킹 진단(`click-debug`)을 지원합니다(자세히: [docs/statusline.md](../statusline.md)).
+- `Pro·trial` 플랜 구분 및 모델별 사용 가능 표시(`gem·ltd`, `Not included in plan`)를 CLI·TUI·HUD·`auto-swap` 전반에 일관 적용하고, 한쪽 풀만 소진되었을 때 동일 계정 내 모델 전환(`auto_swap.same_account_model_policy`)을 추가했습니다.
+- 자동 마스킹 진단 저널 `agy-swap logs`를 추가하고, v3.0의 112열 Obsidian 콘솔·5개 언어 실시간 전환(`L`)·턴 경계 인수인계 위에 배너 재출력 오탐 방지와 풀별 쿨다운 제어를 강화했습니다.
 
 ## 대화형 콘솔과 자동 전환
 
@@ -102,6 +101,8 @@ agy-swap profile list                  # 워크스페이스 프로필 목록 확
 agy-swap limits --refresh              # 5시간 및 주간 할당량 세부 창 확인
 agy-swap limit set 1 6h --group claude # 수동 대기 시간 설정 또는 해제
 agy-swap statusline install            # Starship, tmux, zsh 프롬프트에 상태줄 추가
+agy-swap statusline ui                 # 대화형 TUI Studio 및 Cmd+Click 칩 설정 열기
+agy-swap logs                          # 마스킹된 최근 감독 로그 이벤트 조회
 agy-swap doctor                        # 로컬 저장소, 래퍼, IDE 동기화 및 안전 상태 점검
 agy-swap verify dev@company.com        # VERIFY 상태 계정의 Google 인증 페이지 열기
 ```

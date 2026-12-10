@@ -12,9 +12,9 @@ func (a *Application) tuiListTitle(state *tuiState) string {
 
 func (a *Application) tuiEmptyListRows(state *tuiState, width, height int) []string {
 	if state.accounts == nil || state.accounts.Len() == 0 {
-		return a.tuiWelcomeRows(width, maxInt(1, height))
+		return a.tuiWelcomeRows(state, width, maxInt(1, height))
 	}
-	return []string{a.p.Gray + "No matching accounts" + a.p.Reset + " · press / to clear search"}
+	return []string{a.p.Gray + "No matching accounts" + a.p.Reset + a.p.secondary() + " · press / to clear search" + a.p.Reset}
 }
 
 // tuiPoolBody draws Horizon v7's dashboard body for every terminal size:
@@ -27,7 +27,7 @@ func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
 	state.stackRule, state.stackRuleBase = -1, -1
 	state.listHits = nil
 	if state.accounts == nil || state.accounts.Len() == 0 {
-		return a.tuiEmptyBody(g)
+		return a.tuiEmptyBody(state, g)
 	}
 	plan := tuiLayoutPlanFor(g.frameWidth, g.frameHeight)
 	if g.frameWidth >= 72 && g.bodyRows >= 12 {
@@ -36,19 +36,20 @@ func (a *Application) tuiPoolBody(state *tuiState, width, height int) []string {
 	return a.tuiHorizonCompactBody(state, g, plan)
 }
 
-func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width, longestEmail int) string {
+func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width, longestEmail int, wideTier bool) string {
 	p := a.p
 	muted := p.muted()
-	m := tuiLedgerRowMetricsFor(width, longestEmail)
+	m := tuiLedgerRowMetricsWithTier(width, longestEmail, wideTier)
 	accountSpan := m.nameW
 	if m.showEmail {
 		accountSpan += 1 + m.emailW
 	}
 	stTitle := tuiT(lang, "col_state")
 	padState := strings.Repeat(" ", maxInt(0, m.stateW-visibleWidth(stTitle))) + stTitle
+	afterName, afterTier := tuiLedgerColumnGaps(m.rowW)
 	row := "    " +
-		fitVisible(muted+tuiT(lang, "col_account")+p.Reset, accountSpan, p) + "  " +
-		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, m.tierW, p) + "  " +
+		fitVisible(muted+tuiT(lang, "col_account")+p.Reset, accountSpan, p) + afterName +
+		fitVisible(muted+tuiT(lang, "col_tier")+p.Reset, m.tierW, p) + afterTier +
 		fitVisible(muted+tuiT(lang, "col_gemini")+p.Reset, m.poolCellW, p) + "  " +
 		fitVisible(muted+tightSlashLabel(tuiT(lang, "col_cg"), m.poolCellW)+p.Reset, m.poolCellW, p) + "  " +
 		fitVisible(muted+tuiT(lang, "col_reset")+p.Reset, m.resetW, p) + "  " +
@@ -185,11 +186,8 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	muted := p.muted()
 	var lines []string
 
-	// Top air + Active Session & Relay Strip
+	// Top air is supplied by tuiFrameLines row 3; start directly with Active Session & Relay Strip.
 	airy := g.bodyRows >= 20
-	if airy {
-		lines = append(lines, frameRow("", g, p))
-	}
 	if g.bodyRows >= 15 {
 		for _, r := range a.tuiHorizonRelayStrip(state, g.contentWidth) {
 			lines = append(lines, frameRow(r, g, p))
@@ -211,13 +209,7 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	baseBayRows := a.tuiHorizonDesktopBay(state, g.contentWidth, baseBudget)
 	baseLen := len(baseBayRows)
 	airAfter := 0
-	if airy {
-		airAfter = 2
-	}
 	baseRuleOffset := 0
-	if airy {
-		baseRuleOffset = 1
-	}
 	totalLedger := 0
 	if state != nil {
 		ready, attention := state.partitionedEmails()
@@ -264,24 +256,27 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	for _, r := range bayRows {
 		lines = append(lines, frameRow(r, g, p))
 	}
-	if airy {
-		lines = append(lines, frameRow("", g, p))
-	}
 
-	// Draggable section hairline between Telemetry Bay and Account Ledger
+	// Draggable section zone between Telemetry Bay and Account Ledger.
+	// Stay completely blank at rest and on hover; show grip only while dragging.
 	if state != nil {
 		state.stackRule = len(lines)
 		state.addHit(tuiHit{kind: hitRule, top: state.bodyTop + len(lines), bottom: state.bodyTop + len(lines) + 1, left: 0, right: g.frameWidth})
 	}
-	lines = append(lines, a.tuiRuleRow(g, firstString(a.tuiGripColor(state, hitRule), p.Track)))
-	if airy {
+	if state != nil && state.dragging {
+		if grip := a.tuiGripColor(state, hitRule); grip != "" {
+			lines = append(lines, a.tuiRuleRow(g, grip))
+		} else {
+			lines = append(lines, frameRow("", g, p))
+		}
+	} else {
 		lines = append(lines, frameRow("", g, p))
 	}
 
 	// Account Ledger Header & Column Titles
 	countLabel := fmt.Sprintf("%s · %d %s", tuiT(lang, "col_accounts"), len(state.visibleEmails()), tuiT(lang, "col_saved"))
 	lines = append(lines, frameRow(rowSpread(p.Gray+p.Bold+countLabel+p.Reset, muted+tuiT(lang, "filter_hint")+p.Reset, g.contentWidth, p), g, p))
-	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth, tuiLedgerLongestEmail(state)), g, p))
+	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth, tuiLedgerLongestEmail(state), tuiLedgerHasWideTier(state)), g, p))
 
 	availLedger := maxInt(1, g.bodyRows-len(lines))
 	listRows, hits := a.tuiHorizonTabularRowsHits(state, g.contentWidth, availLedger, true)
@@ -335,7 +330,7 @@ func (a *Application) tuiHorizonCompactBody(state *tuiState, g tuiGeometry, _ tu
 		lines = append(lines, frameRow(r, g, p))
 	}
 	if len(lines) < g.bodyRows-2 {
-		lines = append(lines, a.tuiRuleRow(g, p.Track))
+		lines = append(lines, frameRow("", g, p))
 	}
 
 	hdrLeft := p.Gray + p.Bold + fmt.Sprintf("%s · %d", tuiT(lang, "col_accounts"), len(state.visibleEmails())) + p.Reset
@@ -416,9 +411,9 @@ func (a *Application) tuiFitPlanWithDetail(state *tuiState, width, budget int, p
 
 // tuiEmptyBody is the first screen: no accounts, so one column of welcome text
 // across the whole width instead of an empty list beside an empty detail.
-func (a *Application) tuiEmptyBody(g tuiGeometry) []string {
+func (a *Application) tuiEmptyBody(state *tuiState, g tuiGeometry) []string {
 	lines := []string{frameRow("", g, a.p)}
-	for _, row := range a.tuiWelcomeRows(g.contentWidth, maxInt(1, g.bodyRows-2)) {
+	for _, row := range a.tuiWelcomeRows(state, g.contentWidth, maxInt(1, g.bodyRows-2)) {
 		lines = append(lines, frameRow(row, g, a.p))
 	}
 	return fitBodyLines(lines, g, a.p)
@@ -504,7 +499,7 @@ func (a *Application) tuiGripColor(state *tuiState, kind tuiHitKind) string {
 	case a.p.Track == "" || state == nil:
 		return ""
 	case state.dragging:
-		return a.p.Orange
+		return firstString(a.p.Blue, a.p.Orange)
 	case state.hover.kind == kind:
 		return a.p.Gray
 	}

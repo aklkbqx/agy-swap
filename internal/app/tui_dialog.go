@@ -132,11 +132,15 @@ func (a *Application) tuiDialogLinesAt(d *tuiDialog, chosen float64) []string {
 	}
 	var lines []string
 	if d.Title != "" {
-		lines = append(lines, a.p.Bold+tuiText(d.Title)+a.p.Reset, "")
+		lines = append(lines, a.p.White+a.p.Bold+tuiText(d.Title)+a.p.Reset, "")
 	}
 	for i, line := range d.Body {
-		if d.Kind != "help" && i > 0 {
-			line = a.p.Gray + tuiText(line) + a.p.Reset
+		if d.Kind != "help" {
+			if i == 0 {
+				line = a.p.secondary() + tuiText(line) + a.p.Reset
+			} else {
+				line = a.p.muted() + tuiText(line) + a.p.Reset
+			}
 		}
 		lines = append(lines, line)
 	}

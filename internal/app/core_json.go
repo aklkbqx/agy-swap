@@ -8,26 +8,33 @@ import (
 )
 
 type coreAccountJSON struct {
-	Slot            int              `json:"slot"`
-	Email           string           `json:"email"`
-	Name            string           `json:"name"`
-	Alias           string           `json:"alias,omitempty"`
-	Tier            string           `json:"tier,omitempty"`
-	Active          bool             `json:"active"`
-	Protected       bool             `json:"protected,omitempty"`
-	Suspended       bool             `json:"suspended,omitempty"`
-	VerifyRequired  bool             `json:"verify_required,omitempty"`
-	ReauthRequired  bool             `json:"reauth_required,omitempty"`
-	Status          string           `json:"status"`
-	RemainingPct    *float64         `json:"remaining_pct"`
-	LimitingPool    string           `json:"limiting_pool,omitempty"`
-	EarliestResetAt string           `json:"earliest_reset_at,omitempty"`
-	ObservedAt      string           `json:"observed_at,omitempty"`
-	Pools           []map[string]any `json:"pools,omitempty"`
+	Slot               int              `json:"slot"`
+	Email              string           `json:"email"`
+	Name               string           `json:"name"`
+	Alias              string           `json:"alias,omitempty"`
+	Tier               string           `json:"tier,omitempty"`
+	Paid               bool             `json:"paid"`
+	Trial              bool             `json:"trial"`
+	Active             bool             `json:"active"`
+	Protected          bool             `json:"protected,omitempty"`
+	Suspended          bool             `json:"suspended,omitempty"`
+	VerifyRequired     bool             `json:"verify_required,omitempty"`
+	ReauthRequired     bool             `json:"reauth_required,omitempty"`
+	Status             string           `json:"status"`
+	RemainingPct       *float64         `json:"remaining_pct"`
+	UsableRemainingPct *float64         `json:"usable_remaining_pct"`
+	LimitingPool       string           `json:"limiting_pool,omitempty"`
+	EarliestResetAt    string           `json:"earliest_reset_at,omitempty"`
+	ObservedAt         string           `json:"observed_at,omitempty"`
+	ModelSummary       string           `json:"model_summary,omitempty"`
+	UsableModels       []string         `json:"usable_models,omitempty"`
+	DisabledModels     []string         `json:"disabled_models,omitempty"`
+	Pools              []map[string]any `json:"pools,omitempty"`
 }
 
 func (a *Application) buildCoreAccountJSON(account Account, slot int, email, active, alias string, now time.Time) coreAccountJSON {
 	plain := makePalette(false)
+	tierInfo := resolveAccountTier(account)
 	elig, isIneligible := accountEligibility(account)
 	suspended := accountIsSuspended(account)
 	verifyReq := isIneligible && !suspended && elig != nil
@@ -39,12 +46,17 @@ func (a *Application) buildCoreAccountJSON(account Account, slot int, email, act
 		Name:           firstString(account["name"], "Google User"),
 		Alias:          alias,
 		Tier:           accountTierDisplayLabel(account),
+		Paid:           tierInfo.Paid,
+		Trial:          tierInfo.Trial,
 		Active:         strings.EqualFold(active, email),
 		Protected:      accountIsProtected(account),
 		Suspended:      suspended,
 		VerifyRequired: verifyReq,
 		ReauthRequired: reauthReq,
 		Status:         strings.TrimSpace(accountStatus(account, plain, now)),
+		ModelSummary:   accountPositiveModelSummary(account),
+		UsableModels:   accountAvailableModels(account, 0),
+		DisabledModels: accountDisabledModels(account),
 	}
 	if snap := getMap(account["quota_snapshot"]); snap != nil {
 		item.ObservedAt = getString(snap, "observed_at")
@@ -52,10 +64,15 @@ func (a *Application) buildCoreAccountJSON(account Account, slot int, email, act
 	if rem, group, reset, known := snapshotMinimum(account); known {
 		r := rem
 		item.RemainingPct = &r
+		item.UsableRemainingPct = &r
 		item.LimitingPool = group
 		if !reset.IsZero() {
 			item.EarliestResetAt = isoTime(reset)
 		}
+	}
+	if bestUsable, usableKnown := bestUsableSharedPoolRemainingPctAt(account, now); usableKnown {
+		u := bestUsable
+		item.UsableRemainingPct = &u
 	}
 	for _, rg := range quotaGroups(account) {
 		g := getMap(rg)

@@ -25,6 +25,7 @@ const (
 	agyErrClassUnknown          agyErrorClass = "unknown"           // executor failed for a reason not listed here
 	agyErrClassProactive        agyErrorClass = "proactive"         // supervisor compacted on low quota and moves on before the limit
 	agyErrClassAuthMismatch     agyErrorClass = "auth_mismatch"     // child authenticated as a different account than expected
+	agyErrClassManualSwitch     agyErrorClass = "manual_switch"     // user-requested live click/hotkey/picker account switch
 )
 
 // agyErrorAction is the recovery the class calls for.
@@ -65,6 +66,7 @@ var agyErrorActions = map[agyErrorClass]agyErrorAction{
 	agyErrClassUnknown:          agyErrActionNone,
 	agyErrClassProactive:        agyErrActionSwitch,
 	agyErrClassAuthMismatch:     agyErrActionHalt,
+	agyErrClassManualSwitch:     agyErrActionSwitch,
 }
 
 // canSwap reports whether supervisor recovery (swap, refresh, or proactive

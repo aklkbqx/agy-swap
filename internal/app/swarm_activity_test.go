@@ -224,6 +224,12 @@ func TestComputeSwarmDrainThresholdPct(t *testing.T) {
 			snap: SwarmActivitySnapshot{ActiveWorkers: 3, HasSwarm: true},
 			want: 35,
 		},
+		{
+			name: "standalone subagents without swarm do not inflate threshold",
+			base: 12,
+			snap: SwarmActivitySnapshot{ActiveWorkers: 0, ActiveSubagents: 5, HasSwarm: false},
+			want: 12,
+		},
 	}
 
 	for _, tc := range cases {
@@ -232,6 +238,49 @@ func TestComputeSwarmDrainThresholdPct(t *testing.T) {
 				t.Fatalf("computeSwarmDrainThresholdPct(%d, %+v) = %d, want %d", tc.base, tc.snap, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSwarmActivityProbeParsesWrappedMembersMapAndDeduplicatesWorkers(t *testing.T) {
+	home := t.TempDir()
+	convID := "c34656c4-4750-44d9-9aa7-a9183c1560be"
+	swarmDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "swarm")
+	subDir := filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "subagents")
+
+	workerWorking := "ee7ee90e-2ed1-4ca6-9384-d06bd825c215"
+	workerSleeping := "d3be1f42-3ad7-4821-b980-6a72d8b3587d"
+	monitorID := "c5401c97-6fa5-44a1-89b8-dfe7f7a4b61f"
+	killedID := "ccc14bc3-f105-4e5e-a7ff-3f802e558ae0"
+
+	writeFileTest(t, filepath.Join(swarmDir, "swarm.json"), `{"swarm_id":"99999999-1111-2222-3333-444444444444","title":"Map Schema Swarm"}`)
+	writeFileTest(t, filepath.Join(swarmDir, "members.json"), fmt.Sprintf(`{
+		"members": {
+			"coordinator": {"conversation_id": %q, "role": "coordinator", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+			"monitor": {"conversation_id": %q, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+			"security-infra": {"conversation_id": %q, "role": "worker", "phase": "RUNNING", "wake_mode": "mentions", "killed": false},
+			"backend-engine": {"conversation_id": %q, "role": "worker", "phase": "RUNNING", "wake_mode": "working", "killed": false},
+			"frontend-ux": {"conversation_id": %q, "role": "worker", "phase": "KILLED", "wake_mode": "working", "killed": true}
+		}
+	}`, convID, monitorID, workerSleeping, workerWorking, killedID))
+
+	for _, id := range []string{workerWorking, workerSleeping, monitorID} {
+		writeFileTest(t, filepath.Join(subDir, id+".json"), fmt.Sprintf(`{"conversationId":%q,"state":"SUBAGENT_STATE_ALIVE"}`, id))
+	}
+	writeFileTest(t, filepath.Join(subDir, killedID+".json"), fmt.Sprintf(`{"conversationId":%q,"state":"SUBAGENT_STATE_KILLED"}`, killedID))
+
+	probe := newSwarmActivityProbe(home, newSwarmWorkerQuotaTracker())
+	got := probe.Snapshot(convID)
+	want := SwarmActivitySnapshot{
+		ActiveWorkers:   1,
+		ActiveSubagents: 0,
+		PausedWorkers:   0,
+		HasSwarm:        true,
+	}
+	if got != want {
+		t.Fatalf("Snapshot() = %+v, want %+v", got, want)
+	}
+	if empty := parseSwarmMembersJSON([]byte(`{"members":{}}`), nil); len(empty) != 0 {
+		t.Fatalf("empty wrapped members map parsed %d bogus entries: %+v", len(empty), empty)
 	}
 }
 

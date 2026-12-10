@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -389,5 +390,126 @@ func TestSurfaceSessionDetectsUnsavedFlatOAuthCredentials(t *testing.T) {
 	unsaved := app.unsavedSurfaceSession(context.Background(), accounts)
 	if !hasOAuthSession(unsaved) || tokenRefreshToken(unsaved) != "1//win-existing" {
 		t.Fatalf("unsavedSurfaceSession() = %q, want normalized oauth_creds.json session", unsaved)
+	}
+}
+
+func TestWindowsCredentialTargetFilterAndPriority(t *testing.T) {
+	cases := []struct {
+		target string
+		user   string
+		wantOK bool
+		minPri int
+	}{
+		{"gemini:antigravity", "antigravity", true, 3},
+		{"gemini/antigravity", "antigravity", true, 3},
+		{"antigravity-cli:default", "antigravity", true, 2},
+		{"LegacyGeneric:target=google-antigravity", "", true, 2},
+		{"custom-service", "antigravity", true, 2},
+		{"jetski:standalone", "user", true, 2},
+		{"gemini-cli-oauth:main-account", "main-account", true, 1},
+		{"gemini:custom-user", "custom-user", true, 1},
+		// Must strictly exclude agy-swap's own vault credentials and unrelated OS credentials.
+		{"agy-swap:account:user@example.com", "agy-swap", false, 0},
+		{"agy-swap-vault:antigravity", "antigravity", false, 0},
+		{"git:https://github.com", "antigravity-user@example.com", false, 0},
+		{"other-app:oauth", "antigravity-fan@example.com", false, 0},
+		{"git:https://github.com", "alice", false, 0},
+		{"", "", false, 0},
+	}
+	for _, tc := range cases {
+		gotOK := isAntigravityWindowsCredentialTarget(tc.target, tc.user)
+		if gotOK != tc.wantOK {
+			t.Errorf("isAntigravityWindowsCredentialTarget(%q, %q) = %v, want %v", tc.target, tc.user, gotOK, tc.wantOK)
+		}
+		gotPri := windowsCredentialTargetPriority(tc.target, tc.user)
+		if gotPri != tc.minPri {
+			t.Errorf("windowsCredentialTargetPriority(%q, %q) = %d, want %d", tc.target, tc.user, gotPri, tc.minPri)
+		}
+	}
+}
+
+func TestWindowsSecureSessionNormalizationAndSurfaceDetection(t *testing.T) {
+	paths := testPaths(t)
+	ctx := context.Background()
+
+	// 1. Flat OAuth JSON in Windows Credential Manager (no files on disk) must be normalized and detected.
+	flatWinCred := `{"access_token":"ya29.wincred-flat","refresh_token":"1//wincred-flat","token_type":"Bearer"}`
+	backend := &preparedSessionBackend{value: flatWinCred}
+	creds := NewCredentials(paths)
+	creds.backend = backend
+	app := &Application{paths: paths, credentials: creds}
+
+	cur := creds.Current(ctx)
+	if !hasOAuthSession(cur) {
+		t.Fatalf("Current() failed to detect flat Windows Credential Manager token: %q", cur)
+	}
+	if inner := tokenObject(decodeToken(cur)); inner == nil || getString(inner, "access_token") != "ya29.wincred-flat" || getString(inner, "refresh_token") != "1//wincred-flat" {
+		t.Fatalf("Current() did not normalize flat WinCred blob into canonical nested token: %#v", decodeToken(cur))
+	}
+	if !app.hasAnySurfaceSession() {
+		t.Fatal("hasAnySurfaceSession() returned false when session lives only in Windows Credential Manager")
+	}
+	accounts := NewAccounts()
+	if unsaved := app.unsavedSurfaceSession(ctx, accounts); !hasOAuthSession(unsaved) || tokenRefreshToken(unsaved) != "1//wincred-flat" {
+		t.Fatalf("unsavedSurfaceSession() = %q, want normalized WinCred session", unsaved)
+	}
+
+	// 2. Even when a different saved account exists on disk in antigravity-oauth-token,
+	//    unsavedSurfaceSession must still detect an unsaved Windows Credential Manager login.
+	savedTok := tokenBlob(t, "saved@example.invalid", true, "1//saved-refresh", time.Now().Add(time.Hour))
+	if err := os.MkdirAll(filepath.Dir(paths.OAuthToken), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.OAuthToken, []byte(savedTok), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	savedAcc := Account{"email": "saved@example.invalid", "token_hash": hashToken(savedTok), "refresh_hash": hashToken("1//saved-refresh")}
+	accounts.Set("saved@example.invalid", savedAcc)
+	if unsaved := app.unsavedSurfaceSession(ctx, accounts); !hasOAuthSession(unsaved) || tokenRefreshToken(unsaved) != "1//wincred-flat" {
+		t.Fatalf("unsavedSurfaceSession() missed unsaved WinCred session while disk held saved account: %q", unsaved)
+	}
+
+	// 3. Non-OAuth junk in Windows Credential Manager must not block fallback to oauth_creds.json.
+	if err := os.Remove(paths.OAuthToken); err != nil {
+		t.Fatal(err)
+	}
+	backend.value = "{}"
+	if err := os.MkdirAll(filepath.Dir(paths.OAuthCredentials), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.OAuthCredentials, []byte(`{"access_token":"ya29.fallback","refresh_token":"1//fallback"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := creds.Current(ctx); tokenRefreshToken(got) != "1//fallback" {
+		t.Fatalf("Current() with junk WinCred blob = %q, want oauth_creds.json fallback", got)
+	}
+
+	// 4. Root-level ~/.gemini/antigravity-oauth-token fallback file must be detected AND cleared cleanly by Clear().
+	if err := os.Remove(paths.OAuthCredentials); err != nil {
+		t.Fatal(err)
+	}
+	rootTokenPath := filepath.Join(paths.Home, ".gemini", "antigravity-oauth-token")
+	if err := os.WriteFile(rootTokenPath, []byte(`{"access_token":"ya29.root-file","refresh_token":"1//root-file"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := creds.Current(ctx); tokenRefreshToken(got) != "1//root-file" {
+		t.Fatalf("Current() failed to detect root ~/.gemini/antigravity-oauth-token: %q", got)
+	}
+	if !creds.Clear(ctx) {
+		t.Fatal("Clear() returned false when clearing root ~/.gemini/antigravity-oauth-token")
+	}
+	if after := creds.Current(ctx); after != "" {
+		t.Fatalf("Current() after Clear() on root token file = %q, want empty", after)
+	}
+
+	// 5. Inner UTF-8 BOM inside go-keyring-base64 must be re-encoded without BOM so decodeToken succeeds,
+	//    and trailing garbage after JSON must be rejected.
+	innerBOM := "go-keyring-base64:" + base64.StdEncoding.EncodeToString(append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"token":{"access_token":"ya29.innerbom","refresh_token":"1//innerbom"}}`)...))
+	normBOM := normalizeSessionToken(innerBOM)
+	if decodeToken(normBOM) == nil || tokenRefreshToken(normBOM) != "1//innerbom" {
+		t.Fatalf("normalizeSessionToken did not strip inner BOM cleanly: got %q decoded=%v", normBOM, decodeToken(normBOM))
+	}
+	if bad := normalizeSessionToken(`{"token":{"access_token":"ya29.ok"}} trailing-garbage`); bad != "" {
+		t.Fatalf("normalizeSessionToken accepted trailing garbage: %q", bad)
 	}
 }

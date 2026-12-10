@@ -6,6 +6,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -52,15 +53,30 @@ func isTrueColorSupported() bool {
 	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
 		return false
 	}
+	if override, set := parseEnvBool("AGY_SWAP_TRUECOLOR"); set {
+		return override
+	}
 	ct := strings.ToLower(os.Getenv("COLORTERM"))
 	if ct == "truecolor" || ct == "24bit" {
 		return true
 	}
 	term := strings.ToLower(os.Getenv("TERM"))
-	return strings.Contains(term, "ghostty") ||
-		strings.Contains(term, "alacritty") ||
-		strings.Contains(term, "kitty") ||
-		strings.Contains(term, "iterm")
+	for _, token := range []string{"-direct", "ghostty", "alacritty", "kitty", "iterm", "wezterm", "foot", "rio", "contour"} {
+		if strings.Contains(term, token) {
+			return true
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("TERM_PROGRAM"))) {
+	case "iterm.app", "wezterm", "ghostty", "vscode", "warpterminal", "hyper", "tabby", "rio", "alacritty", "kitty", "mintty":
+		return true
+	}
+	if os.Getenv("WT_SESSION") != "" || os.Getenv("KONSOLE_VERSION") != "" || isHerdrTerminal() {
+		return true
+	}
+	if vte, err := strconv.Atoi(strings.TrimSpace(os.Getenv("VTE_VERSION"))); err == nil && vte >= 3600 {
+		return true
+	}
+	return false
 }
 
 func makePalette(color bool) palette {
@@ -116,11 +132,11 @@ func makePalette(color bool) palette {
 		TrackBg:       "\x1b[38;5;238m",
 		WellBg:        "\x1b[48;5;232m",
 		StatBg:        "\x1b[48;5;232m",
-		BodyBg:        "\x1b[48;5;232m",
+		BodyBg:        "\x1b[48;5;233m",
 		BarBg:         "\x1b[48;5;234m",
 		PanelBg:       "\x1b[48;5;234m",
 		SelectBg:      "\x1b[48;5;235m",
-		KeyBg:         "\x1b[48;5;237m",
+		KeyBg:         "\x1b[48;5;236m",
 		Track:         "\x1b[38;5;238m",
 		BorderStrong:  "\x1b[38;5;240m",
 		Backdrop:      "\x1b[38;5;240m",
@@ -282,6 +298,9 @@ func tierBadge(account Account, p palette) string {
 	if info.Paid {
 		return p.Orange + label + p.Reset
 	}
+	if info.Trial {
+		return p.Yellow + accountTierFullLabel(account) + p.Reset
+	}
 	return p.Gray + label + " · non-paid" + p.Reset
 }
 
@@ -408,7 +427,9 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		protectedTag = " · " + p.Cyan + "Protected" + p.Reset
 	}
 	disabledTag := ""
-	if note := accountDisabledModelsNote(account, 4); note != "" {
+	if note := accountPositiveModelSummary(account); note != "" {
+		disabledTag = " · " + p.Gray + note + p.Reset
+	} else if note := accountDisabledModelsNote(account, 4); note != "" {
 		disabledTag = " · " + p.Gray + note + p.Reset
 	}
 	if elig, ok := accountEligibility(account); ok {
@@ -444,7 +465,7 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		} else if limited.weeklyResetPassed || limited.fiveHourResetPassed {
 			reset = " · reset passed"
 		}
-		return fmt.Sprintf("[%s] %sLimited%s%s%s", tier, p.Red, p.Reset, reset, protectedTag)
+		return fmt.Sprintf("[%s] %sLimited%s%s%s%s", tier, p.Red, p.Reset, reset, disabledTag, protectedTag)
 	}
 	limits := activeLimits(account, now)
 	if len(limits) > 0 {

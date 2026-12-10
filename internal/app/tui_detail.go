@@ -45,7 +45,7 @@ func (a *Application) tuiGaugeDetail(state *tuiState, width, maxRows int, plan t
 	view := a.tuiAccountView(state, email, now)
 	var rows []string
 	nameLine := a.p.Bold + a.p.White + view.name + a.p.Reset + " " + a.tuiSecondary(email)
-	if tier := tuiText(getString(getMap(getMap(account["quota_snapshot"])["tier"]), "name")); tier != "" {
+	if tier := tuiText(accountTierFullLabel(account)); tier != "" && tier != "—" {
 		nameLine += a.p.Gray + " · " + tier + a.p.Reset
 	}
 	chip := tuiChip(a.p, a.tuiStatusColor(view.status), view.status.String())
@@ -61,7 +61,7 @@ func (a *Application) tuiGaugeDetail(state *tuiState, width, maxRows int, plan t
 	switch {
 	case view.verify != nil:
 		message := firstString(tuiText(view.verify.Message), "Google needs this account verified before Antigravity can use it.")
-		rows = append(rows, a.p.Yellow+"Verification required"+a.p.Reset+" · "+message)
+		rows = append(rows, a.p.Yellow+"Verification required"+a.p.Reset+" · "+a.p.secondary()+message+a.p.Reset)
 		if view.verify.URL != "" {
 			rows = append(rows, a.p.White+"[w] open Google's verification page in the browser, then [r] to check again"+a.p.Reset)
 		} else {
@@ -85,9 +85,19 @@ func (a *Application) tuiGaugeDetail(state *tuiState, width, maxRows int, plan t
 		// One set of keys for whichever account is shown, so a new selection
 		// eases from the last account's numbers.
 		rows = append(rows, a.tuiPoolPanels(state.tweenPools("detail", view.pools, now), now, width, plan)...)
+		if summary := accountPositiveModelSummary(account); summary != "" {
+			rows = append(rows, a.p.muted()+summary+a.p.Reset)
+		}
+		if view.thirdPartyExcluded {
+			msg := "Claude/GPT: Not included in plan"
+			if tpNote := accountThirdPartyExcludedNote(account); tpNote != "" {
+				msg += " (" + tpNote + ")"
+			}
+			rows = append(rows, a.p.muted()+msg+a.p.Reset)
+		}
 	}
 	if reason := tuiText(state.quotaErrors[email]); reason != "" && !strings.HasPrefix(reason, eligibilityErrorPrefix) {
-		rows = append(rows, a.p.Yellow+"Usage unavailable"+a.p.Reset+" · "+reason)
+		rows = append(rows, a.p.Yellow+"Usage unavailable"+a.p.Reset+" · "+a.p.secondary()+reason+a.p.Reset)
 	}
 	if maxRows > 0 && len(rows) > maxRows {
 		rows = rows[:maxRows]

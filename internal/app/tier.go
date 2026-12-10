@@ -22,6 +22,7 @@ type accountTierInfo struct {
 	Name     string
 	Class    accountTierClass
 	Paid     bool
+	Trial    bool
 	Source   string // "paid", "current", "hub", "manual", ""
 	Override string // "", "paid", "unpaid"
 }
@@ -32,6 +33,7 @@ type rawAccountTier struct {
 	source          string
 	explicitPaid    bool
 	hasExplicitPaid bool
+	trial           bool
 }
 
 func isPlaceholderTierToken(raw string) bool {
@@ -103,12 +105,33 @@ func tierMapExplicitPaid(tier map[string]any) (bool, bool) {
 			return v, true
 		}
 	}
-	for _, key := range []string{"isFree", "is_free", "isTrial", "is_trial"} {
+	for _, key := range []string{"isFree", "is_free", "isTrial", "is_trial", "trial"} {
 		if v, exists := tier[key].(bool); exists && v {
 			return false, true
 		}
 	}
 	return false, false
+}
+
+func tierTextLooksTrial(s string) bool {
+	return wordPresent(strings.ToLower(strings.TrimSpace(s)), "trial")
+}
+
+func tierMapIsTrial(tier map[string]any) bool {
+	if tier == nil {
+		return false
+	}
+	for _, key := range []string{"trial", "isTrial", "is_trial"} {
+		if v, exists := tier[key].(bool); exists && v {
+			return true
+		}
+	}
+	for _, key := range []string{"name", "description", "upgradeSubscriptionText", "upgrade_subscription_text", "badge", "label"} {
+		if tierTextLooksTrial(getString(tier, key)) {
+			return true
+		}
+	}
+	return false
 }
 
 func quotaHasWindow(groups []any, window string) bool {
@@ -146,7 +169,9 @@ func proQuotaLooksWeeklyOnly(groups []any) bool {
 func resolveCodeAssistTier(info, onboardedTier map[string]any) (map[string]any, string, bool) {
 	if paidMap := getMap(info["paidTier"]); paidMap != nil && cleanText(getString(paidMap, "id")) != "" {
 		paid := !isFreeTierID(getString(paidMap, "id"))
-		if explicit, ok := tierMapExplicitPaid(paidMap); ok {
+		if tierMapIsTrial(paidMap) {
+			paid = false
+		} else if explicit, ok := tierMapExplicitPaid(paidMap); ok {
 			paid = paid && explicit
 		}
 		return paidMap, "paid", paid
@@ -166,7 +191,14 @@ func extractRawAccountTier(account Account) rawAccountTier {
 			id, name := cleanText(getString(tier, "id")), cleanText(getString(tier, "name"))
 			if !isPlaceholderTier(id, name) {
 				explicit, hasExplicit := tierMapExplicitPaid(tier)
-				return rawAccountTier{id: id, name: firstString(name, tierNames[id]), source: cleanText(getString(tier, "source")), explicitPaid: explicit, hasExplicitPaid: hasExplicit}
+				return rawAccountTier{
+					id:              id,
+					name:            firstString(name, tierNames[id]),
+					source:          cleanText(getString(tier, "source")),
+					explicitPaid:    explicit,
+					hasExplicitPaid: hasExplicit,
+					trial:           tierMapIsTrial(tier),
+				}
 			}
 		}
 	}
@@ -178,16 +210,23 @@ func extractRawAccountTier(account Account) rawAccountTier {
 				if !hasExplicit {
 					explicit, hasExplicit = tierMapExplicitPaid(tier)
 				}
-				return rawAccountTier{id: id, name: firstString(name, tierNames[id]), source: cleanText(getString(cached, "tier_source")), explicitPaid: explicit, hasExplicitPaid: hasExplicit}
+				return rawAccountTier{
+					id:              id,
+					name:            firstString(name, tierNames[id]),
+					source:          cleanText(getString(cached, "tier_source")),
+					explicitPaid:    explicit,
+					hasExplicitPaid: hasExplicit,
+					trial:           tierMapIsTrial(tier) || tierMapIsTrial(cached),
+				}
 			}
 		}
 	}
 	label := cleanText(firstString(account["plan"], getString(account, "tier")))
 	if getString(account, "tier_source") == "manual" && label != "" {
-		return rawAccountTier{name: label, source: "manual"}
+		return rawAccountTier{name: label, source: "manual", trial: tierTextLooksTrial(label)}
 	}
 	if label != "" {
-		return rawAccountTier{name: label}
+		return rawAccountTier{name: label, trial: tierTextLooksTrial(label)}
 	}
 	return rawAccountTier{}
 }
@@ -200,6 +239,9 @@ func resolveTierPaid(account Account, raw rawAccountTier, cls accountTierClass, 
 		return true
 	}
 	if override == "unpaid" {
+		return false
+	}
+	if raw.trial {
 		return false
 	}
 	if raw.source == "manual" || raw.source == "current" {
@@ -240,6 +282,7 @@ func resolveAccountTier(account Account) accountTierInfo {
 		Name:     raw.name,
 		Class:    cls,
 		Paid:     resolveTierPaid(account, raw, cls, override),
+		Trial:    raw.trial,
 		Source:   raw.source,
 		Override: override,
 	}
@@ -249,17 +292,26 @@ func accountTierSortRank(account Account) int {
 	info := resolveAccountTier(account)
 	switch info.Class {
 	case tierClassUltra:
-		return pick2(info.Paid, 10, 6)
+		if info.Paid {
+			return 12
+		}
+		return pick2(info.Trial, 7, 8)
 	case tierClassUltraLite:
-		return pick2(info.Paid, 9, 5)
+		if info.Paid {
+			return 11
+		}
+		return pick2(info.Trial, 5, 6)
 	case tierClassPro:
-		return pick2(info.Paid, 8, 4)
+		if info.Paid {
+			return 10
+		}
+		return pick2(info.Trial, 3, 4)
 	case tierClassOther:
-		return pick2(info.Paid, 7, 3)
+		return pick2(info.Paid, 9, 2)
 	case tierClassFree:
-		return 2
-	default:
 		return 1
+	default:
+		return 0
 	}
 }
 
@@ -271,7 +323,10 @@ func accountAutoSwapTierRank(account Account) int {
 	case tierClassUltraLite:
 		return pick2(info.Paid, 5, 2)
 	case tierClassPro:
-		return pick2(info.Paid, 4, 1)
+		if info.Paid {
+			return 4
+		}
+		return pick2(info.Trial, 0, 1)
 	case tierClassOther:
 		return pick2(info.Paid, 3, 1)
 	default:
@@ -379,15 +434,24 @@ func accountTierBadgeForWidth(account Account, width int) string {
 		if info.Paid {
 			return "Ultra"
 		}
+		if info.Trial {
+			return trialCompactLabel("Ult", width)
+		}
 		return unpaidCompactLabel("Ult", width)
 	case tierClassUltraLite:
 		if info.Paid {
 			return "ULite"
 		}
+		if info.Trial {
+			return trialCompactLabel("ULt", width)
+		}
 		return unpaidCompactLabel("ULt", width)
 	case tierClassPro:
 		if info.Paid {
 			return "Pro"
+		}
+		if info.Trial {
+			return trialCompactLabel("Pro", width)
 		}
 		return unpaidCompactLabel("Pro", width)
 	case tierClassFree:
@@ -410,6 +474,17 @@ func unpaidCompactLabel(prefix string, width int) string {
 	return prefix + "·f"
 }
 
+func trialCompactLabel(prefix string, width int) string {
+	switch {
+	case width >= 9:
+		return prefix + "·trial"
+	case width >= 6:
+		return prefix + "·tr"
+	default:
+		return prefix + "·t"
+	}
+}
+
 func accountTierFullLabel(account Account) string {
 	info := resolveAccountTier(account)
 	switch info.Class {
@@ -418,8 +493,14 @@ func accountTierFullLabel(account Account) string {
 	case tierClassFree:
 		return "Free"
 	default:
-		base := firstString(info.Name, accountTierBadgeForWidth(account, 8))
+		base := firstString(info.Name, accountTierBadgeForWidth(account, 9))
 		if !info.Paid {
+			if info.Trial {
+				if tierTextLooksTrial(base) {
+					return base
+				}
+				return base + " · Trial"
+			}
 			return base + " (non-paid)"
 		}
 		return base
@@ -470,15 +551,24 @@ func accountTierGroupFor(account Account) accountTierGroup {
 		if info.Paid {
 			return accountTierGroup{Key: "ultra-paid", TUILabel: "ULTRA", CLILabel: "Google AI Ultra", Paid: true}
 		}
+		if info.Trial {
+			return accountTierGroup{Key: "ultra-trial", TUILabel: "ULTRA · TRIAL", CLILabel: "Google AI Ultra (trial)"}
+		}
 		return accountTierGroup{Key: "ultra-unpaid", TUILabel: "ULTRA · NON-PAID", CLILabel: "Google AI Ultra (non-paid)"}
 	case tierClassUltraLite:
 		if info.Paid {
 			return accountTierGroup{Key: "ultra-lite-paid", TUILabel: "ULTRA LITE", CLILabel: "Google AI Ultra Lite", Paid: true}
 		}
+		if info.Trial {
+			return accountTierGroup{Key: "ultra-lite-trial", TUILabel: "ULTRA LITE · TRIAL", CLILabel: "Google AI Ultra Lite (trial)"}
+		}
 		return accountTierGroup{Key: "ultra-lite-unpaid", TUILabel: "ULTRA LITE · NON-PAID", CLILabel: "Google AI Ultra Lite (non-paid)"}
 	case tierClassPro:
 		if info.Paid {
 			return accountTierGroup{Key: "pro-paid", TUILabel: "PRO", CLILabel: "Google AI Pro", Paid: true}
+		}
+		if info.Trial {
+			return accountTierGroup{Key: "pro-trial", TUILabel: "PRO · TRIAL", CLILabel: "Google AI Pro (trial)"}
 		}
 		return accountTierGroup{Key: "pro-unpaid", TUILabel: "PRO · NON-PAID", CLILabel: "Google AI Pro (non-paid)"}
 	case tierClassOther:

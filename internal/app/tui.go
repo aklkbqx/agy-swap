@@ -41,10 +41,15 @@ type tuiCredentialEvent struct{ token string }
 type tuiVaultCacheEvent struct{ cache map[string]bool }
 type tuiActivityPollEvent struct {
 	busy            bool
+	activeAt        time.Time
 	now             time.Time
 	passiveAccounts *Accounts
 	passiveVault    map[string]bool
 	passiveLimitHit bool
+}
+type tuiLocalHubEvent struct {
+	email   string
+	account Account
 }
 type tuiSwitchEvent struct {
 	email      string
@@ -77,6 +82,7 @@ func (tuiJobEvent) tuiEvent()          {}
 func (tuiCredentialEvent) tuiEvent()   {}
 func (tuiVaultCacheEvent) tuiEvent()   {}
 func (tuiActivityPollEvent) tuiEvent() {}
+func (tuiLocalHubEvent) tuiEvent()     {}
 func (tuiSwitchEvent) tuiEvent()       {}
 func (tuiUpdateEvent) tuiEvent()       {}
 
@@ -379,7 +385,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	}
 	pollMode := state.settings.Quota.PollMode
 	if pollMode == "" {
-		pollMode = "safe"
+		pollMode = "smart"
 	}
 	if state.settings.Quota.ActiveMinGapSeconds >= 10 {
 		activity.minGap = time.Duration(state.settings.Quota.ActiveMinGapSeconds) * time.Second
@@ -462,7 +468,30 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 
 	var switching bool
 	var activityPolling bool
+	var localHubPolling bool
+	var lastLocalHubAt time.Time
 	var terminatedBySignal bool
+	scheduleLocalHubRefresh := func(activeEmail string) {
+		if a.demo || a.quota == nil || strings.TrimSpace(a.quota.localHubHome) == "" || activeEmail == "" || state.accounts == nil || localHubPolling {
+			return
+		}
+		localHubPolling = true
+		snapAccounts := copyAccounts(state.accounts)
+		lastLocalHubAt = time.Now()
+		go func() {
+			hubCtx, cancel := context.WithTimeout(workerCtx, 2*time.Second)
+			updated, ok := a.quota.RefreshActiveFromLocalHub(hubCtx, snapAccounts, activeEmail)
+			cancel()
+			ev := tuiLocalHubEvent{}
+			if ok && updated != nil {
+				ev = tuiLocalHubEvent{email: activeEmail, account: updated}
+			}
+			select {
+			case events <- ev:
+			case <-workerCtx.Done():
+			}
+		}()
+	}
 
 	suspendWithPause := func(action func() int, pauseAfter bool) int {
 		if a.demo {
@@ -547,6 +576,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			refreshCoord.setWorkerContext(workerCtx)
 			credentialPolling = false
 			activityPolling = false
+			localHubPolling = false
 			switching = false
 			state.job = nil
 			state.resolvingToken = ""
@@ -655,6 +685,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		suspendPause:      suspendPause,
 		startJob:          startJob,
 		startRefresh:      startRefresh,
+		startSmartRefresh: refreshCoord.startSmart,
 		invalidateRefresh: invalidateRefresh,
 		accountsChanged:   func() { accountsWatch.Changed() },
 		performSwitch:     performSwitch,
@@ -806,6 +837,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				}
 				continue
 			}
+			if !value.activeAt.IsZero() && value.activeAt.After(lastLocalHubAt) && !localHubPolling && !refreshCoord.busy() && !switching && !a.demo && a.quota != nil && strings.TrimSpace(a.quota.localHubHome) != "" && state.active != "" && value.now.Sub(lastLocalHubAt) >= tuiLocalHubRefreshGap {
+				scheduleLocalHubRefresh(state.active)
+			}
 			if refreshCoord.busy() || switching || a.demo || a.quota == nil || !value.busy {
 				continue
 			}
@@ -815,6 +849,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				}
 				activity.markRead(value.now)
 				startRefreshFor(due, false, true, false)
+			}
+		case tuiLocalHubEvent:
+			localHubPolling = false
+			if applyLocalHubEvent(state.accounts, value.email, value.account) {
+				accountsWatch.Changed()
+				activity.markRead(time.Now())
+				a.renderTUI(state, outFile)
+				armFrame()
 			}
 		case tuiUpdateEvent:
 			if value.latest != "" && state.availableUpdate != value.latest {
@@ -870,7 +912,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 				state.active, state.resolvingToken = value.email, ""
 				state.focusActiveInitial(value.email)
 				a.renderTUI(state, outFile)
-				if pollMode == "safe" && value.email != "" && !a.demo && a.quota != nil && !refreshCoord.busy() && !switching && state.startupRefreshNeededFor(value.email, time.Now().UTC()) {
+				if (pollMode == "safe" || pollMode == "smart") && value.email != "" && !a.demo && a.quota != nil && !refreshCoord.busy() && !switching && state.startupRefreshNeededForMode(value.email, time.Now().UTC(), pollMode, candidateStaleWindow(state.settings)) {
 					startRefreshFor([]string{value.email}, false, true, false)
 				}
 			}
@@ -947,11 +989,21 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 							switch {
 							case state.mode == tuiPalette:
 								state.movePalette(stepDir)
+							case state.mode == tuiLangPicker:
+								state.moveLang(stepDir)
+							case state.mode == tuiForm:
+								state.moveForm(stepDir)
 							case state.mode != tuiBrowse:
 							case state.view == tuiViewProfiles:
 								state.moveProfile(stepDir)
 							case state.view == tuiViewHistory:
 								state.moveHistory(stepDir)
+							case state.view == tuiViewSettings:
+								state.moveSettings(stepDir)
+							case state.view == tuiViewDoctor:
+								state.moveDoctor(stepDir)
+							case state.view == tuiViewBackup:
+								state.moveBackup(stepDir)
 							default:
 								state.move(stepDir)
 							}

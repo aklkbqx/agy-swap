@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.0.3' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.1.0' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -89,6 +89,20 @@ try {
     throw
   }
   Write-Host "  [ok] Installed binary to $target" -ForegroundColor Green
+
+  $statuslineShim = Join-Path $TargetDir 'agy-statusline.exe'
+  try {
+    if (Test-Path $statuslineShim) { Remove-Item $statuslineShim -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType SymbolicLink -Path $statuslineShim -Target $target -Force -ErrorAction Stop | Out-Null
+    Write-Host "  [ok] Linked companion CLI at $statuslineShim" -ForegroundColor Green
+  } catch {
+    try {
+      Copy-Item $target $statuslineShim -Force -ErrorAction Stop
+      Write-Host "  [ok] Installed companion CLI copy at $statuslineShim" -ForegroundColor Green
+    } catch {
+      Write-Host "  [warn] Could not create companion agy-statusline.exe at $statuslineShim" -ForegroundColor Yellow
+    }
+  }
 
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
   if ([string]::IsNullOrWhiteSpace($userPath)) {

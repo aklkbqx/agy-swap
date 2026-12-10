@@ -42,9 +42,14 @@ func hasOAuthSession(token string) bool {
 // none. reconcileActiveSession leaves such a session alone, and `add` offers to
 // save it.
 func (a *Application) unsavedSurfaceSession(ctx context.Context, accounts *Accounts) string {
-	for _, p := range a.credentials.oauthTokenPaths() {
+	for _, p := range append(a.credentials.oauthTokenPaths(), a.credentials.readOnlyExtraTokenPaths()...) {
 		token := readOAuthTokenFromFile(p)
 		if hasOAuthSession(token) && matchAccountByToken(ctx, accounts, a.vault, token) == "" {
+			return token
+		}
+	}
+	if !a.credentials.useFileSessionStore() {
+		if token := a.credentials.readSecureSession(ctx); hasOAuthSession(token) && matchAccountByToken(ctx, accounts, a.vault, token) == "" {
 			return token
 		}
 	}
@@ -58,10 +63,13 @@ func (a *Application) hasAnySurfaceSession() bool {
 	if a == nil || a.credentials == nil {
 		return false
 	}
-	for _, p := range a.credentials.oauthTokenPaths() {
+	for _, p := range append(a.credentials.oauthTokenPaths(), a.credentials.readOnlyExtraTokenPaths()...) {
 		if hasOAuthSession(readOAuthTokenFromFile(p)) {
 			return true
 		}
+	}
+	if !a.credentials.useFileSessionStore() && hasOAuthSession(a.credentials.readSecureSession(context.Background())) {
+		return true
 	}
 	return hasOAuthSession(readOAuthCredentialsFallback(a.paths.OAuthCredentials))
 }
@@ -272,7 +280,7 @@ func (a *Application) reconcileActiveSession(ctx context.Context) {
 // returns the already-loaded *Accounts snapshot when available so CLI callers
 // can reuse it without a duplicate Store.Load.
 func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Accounts {
-	if a == nil || a.credentials == nil || a.store == nil || os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" {
+	if a == nil || a.credentials == nil || a.store == nil || shouldSkipSyncForEnv() {
 		return nil
 	}
 	if hasLiveLoginInProgress(a.paths) {
@@ -365,6 +373,11 @@ func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Account
 					metadataUpdated = true
 				}
 			}
+		}
+	}
+	if !unsavedSession && !a.credentials.useFileSessionStore() {
+		if secure := a.credentials.readSecureSession(ctx); hasOAuthSession(secure) && matchAccountByToken(ctx, accounts, a.vault, secure) == "" {
+			unsavedSession = true
 		}
 	}
 	if unsavedSession {
@@ -598,7 +611,7 @@ for arg in "$@"; do
       if [ "$checked_pos" -eq 0 ]; then
         checked_pos=1
         case "$arg" in
-          acp|agent|agents|auth|changelog|config|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update)
+          acp|agent|agents|auth|changelog|config|conversations|help|install|login|logout|mcp|mic-serve|models|plugin|plugins|remote-control|update|usage)
             is_subcmd=1
             ;;
         esac
@@ -608,6 +621,34 @@ for arg in "$@"; do
 done
 if [ "$is_meta" -eq 1 ]; then
   exec "$real_command" "$@"
+fi
+if [ -n "${AGY_SWAP_SUPERVISOR_PID:-}" ]; then
+  sup_pid_ok=0
+  case "$AGY_SWAP_SUPERVISOR_PID" in
+    ''|*[!0-9]*)
+      ;;
+    *)
+      if kill -0 "$AGY_SWAP_SUPERVISOR_PID" 2>/dev/null; then
+        cur_pid="$$"
+        hop=0
+        while [ "$hop" -lt 16 ] && [ -n "$cur_pid" ] && [ "$cur_pid" -gt 1 ] 2>/dev/null; do
+          if [ "$cur_pid" = "$AGY_SWAP_SUPERVISOR_PID" ]; then
+            sup_pid_ok=1
+            break
+          fi
+          next_pid="$(ps -o ppid= -p "$cur_pid" 2>/dev/null | tr -d '[:space:]')"
+          if [ -z "$next_pid" ] || [ "$next_pid" = "$cur_pid" ]; then
+            break
+          fi
+          cur_pid="$next_pid"
+          hop=$((hop + 1))
+        done
+      fi
+      ;;
+  esac
+  if [ "$sup_pid_ok" -eq 0 ]; then
+    unset AGY_SWAP_SUPERVISED AGY_SWAP_SUPERVISOR_PID AGY_SWAP_SKIP_SYNC
+  fi
 fi
 if [ "${AGY_SWAP_SUPERVISED:-0}" != "1" ] && [ "${AGY_SWAP_NO_AUTO:-0}" != "1" ] && [ "$is_hub" -eq 0 ] && [ "$is_subcmd" -eq 0 ] && [ -n "$swap_command" ] && [ -x "$swap_command" ]; then
   if [ "${AGY_SWAP_AUTO:-0}" = "1" ] || { [ -n "$auto_swap_marker" ] && [ -f "$auto_swap_marker" ]; }; then
@@ -833,7 +874,7 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 	if !strings.HasPrefix(text, "#!") || (!strings.Contains(text, ".local/libexec/agy") && !strings.Contains(text, "Managed by agy-swap session guard")) {
 		return
 	}
-	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && strings.Contains(text, "conversations") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && strings.Contains(text, "is_meta=0") && !strings.Contains(text, "python3 -") {
+	if strings.Contains(text, "--sync-session") && strings.Contains(text, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE") && !strings.Contains(text, "WSL_INTEROP") && strings.Contains(text, "hub_pid") && strings.Contains(text, "reload_marker=") && strings.Contains(text, "auto_swap_marker=") && strings.Contains(text, "AGY_SWAP_SUPERVISED") && strings.Contains(text, "AGY_SWAP_SUPERVISOR_PID") && strings.Contains(text, "|usage)") && strings.Contains(text, "conversations") && !strings.Contains(text, "skip_perms_default=") && strings.Contains(text, "is_hub=0") && strings.Contains(text, "is_meta=0") && !strings.Contains(text, "python3 -") {
 		syncAgyBinarySidecar(agyBin)
 		return
 	}

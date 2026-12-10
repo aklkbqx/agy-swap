@@ -19,9 +19,36 @@ func supervisorTriggerForLine(line string, authReady bool) (agyErrorInfo, bool) 
 }
 
 // supervisorTriggerForOutput is supervisorTriggerForLine for piped output,
-// which is not glog-formatted.
+// which is not glog-formatted. Quoted/markdown model prose is filtered out so
+// assistant text does not false-trigger a reactive swap in -p mode.
 func supervisorTriggerForOutput(line string) (agyErrorInfo, bool) {
 	if strings.Contains(line, "llm_monitor.go") || strings.Contains(line, "runner.go") {
+		return agyErrorInfo{}, false
+	}
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return agyErrorInfo{}, false
+	}
+	if strings.HasPrefix(trimmed, ">") || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* ") || strings.Contains(trimmed, "`") {
+		return agyErrorInfo{}, false
+	}
+	lower := strings.ToLower(trimmed)
+	isStructured := isGlogErrorOrFatalPrefix(trimmed) ||
+		strings.HasPrefix(trimmed, "⚠") ||
+		strings.HasPrefix(lower, "error:") ||
+		strings.HasPrefix(lower, "fatal:") ||
+		strings.HasPrefix(lower, "invalid_grant") ||
+		strings.HasPrefix(lower, "individual quota reached") ||
+		strings.HasPrefix(lower, "third-party quota reached") ||
+		strings.HasPrefix(lower, "3p quota reached") ||
+		strings.HasPrefix(lower, "quota reached") ||
+		strings.HasPrefix(lower, "resource_exhausted") ||
+		(strings.HasPrefix(trimmed, "{") && (strings.Contains(lower, `"type":"error"`) || strings.Contains(lower, `"status":"resource_exhausted"`) || strings.Contains(lower, `"status":"unauthenticated"`))) ||
+		strings.Contains(lower, "transport error (") ||
+		strings.Contains(lower, "agent executor error:") ||
+		strings.Contains(lower, "failed to construct executor:") ||
+		strings.Contains(lower, "errorreport.go")
+	if !isStructured {
 		return agyErrorInfo{}, false
 	}
 	return supervisorTrigger(line, true)
@@ -215,7 +242,7 @@ func decideRecovery(class agyErrorClass, prev recoveryHistory, now time.Time) re
 	repeat := prev.Step != "" &&
 		recoveryGroup(prev.Class) == recoveryGroup(class) &&
 		now.Sub(prev.At) < recoveryRepeatWindow &&
-		class != agyErrClassQuota && class != agyErrClassRateLimit && class != agyErrClassProactive
+		class != agyErrClassQuota && class != agyErrClassRateLimit && class != agyErrClassProactive && class != agyErrClassManualSwitch
 	if repeat {
 		if prev.Step == recoverySwitch {
 			return recoveryHalt

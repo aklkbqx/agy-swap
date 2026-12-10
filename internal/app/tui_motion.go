@@ -191,16 +191,15 @@ func tintColumns(line string, bgAt func(col int) string) string {
 	return out.String()
 }
 
-// tuiRefreshSweep draws Horizon v7's Row 3 Orbital Cobalt Shimmer across the
-// masthead's bottom hairline ONLY while an active quota refresh is running.
-func (a *Application) tuiRefreshSweep(state *tuiState, lines []string, width int, now time.Time) []string {
+// tuiRefreshSweep draws Horizon v7's Orbital Cobalt Shimmer across the clean
+// spacer row above the status strip ONLY while an active quota refresh is running.
+func (a *Application) tuiRefreshSweep(state *tuiState, lines []string, shimmerRow, width int, now time.Time) []string {
 	if !state.refreshing || !state.motionEnabled || a.p.Blue == "" || len(lines) == 0 {
 		return lines
 	}
 	if oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker) {
 		return lines
 	}
-	shimmerRow := state.bodyTop - 1
 	if shimmerRow < 0 || shimmerRow >= len(lines) {
 		return lines
 	}

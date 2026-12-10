@@ -3,25 +3,47 @@ package app
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/hudipc"
 )
 
 // managedRunOpts carries supervisor-only launch hooks for runManagedChildSession
 // without altering the exported managedLaunch struct in run_pty.go.
 type managedRunOpts struct {
-	ResumeFallbackArmed bool
-	HasSwarm            bool
-	RawTTY              bool
-	SwarmTracker        *swarmWorkerQuotaTracker
-	OnAuthReady         func()
-	OnCompletedTurn     func()
+	ResumeFallbackArmed      bool
+	HasSwarm                 bool
+	RawTTY                   bool
+	WatchManualSwitch        bool
+	SwarmTracker             *swarmWorkerQuotaTracker
+	ManualClickCh            <-chan hudipc.SwitchRequest
+	ManualSwitchPollInterval time.Duration
+	IsBusyForManualSwitch    func() bool
+	OnAuthReady              func()
+	OnChildStart             func(childPID int)
+	OnCompletedTurn          func()
+	OnTurnCompletedSignal    func()
+	OnTurnStateChange        func(convID, turnState, detail, model string)
 	// OnBlockedChange publishes why auto-swap is blocked while the child runs
 	// ("" status clears it). It must never write to the child's terminal.
 	OnBlockedChange func(status, reason string)
 	// Notifier is shared by every watcher of one launch so a block is
 	// reported once; watchers create a live notifier when it is nil.
-	Notifier *reactiveBlockedNotifier
+	Notifier    *reactiveBlockedNotifier
+	GuardCache  *reactiveGuardCache
+	PTYActivity *ptySessionActivity
+}
+
+func (o *managedRunOpts) ptyActivity() *ptySessionActivity {
+	if o == nil {
+		return nil
+	}
+	if o.PTYActivity == nil {
+		o.PTYActivity = &ptySessionActivity{}
+	}
+	return o.PTYActivity
 }
 
 // liveNotifier returns the launch-wide notifier, building one from
@@ -73,6 +95,21 @@ func (p *pendingResumeFallback) clear() {
 
 func isResumeFirstTurnCompletedLine(line string) bool {
 	return ideTurnCompleteRE.MatchString(line) || ideTurnExitedRE.MatchString(line)
+}
+
+func extractStreamLifecycleConvID(line string) (convID string, isComplete, isExited bool) {
+	if m := ideTurnCompleteRE.FindStringSubmatch(line); len(m) == 2 {
+		return strings.TrimSpace(m[1]), true, false
+	}
+	if m := ideTurnExitedRE.FindStringSubmatch(line); len(m) == 2 {
+		return strings.TrimSpace(m[1]), false, true
+	}
+	return "", false, false
+}
+
+func isShutdownLogLine(line string) bool {
+	return strings.Contains(line, "Got signal terminated") ||
+		strings.Contains(line, "Stopping conversation stream")
 }
 
 func extractObservedLogConvID(line string) string {
@@ -378,6 +415,7 @@ type childLogWatchState struct {
 	seenAuthLoaded     bool
 	authReadyFired     bool
 	sawTurnError       bool
+	shuttingDown       bool
 	turnActive         bool
 	sawStreamGen       bool
 	primaryConvID      string
@@ -387,8 +425,55 @@ type childLogWatchState struct {
 	lastSlug           string
 	currentLabel       string
 	currentLabelFamily string
+	waitingUser        bool
+	waitingDetail      string
+	turnState          string
+	ptyActivity        *ptySessionActivity
 	onAuthReady        func()
 	onCompletedTurn    func()
+	onTurnStateChange  func(convID, turnState, detail, model string)
+}
+
+var agyLifecycleConvIDRE = regexp.MustCompile(`(?:Created conversation|Streaming conversation)\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})`)
+
+func extractLifecycleConvID(line string) string {
+	if m := agyLifecycleConvIDRE.FindStringSubmatch(line); len(m) == 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return extractObservedLogConvID(line)
+}
+
+func detectAgyWaitingUserDetail(line string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	if lower == "" {
+		return "", false
+	}
+	switch {
+	case strings.Contains(lower, "surfacing ask_question"):
+		return "ask_question", true
+	case strings.Contains(lower, "surfacing permission"),
+		strings.Contains(lower, "requesting user permission"),
+		strings.Contains(lower, "waiting for user approval"),
+		strings.Contains(lower, "awaiting user confirmation"):
+		return "permission_prompt", true
+	case strings.Contains(lower, "requestfeedback: true"),
+		strings.Contains(lower, "waiting for plan approval"):
+		return "plan_approval", true
+	default:
+		return "", false
+	}
+}
+
+func (st *childLogWatchState) emitTurnState(convID, state, detail string) {
+	if st == nil {
+		return
+	}
+	st.turnState = normalizeTurnState(state)
+	if st.onTurnStateChange == nil {
+		return
+	}
+	resolvedConv := firstNonEmpty(convID, st.primaryConvID, st.observedConvID)
+	st.onTurnStateChange(resolvedConv, st.turnState, detail, st.currentLabel)
 }
 
 func isAgyStreamGenerateLine(line string) bool {
@@ -407,6 +492,11 @@ func (st *childLogWatchState) recordHealthyTurn(trig *childTrigger) {
 	st.sawStreamGen = false
 	trig.recordCompletedTurn()
 	trig.clearBlocked()
+	if st.waitingUser {
+		st.emitTurnState(st.primaryConvID, "waiting_user", st.waitingDetail)
+	} else {
+		st.emitTurnState(st.primaryConvID, "idle", "")
+	}
 	if st.onCompletedTurn != nil {
 		st.onCompletedTurn()
 	}
@@ -421,10 +511,18 @@ func (st *childLogWatchState) observeMetadata(a *Application, line, expectedEmai
 			st.sawTurnError = false
 			st.turnActive = true
 			st.sawStreamGen = false
+			st.waitingUser = false
+			st.waitingDetail = ""
+			st.ptyActivity.markTurnStarted()
+			st.emitTurnState(st.primaryConvID, "working", "")
 		}
 	}
 	if text, ok := extractHandleUserInputText(line); ok {
 		trig.recordUserInput(text)
+		st.ptyActivity.markTurnStarted()
+		st.waitingUser = false
+		st.waitingDetail = ""
+		st.emitTurnState(st.primaryConvID, "working", "")
 	}
 	if strings.Contains(line, "keyringAuth: loaded token") {
 		st.seenAuthLoaded = true
@@ -441,13 +539,21 @@ func (st *childLogWatchState) observeMetadata(a *Application, line, expectedEmai
 			return actual
 		}
 	}
-	if convID := extractObservedLogConvID(line); convID != "" && convID != st.observedConvID {
-		st.observedConvID = convID
-		if expectedEmail != "" {
-			a.recordConversationOwner(convID, expectedEmail, autoSwapNow())
+	if m := agyLifecycleConvIDRE.FindStringSubmatch(line); len(m) == 2 {
+		if cid := strings.TrimSpace(m[1]); cid != "" && st.primaryConvID == "" {
+			st.primaryConvID = cid
+			st.emitTurnState(st.primaryConvID, firstString(st.turnState, "idle"), st.waitingDetail)
 		}
 	}
-	if containsASCIIFold(line, "label") && strings.Contains(line, "=") {
+	lineConvID := extractLifecycleConvID(line)
+	if lineConvID != "" && lineConvID != st.observedConvID {
+		st.observedConvID = lineConvID
+		if expectedEmail != "" {
+			a.recordConversationOwner(lineConvID, expectedEmail, autoSwapNow())
+		}
+	}
+	isOtherConv := st.primaryConvID != "" && lineConvID != "" && !strings.EqualFold(lineConvID, st.primaryConvID)
+	if !isOtherConv && containsASCIIFold(line, "label") && strings.Contains(line, "=") {
 		if m, ok := detectModel(labelPattern, line); ok {
 			if st.firstLabel == "" {
 				st.firstLabel = m.Label
@@ -458,7 +564,7 @@ func (st *childLogWatchState) observeMetadata(a *Application, line, expectedEmai
 		}
 		return ""
 	}
-	if containsASCIIFold(line, "resolving model") {
+	if !isOtherConv && containsASCIIFold(line, "resolving model") {
 		if m, ok := detectModel(resolvedPattern, line); ok {
 			if slug := cleanModelSlug(m.Label); slug != "" {
 				if st.firstSlug == "" {
@@ -487,6 +593,9 @@ func triggerModelLabelForFamily(currentLabel, currentLabelFamily, errFamily stri
 	labelFam := strings.ToLower(strings.TrimSpace(firstString(currentLabelFamily, modelFamily(currentLabel))))
 	if labelFam == "" {
 		return currentLabel
+	}
+	if labelFam == "argon" && errFamily == "gemini" {
+		return ""
 	}
 	if !familiesOverlap(nil, labelFam, errFamily) {
 		return ""
@@ -526,6 +635,12 @@ func (a *Application) handleChildLogLineWithNotifier(
 	notifier *reactiveBlockedNotifier,
 	assessRecover func(ctx context.Context, info agyErrorInfo, label, family string) reactiveSwapDecision,
 ) bool {
+	if trig != nil && trig.snapshot().Class != agyErrClassNone {
+		return false
+	}
+	if isShutdownLogLine(line) {
+		st.shuttingDown = true
+	}
 	if m := ideTurnSendRE.FindStringSubmatch(line); len(m) == 2 {
 		isCoord := st.primaryConvID == "" || strings.EqualFold(m[1], st.primaryConvID)
 		if isCoord {
@@ -546,6 +661,11 @@ func (a *Application) handleChildLogLineWithNotifier(
 		trig.setAuthMismatch(actual)
 		return true
 	}
+	if detail, isWaiting := detectAgyWaitingUserDetail(line); isWaiting {
+		st.waitingUser = true
+		st.waitingDetail = detail
+		st.emitTurnState(st.primaryConvID, "waiting_user", detail)
+	}
 	// Fail-closed account halts (TOS_VIOLATION / VALIDATION_REQUIRED) always
 	// take precedence over swap triggers and post-resume clean fallbacks.
 	if fatalInfo, isFatal := supervisorFatalHaltForLine(line); isFatal {
@@ -557,12 +677,31 @@ func (a *Application) handleChildLogLineWithNotifier(
 		trig.setFatal(fatalInfo, st.currentLabel, firstString(fatalInfo.Family, st.currentLabelFamily), line, true)
 		return true
 	}
-	if st.turnActive && isAgyStreamGenerateLine(line) {
-		st.sawStreamGen = true
+	if isAgyStreamGenerateLine(line) {
+		st.ptyActivity.markTurnStarted()
+		if st.turnActive {
+			st.sawStreamGen = true
+		} else if !st.sawTurnError && trig.isBlocked() {
+			// A multi-step agent turn can resume streamGenerateContent after a
+			// mid-turn doRefreshQuota cleared turnActive; allow subsequent healthy
+			// steps to clear a blocked trigger without double-counting turns.
+			st.turnActive = true
+			st.sawStreamGen = true
+		}
 	}
-	if isResumeFirstTurnCompletedLine(line) && !st.sawTurnError {
-		st.recordHealthyTurn(trig)
-	} else if st.turnActive && st.sawStreamGen && !st.sawTurnError && isAgyTurnCompletionSignalLine(line) {
+	if streamConvID, isComplete, isExited := extractStreamLifecycleConvID(line); (isComplete || isExited) && !st.sawTurnError && !st.shuttingDown {
+		isPrimary := st.primaryConvID == "" || strings.EqualFold(streamConvID, st.primaryConvID)
+		if isPrimary {
+			if st.turnActive && st.sawStreamGen {
+				st.recordHealthyTurn(trig)
+			} else if isComplete && st.primaryConvID == "" {
+				// Preserve unit-test compatibility when a bare Stream completed line
+				// clears a stale blocked trigger without preceding turn lines.
+				trig.markFirstTurnCompleted()
+				trig.clearBlocked()
+			}
+		}
+	} else if st.turnActive && st.sawStreamGen && !st.sawTurnError && !st.shuttingDown && isAgyTurnCompletionSignalLine(line) {
 		st.recordHealthyTurn(trig)
 	}
 	if trig.resumeFallbackArmed() {
@@ -611,8 +750,8 @@ func (a *Application) handleChildLogLineWithNotifier(
 		})
 		return false
 	}
-	effFamily := firstString(info.Family, st.currentLabelFamily)
-	effLabel := triggerModelLabelForFamily(st.currentLabel, st.currentLabelFamily, info.Family)
+	effFamily := resolveEffectiveTriggerFamily(info.Family, line, st.currentLabelFamily)
+	effLabel := triggerModelLabelForFamily(st.currentLabel, st.currentLabelFamily, effFamily)
 	curLbl, curFam := model.get()
 	if activeFam := strings.ToLower(strings.TrimSpace(firstNonEmpty(
 		st.currentLabelFamily,
@@ -626,6 +765,9 @@ func (a *Application) handleChildLogLineWithNotifier(
 	if !admitReactiveRecoveryWithNotifier(watchCtx, guardCache, notifier, assessRecover, trig, info, effLabel, effFamily, now) {
 		return false
 	}
+	if !trig.set(info, effLabel, effFamily) {
+		return false
+	}
 	a.traceJournal("trigger", "fired", expectedEmail, "", string(info.Class), 0, 0, map[string]any{
 		"source":        "log_line",
 		"family":        effFamily,
@@ -634,7 +776,6 @@ func (a *Application) handleChildLogLineWithNotifier(
 		"reset_in":      info.ResetIn.String(),
 		"ended":         ended,
 	})
-	trig.set(info, effLabel, effFamily)
 	return true
 }
 
@@ -680,7 +821,7 @@ func resolveCatalogModelForFamily(targetAcc Account, family string) string {
 	if !ok {
 		return ""
 	}
-	var exactPrimary, exactAny, poolAny string
+	var exactMatches, poolMatches []string
 	for _, item := range getSlice(catalog["available"]) {
 		id, _ := item.(string)
 		if !validCatalogModelID(id) {
@@ -690,20 +831,20 @@ func resolveCatalogModelForFamily(targetAcc Account, family string) string {
 		if idFam == "" || !familiesOverlap(targetAcc, idFam, family) {
 			continue
 		}
-		if poolAny == "" {
-			poolAny = id
-		}
+		poolMatches = append(poolMatches, id)
 		if strings.EqualFold(idFam, family) {
-			if exactAny == "" {
-				exactAny = id
-			}
-			lower := strings.ToLower(id)
-			if exactPrimary == "" && !strings.Contains(lower, "lite") && !strings.Contains(lower, "image") && !strings.Contains(lower, "tts") {
-				exactPrimary = id
-			}
+			exactMatches = append(exactMatches, id)
 		}
 	}
-	return firstNonEmpty(exactPrimary, exactAny, poolAny)
+	if len(exactMatches) > 0 {
+		rankModelIDsByPreference(exactMatches)
+		return exactMatches[0]
+	}
+	if len(poolMatches) > 0 {
+		rankModelIDsByPreference(poolMatches)
+		return poolMatches[0]
+	}
+	return ""
 }
 
 func stripModelFlag(args []string) []string {

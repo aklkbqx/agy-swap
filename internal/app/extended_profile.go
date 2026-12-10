@@ -463,14 +463,19 @@ func (a *Application) cmdUnbind(opts extendedOptions, positional []string) int {
 }
 
 type recommendation struct {
-	Email     string   `json:"email"`
-	Name      string   `json:"name"`
-	Score     int      `json:"score"`
-	Ready     bool     `json:"ready"`
-	Remaining float64  `json:"remaining_pct"`
-	Wait      string   `json:"wait,omitempty"`
-	Family    string   `json:"family,omitempty"`
-	Reasons   []string `json:"reasons"`
+	Email           string   `json:"email"`
+	Name            string   `json:"name"`
+	Score           int      `json:"score"`
+	Ready           bool     `json:"ready"`
+	Remaining       float64  `json:"remaining_pct"`
+	UsableRemaining *float64 `json:"usable_remaining_pct,omitempty"`
+	Paid            bool     `json:"paid"`
+	Trial           bool     `json:"trial,omitempty"`
+	Restricted      bool     `json:"restricted,omitempty"`
+	ModelSummary    string   `json:"model_summary,omitempty"`
+	Wait            string   `json:"wait,omitempty"`
+	Family          string   `json:"family,omitempty"`
+	Reasons         []string `json:"reasons"`
 }
 
 func accountRemaining(account Account, family string) (float64, bool, string) {
@@ -566,13 +571,33 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 			continue
 		}
 		account := accounts.ByEmail[email]
+		if settings.AutoSwap.ExcludeFreeTier && accountIsFreeTier(account) {
+			continue
+		}
+		tierInfo := resolveAccountTier(account)
+		restricted := catalogLooksRestricted(account) || accountExcludesThirdParty(account)
+		usablePct, usableKnown := bestUsableSharedPoolRemainingPctAt(account, now)
 		remaining, known, group := accountRemaining(account, family)
 		wait, waitKnown := accountCooldown(account, now, family)
 		age, ageKnown := quotaAge(account, now)
 		elig, ineligible := accountEligibility(account)
 		isSuspended := ineligible && elig.Suspended
 		isProtected := accountIsProtected(account)
-		item := recommendation{Email: email, Name: getString(account, "name"), Remaining: remaining, Family: group, Reasons: []string{}}
+		item := recommendation{
+			Email:        email,
+			Name:         getString(account, "name"),
+			Remaining:    remaining,
+			Paid:         tierInfo.Paid,
+			Trial:        tierInfo.Trial,
+			Restricted:   restricted,
+			ModelSummary: accountPositiveModelSummary(account),
+			Family:       group,
+			Reasons:      []string{},
+		}
+		if usableKnown {
+			u := usablePct
+			item.UsableRemaining = &u
+		}
 		item.Ready = !ineligible && known && ageKnown && age <= staleWindow && (!waitKnown || wait <= 0) && remaining > 0 && remaining >= float64(settings.Policy.MinRemainingPct)
 		if isSuspended {
 			item.Reasons = append(item.Reasons, "account suspended (TOS)")
@@ -581,6 +606,9 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 		}
 		if isProtected {
 			item.Reasons = append(item.Reasons, "protected account")
+		}
+		if oneOf(strings.ToLower(strings.TrimSpace(family)), "claude", "gpt", "third_party", "3p") && accountExcludesThirdParty(account) {
+			item.Reasons = append(item.Reasons, "Claude/GPT not included in plan")
 		}
 		if known {
 			item.Reasons = append(item.Reasons, fmt.Sprintf("%s has %.1f%% remaining", group, remaining))
@@ -622,6 +650,7 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 		}
 		result = append(result, item)
 	}
+	wantFam := strings.TrimSpace(family)
 	sort.SliceStable(result, func(i, j int) bool {
 		if result[i].Ready != result[j].Ready {
 			return result[i].Ready
@@ -630,6 +659,33 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 			ir, jr := containsStringValue(profile.ReserveAccounts, result[i].Email), containsStringValue(profile.ReserveAccounts, result[j].Email)
 			if ir != jr {
 				return !ir
+			}
+		}
+		if result[i].Ready {
+			if wantFam == "" && result[i].Restricted != result[j].Restricted {
+				return !result[i].Restricted
+			}
+			if result[i].Paid != result[j].Paid {
+				return result[i].Paid
+			}
+			if result[i].Trial != result[j].Trial {
+				return !result[i].Trial
+			}
+		} else {
+			// Keep eligible !Ready candidates ahead of verify (-1000) / suspended (-2000),
+			// then rank by best usable pool percentage before aggregate Score.
+			if (result[i].Score >= -500) != (result[j].Score >= -500) {
+				return result[i].Score >= -500
+			}
+			ui, uj := result[i].Remaining, result[j].Remaining
+			if result[i].UsableRemaining != nil {
+				ui = *result[i].UsableRemaining
+			}
+			if result[j].UsableRemaining != nil {
+				uj = *result[j].UsableRemaining
+			}
+			if ui != uj {
+				return ui > uj
 			}
 		}
 		return result[i].Score > result[j].Score

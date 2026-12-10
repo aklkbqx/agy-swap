@@ -42,6 +42,8 @@ type extendedOptions struct {
 	Threshold       int
 	PID             int
 	Stage           string
+	List            bool
+	Clear           bool
 }
 
 func isExtendedCommand(argv []string) bool {
@@ -58,7 +60,7 @@ func isExtendedCommand(argv []string) bool {
 			continue
 		}
 		switch arg {
-		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "install-agy", "install", "agy", "donate", "sponsor":
+		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "donate", "sponsor":
 			return true
 		default:
 			return false
@@ -69,7 +71,7 @@ func isExtendedCommand(argv []string) bool {
 
 func isRunOwnFlag(arg string) bool {
 	switch arg {
-	case "-h", "--help", "--json", "--account", "--target", "--profile", "--family", "--auto-swap", "--handoff", "--":
+	case "-h", "--help", "--json", "--force", "--account", "--target", "--profile", "--family", "--auto-swap", "--handoff", "--":
 		return true
 	default:
 		return false
@@ -90,6 +92,8 @@ func applyExtendedBoolFlag(arg string, opts *extendedOptions) bool {
 		"--include-secrets":  &opts.IncludeSecrets,
 		"--passphrase-stdin": &opts.PassphraseStdin,
 		"--auto-swap":        &opts.AutoSwap,
+		"--list":             &opts.List,
+		"--clear":            &opts.Clear,
 	}
 	if ptr, ok := targets[arg]; ok {
 		*ptr = true
@@ -304,7 +308,7 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		return 0
 	}
 	switch command {
-	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions":
+	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions", "click-debug":
 	default:
 		a.reconcileActiveSession(ctx)
 	}
@@ -354,6 +358,12 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		code = a.cmdSessions(opts)
 	case "auto-swap":
 		code = a.cmdAutoSwap(ctx, opts, positional)
+	case "click-handler":
+		code = a.cmdClickHandler(opts, positional)
+	case "click-debug":
+		code = a.cmdClickDebug(opts, positional)
+	case "_open-url":
+		code = a.cmdOpenURL(ctx, opts, positional)
 	case "install-agy", "install", "agy":
 		code = a.cmdInstallAgy(ctx, opts, positional)
 	case "donate", "sponsor":
@@ -366,16 +376,30 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 
 func accountSummary(account Account, active bool) map[string]any {
 	info := resolveAccountTier(account)
+	usableModels := accountAvailableModels(account, 0)
+	disabledModels := accountDisabledModels(account)
+	modelSummary := accountPositiveModelSummary(account)
 	result := map[string]any{
-		"email":      getString(account, "email"),
-		"name":       getString(account, "name"),
-		"active":     active,
-		"protected":  accountIsProtected(account),
-		"secret_ref": getString(account, "secret_ref"),
-		"has_token":  getString(account, "token_data") != "" || getString(account, "secret_ref") != "",
-		"tier_id":    info.ID,
-		"tier_name":  info.Name,
-		"paid":       info.Paid,
+		"email":           getString(account, "email"),
+		"name":            getString(account, "name"),
+		"active":          active,
+		"protected":       accountIsProtected(account),
+		"secret_ref":      getString(account, "secret_ref"),
+		"has_token":       getString(account, "token_data") != "" || getString(account, "secret_ref") != "",
+		"tier_id":         info.ID,
+		"tier_name":       info.Name,
+		"paid":            info.Paid,
+		"trial":           info.Trial,
+		"usable_models":   usableModels,
+		"disabled_models": disabledModels,
+	}
+	if modelSummary != "" {
+		result["model_summary"] = modelSummary
+	}
+	if usablePct, known := bestUsableSharedPoolRemainingPctAt(account, time.Now().UTC()); known {
+		result["usable_remaining_pct"] = usablePct
+	} else {
+		result["usable_remaining_pct"] = nil
 	}
 	if info.Source != "" {
 		result["tier_source"] = info.Source

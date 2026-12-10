@@ -15,7 +15,7 @@ go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.0.3 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.1.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
@@ -84,7 +84,7 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 - Wide (`120+` cols): account list on the left, side-by-side pool panels with large digits on the right (up to 160 cols).
 - Medium (`92-119` cols): account list on the left, stacked pool panels on the right.
 - Stacked (`64-91` cols) and compact (`28-63` cols): single-column layout with selected account gauges below the list.
-- Live quota refresh: defaults to `quota.poll_mode = "safe"` (inactive accounts are never polled in the background; the active account refreshes on local activity or manual `r`, and optional `balanced` or `live` modes opt into periodic polling). Code Assist project IDs are cached for 24 hours, manual/batch refreshes run with `quota.max_concurrency = 2` (clamped `1..4`), and volatile quota snapshots live in a separate `quota-cache.json` cache file.
+- Live quota refresh: defaults to `quota.poll_mode = "smart"` (refreshes the active account from a matching local IDE hub on activity, verifies standby accounts once after reset boundaries pass or when stale past `quota.candidate_stale_seconds`, and supports `safe`, `balanced`, or `live` modes). Code Assist project IDs are cached for 24 hours, batch refreshes run with `quota.max_concurrency = 4` (clamped `1..8`), and volatile quota snapshots live in a separate `quota-cache.json` cache file.
 
 ### Environment variables
 
@@ -107,7 +107,7 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 | `1` - `9` | Jump to account slot 1-9 |
 | `Enter` | Open the switch confirmation dialog for the highlighted account |
 | `n` | Refresh quotas and switch to the next eligible account |
-| `r` | Refresh every account's quota now |
+| `r` / `R` | Smart sync quotas (`r` reuses recent `<15s` cache; `R` force-refreshes every account) |
 | `/` | Filter accounts by name or email |
 | `Ctrl+K` or `:` | Open the command palette |
 | `p` / `h` / `s` / `o` / `b` | Open Profiles, History, Settings, Doctor, or Backup (`Esc` or `b` returns to Dashboard) |
@@ -137,7 +137,9 @@ Each account row shows a status badge and two quota bars: `Gem` (Gemini) and `C/
 | `auto-swap` | Manage supervised CLI auto-swapping, inspect active sessions, and reset the circuit breaker |
 | `install-agy` | Download and install the Google Antigravity CLI (`agy`), verifying its SHA-512 checksum |
 | `doctor` | Check local storage, credentials, vault, and platform readiness |
-| `statusline` | Render or install a compact statusline for Starship, tmux, or zsh |
+| `statusline` | Render the statusline HUD, open TUI Studio (`statusline ui`), or configure prompt integration (also invoked via the `agy-statusline` symlink) |
+| `click-handler` | Install, inspect, or remove the OS URL handler (`agy-swap://`) for `Cmd+Click` fleet chip switching |
+| `click-debug` | Inspect live click-to-switch readiness and redacted click traces (`--limit`, `--pid`, `--stage`, `--clear`, `--json`) |
 | `backup` | Export or import accounts (with optional AES-GCM secret encryption) |
 | `update` | Update `agy-swap` to the latest release |
 | `donate` | Print the GitHub Sponsors link, or open it in your browser with `--open` |
@@ -280,8 +282,11 @@ When quota runs out or auth expires, `agy-swap` applies per-account 429 cooldown
 # Check storage, credentials, and platform readiness
 agy-swap doctor
 
-# Enable statusline configuration (prints the command to wire into Starship, tmux, or zsh) or export Prometheus metrics
+# Enable statusline configuration, open TUI Studio, inspect Cmd+Click readiness, or export Prometheus metrics
 agy-swap statusline install
+agy-swap statusline ui
+agy-swap click-handler status
+agy-swap click-debug --limit 20
 agy-swap metrics prometheus
 
 # Export accounts (metadata only, or encrypted with a passphrase on stdin)
@@ -298,7 +303,7 @@ agy-swap donate --open
 
 ### Eligibility rules
 
-`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 10 minutes (`quota.candidate_stale_seconds`, default `600`), its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; in the terminal UI, accounts with quota remaining in only one pool show `gem only` or `3p only` alongside active cooldowns, and accounts with both pools exhausted show `limited`. `recommend --apply`, `next`, and bound runs lazily verify top candidates in ranked order and stop once a ready account is confirmed instead of refreshing every saved account.
+`recommend` ranks eligible accounts first. An account is eligible when its quota snapshot is no older than 10 minutes (`quota.candidate_stale_seconds`, default `600`), its remaining quota is above `0%` and at or above the policy reserve threshold, and no manual or log cooldown is active. Without `--family`, the tighter of the Gemini and Claude/GPT pools governs readiness; in the terminal UI, unrestricted accounts with quota in only one pool show `gem only` or `3p only`, plan-restricted accounts show `gem·ltd` alongside their available model summary (and `n/a` / `Not included in plan` when Claude/GPT is excluded), `Google AI Pro · Trial` accounts stay grouped separately under `PRO · TRIAL` without outranking paid Ultra/Pro reserves, and accounts with both pools exhausted show `limited`. See [docs/statusline.md](statusline.md) for statusline reserve chip click behavior (`allow_cooldown_click` defaults to `false`). `recommend --apply`, `next`, and bound runs lazily verify top candidates in ranked order and stop once a ready account is confirmed instead of refreshing every saved account.
 
 ### Ranking policies
 

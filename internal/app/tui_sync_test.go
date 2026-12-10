@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -154,5 +156,62 @@ func TestPassiveLimitRefreshEmailsRateLimitsActiveRefresh(t *testing.T) {
 	accounts.Set("active@example.com", fresh)
 	if got := state.passiveLimitRefreshEmails(now, map[string]time.Time{}, noBackoff, tuiPassiveLimitRefreshGap); len(got) != 0 {
 		t.Fatalf("fresh snapshot active account = %v, want nil", got)
+	}
+}
+
+type seedTestVault struct {
+	mu    sync.Mutex
+	calls map[string]int
+	items map[string]string
+}
+
+func (v *seedTestVault) Get(_ context.Context, ref string) (string, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.calls == nil {
+		v.calls = map[string]int{}
+	}
+	v.calls[ref]++
+	val, ok := v.items[ref]
+	return val, ok
+}
+func (v *seedTestVault) Set(_ context.Context, ref, val string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.items == nil {
+		v.items = map[string]string{}
+	}
+	v.items[ref] = val
+	return true
+}
+func (v *seedTestVault) Delete(_ context.Context, ref string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.items, ref)
+	return true
+}
+
+func TestWarmVaultCacheWithSeedSkipsAlreadyProbedRefs(t *testing.T) {
+	vault := &seedTestVault{
+		items: map[string]string{
+			"ref-1": "tok1",
+			"ref-2": "tok2",
+		},
+	}
+	app := &Application{vault: vault}
+	accs := NewAccounts()
+	accs.Set("a@example.com", Account{"email": "a@example.com", "secret_ref": "ref-1"})
+	accs.Set("b@example.com", Account{"email": "b@example.com", "secret_ref": "ref-2"})
+
+	seed := map[string]bool{"ref-1": true}
+	got := app.warmVaultCacheWithSeed(context.Background(), accs, seed)
+	if !got["ref-1"] || !got["ref-2"] {
+		t.Fatalf("warmVaultCacheWithSeed = %+v, want both true", got)
+	}
+	if vault.calls["ref-1"] != 0 {
+		t.Fatalf("ref-1 queried %d times despite seed cache, want 0", vault.calls["ref-1"])
+	}
+	if vault.calls["ref-2"] != 1 {
+		t.Fatalf("ref-2 queried %d times, want 1", vault.calls["ref-2"])
 	}
 }

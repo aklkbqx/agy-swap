@@ -73,6 +73,8 @@ func autoSwapReasonLabel(trigger string) string {
 		return "Low quota, compacted"
 	case agyErrClassAuthMismatch:
 		return "Account mismatch"
+	case agyErrClassManualSwitch:
+		return "Manual account switch"
 	}
 	return "Quota reached"
 }

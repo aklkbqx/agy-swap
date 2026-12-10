@@ -180,16 +180,20 @@ func TestTheDividerLightsUnderThePointerAndDrags(t *testing.T) {
 	r := newPointerRig(a, state)
 	rule := r.find(t, hitRule, "")
 	r.at("move", rule.top, rule.left+5)
-	if lines := r.draw(); !strings.Contains(lines[rule.top], r.a.p.Gray+"─") {
-		t.Fatalf("the hovered section rule is not lit: %q", lines[rule.top])
+	if lines := r.draw(); strings.Contains(lines[rule.top], "─") {
+		t.Fatalf("hovering the section rule should stay unlit: %q", lines[rule.top])
 	}
 	before := r.state.stackOffset
 	r.at("down", rule.top, rule.left+5)
 	r.at("drag", rule.top+3, rule.left+5)
+	if lines := r.draw(); !strings.Contains(lines[rule.top+3], "─") {
+		t.Fatalf("dragging the section rule should show grip: %q", lines[rule.top+3])
+	}
 	r.at("up", rule.top+3, rule.left+5)
-	r.draw()
-	if r.state.stackOffset != before+3 || r.state.dragging {
+	if lines := r.draw(); r.state.stackOffset != before+3 || r.state.dragging {
 		t.Fatalf("drag moved the rule %d -> %d (dragging %v), want +3", before, r.state.stackOffset, r.state.dragging)
+	} else if strings.Contains(lines[rule.top+3], "─") {
+		t.Fatalf("released section rule should stay unlit: %q", lines[rule.top+3])
 	}
 }
 
@@ -286,5 +290,180 @@ func TestHoverHasTopBottomAndRightPaddingWithoutOverflowingIntoDivider(t *testin
 				t.Fatalf("row %d col %d for %s overflowed hover bg into margin (want BodyBg %q, got %q)", hit.top, marginCol, email, r.a.p.BodyBg, got)
 			}
 		}
+	}
+}
+
+func TestClickingAndHoveringAllSixMastheadTabs(t *testing.T) {
+	r := wideRig()
+	r.state.width, r.state.height = 112, 34
+	r.draw()
+
+	expected := []struct {
+		id       string
+		shortcut string
+		tooltip  string
+	}{
+		{"dashboard", "g", "Accounts [g]"},
+		{"profiles", "p", "Profiles [p]"},
+		{"history", "h", "History [h]"},
+		{"settings", "s", "Settings [s]"},
+		{"doctor", "o", "Doctor [o]"},
+		{"backup", "b", "Backup [b]"},
+	}
+	for _, tc := range expected {
+		hit := r.find(t, hitTab, tc.id)
+		r.at("move", hit.top, hit.left+1)
+		if r.state.hover.kind != hitTab || r.state.hover.key != tc.id {
+			t.Fatalf("hovering tab %q left hover=%+v", tc.id, r.state.hover)
+		}
+		status := stripEscapes(strings.Join(r.a.tuiStatusLines(r.state, r.state.width-2), "\n"))
+		if !strings.Contains(status, tc.tooltip) {
+			t.Fatalf("hovering tab %q status missing tooltip %q: %q", tc.id, tc.tooltip, status)
+		}
+		r.pressed = nil
+		r.at("down", hit.top, hit.left+1)
+		if strings.Join(r.pressed, ",") != tc.shortcut {
+			t.Fatalf("clicking tab %q pressed %v, want %q", tc.id, r.pressed, tc.shortcut)
+		}
+	}
+}
+
+func TestSubviewRowsActionPillsAndFormPointerInteractions(t *testing.T) {
+	r := wideRig()
+	r.state.width, r.state.height = 112, 34
+	r.state.settingsLoaded = true
+	r.state.settings.Profiles = map[string]Profile{
+		"work": {Account: "a@example.invalid", Family: "claude"},
+		"play": {Account: "b@example.invalid", Family: "gemini"},
+	}
+	r.state.profileNames = []string{"play", "work"}
+
+	// Profiles: click row to select, double-click to edit, click 'c New' pill.
+	r.state.view = tuiViewProfiles
+	r.draw()
+	profHit := r.find(t, hitAction, "profile-select")
+	r.at("down", profHit.top, profHit.left+2)
+	if r.state.profileIndex != profHit.index {
+		t.Fatalf("profile click selected %d, want %d", r.state.profileIndex, profHit.index)
+	}
+	r.pressed = nil
+	r.clock = r.clock.Add(100 * time.Millisecond)
+	r.at("down", profHit.top, profHit.left+2)
+	if strings.Join(r.pressed, ",") != "e" {
+		t.Fatalf("profile double-click pressed %v, want e", r.pressed)
+	}
+	r.pressed = nil
+	newPill := r.find(t, hitAction, "key:c")
+	r.at("down", newPill.top, newPill.left+1)
+	if strings.Join(r.pressed, ",") != "c" {
+		t.Fatalf("clicking New Profile pill pressed %v, want c", r.pressed)
+	}
+
+	// Settings: click section + click Edit All pill.
+	r.state.view = tuiViewSettings
+	r.draw()
+	var sec1 tuiHit
+	for _, h := range r.state.hits {
+		if h.kind == hitAction && h.key == "settings-section" && h.index == 1 {
+			sec1 = h
+			break
+		}
+	}
+	if sec1.right == 0 {
+		t.Fatal("missing settings-section index 1 hit")
+	}
+	r.at("down", sec1.top, sec1.left+2)
+	if r.state.settingsIndex != 1 {
+		t.Fatalf("clicking settings section 1 left index=%d", r.state.settingsIndex)
+	}
+	r.pressed = nil
+	editPill := r.find(t, hitAction, "key:e")
+	r.at("down", editPill.top, editPill.left+1)
+	if strings.Join(r.pressed, ",") != "e" {
+		t.Fatalf("clicking Edit All pill pressed %v, want e", r.pressed)
+	}
+
+	// Doctor: click action pill M Motion.
+	r.state.view = tuiViewDoctor
+	r.draw()
+	var docMotion tuiHit
+	for _, h := range r.state.hits {
+		if h.kind == hitAction && h.key == "doctor-action" && h.index == 1 {
+			docMotion = h
+			break
+		}
+	}
+	if docMotion.right == 0 {
+		t.Fatal("missing doctor-action index 1 hit")
+	}
+	r.pressed = nil
+	r.at("down", docMotion.top, docMotion.left+1)
+	if r.state.doctorIndex != 1 || strings.Join(r.pressed, ",") != "enter" {
+		t.Fatalf("clicking doctor-action 1 got index=%d pressed=%v", r.state.doctorIndex, r.pressed)
+	}
+
+	// Backup: hover tints row, click selects & triggers enter.
+	r.state.view = tuiViewBackup
+	r.draw()
+	var bak2 tuiHit
+	for _, h := range r.state.hits {
+		if h.kind == hitAction && h.key == "backup-action" && h.index == 2 {
+			bak2 = h
+			break
+		}
+	}
+	if bak2.right == 0 {
+		t.Fatal("missing backup-action index 2 hit")
+	}
+	r.at("move", bak2.top, bak2.left+2)
+	if !r.state.hoveringIndex(hitAction, "backup-action", 2) {
+		t.Fatalf("hovering backup-action 2 missed hover: %+v", r.state.hover)
+	}
+	r.pressed = nil
+	r.at("down", bak2.top, bak2.left+2)
+	if r.state.backupIndex != 2 || strings.Join(r.pressed, ",") != "enter" {
+		t.Fatalf("clicking backup-action 2 got index=%d pressed=%v", r.state.backupIndex, r.pressed)
+	}
+
+	// Form overlay: click fields, Save, Cancel, and outside-click closes.
+	r.state.form = &tuiFormState{
+		Title: "Test Form",
+		Fields: []tuiFormField{
+			{Label: "Name", Value: "alpha"},
+			{Label: "Mode", Value: "auto", Options: []string{"auto", "manual"}},
+		},
+	}
+	r.state.mode = tuiForm
+	r.draw()
+	var field1 tuiHit
+	for _, h := range r.state.hits {
+		if h.kind == hitAction && h.key == "form-field" && h.index == 1 {
+			field1 = h
+			break
+		}
+	}
+	if field1.right == 0 {
+		t.Fatal("missing form-field index 1 hit")
+	}
+	r.at("down", field1.top, field1.left+1)
+	if r.state.form.Index != 1 {
+		t.Fatalf("clicking form-field 1 set Index=%d, want 1", r.state.form.Index)
+	}
+	r.pressed = nil
+	saveHit := r.find(t, hitAction, "form-submit")
+	r.at("down", saveHit.top, saveHit.left+1)
+	if strings.Join(r.pressed, ",") != "ctrl-s" {
+		t.Fatalf("clicking form-submit pressed %v, want ctrl-s", r.pressed)
+	}
+	r.pressed = nil
+	cancelHit := r.find(t, hitAction, "form-cancel")
+	r.at("down", cancelHit.top, cancelHit.left+1)
+	if strings.Join(r.pressed, ",") != "esc" {
+		t.Fatalf("clicking form-cancel pressed %v, want esc", r.pressed)
+	}
+	r.pressed = nil
+	r.at("down", 0, 0)
+	if strings.Join(r.pressed, ",") != "esc" {
+		t.Fatalf("clicking outside form pressed %v, want esc", r.pressed)
 	}
 }

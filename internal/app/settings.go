@@ -34,7 +34,7 @@ type AppSettings struct {
 }
 
 type QuotaConfig struct {
-	PollMode              string `json:"poll_mode,omitempty"` // safe, balanced, live
+	PollMode              string `json:"poll_mode,omitempty"` // safe, smart, balanced, live
 	ActiveMinGapSeconds   int    `json:"active_min_gap_seconds,omitempty"`
 	CandidateStaleSeconds int    `json:"candidate_stale_seconds,omitempty"`
 	ProjectMemoTTLHours   int    `json:"project_memo_ttl_hours,omitempty"`
@@ -203,11 +203,11 @@ func defaultSettings() AppSettings {
 		Targets:       map[string]TargetConfig{},
 		UI:            UIConfig{Language: "en"},
 		Quota: QuotaConfig{
-			PollMode:              "safe",
+			PollMode:              "smart",
 			ActiveMinGapSeconds:   60,
 			CandidateStaleSeconds: 600,
 			ProjectMemoTTLHours:   24,
-			MaxConcurrency:        2,
+			MaxConcurrency:        4,
 		},
 		IDE: IDEConfig{
 			ReloadMode:           defaultIDEReloadMode(),
@@ -341,8 +341,8 @@ func normalizeQuotaConfig(q *QuotaConfig, defaults QuotaConfig) error {
 	if strings.TrimSpace(q.PollMode) == "" {
 		q.PollMode = defaults.PollMode
 	}
-	if !oneOf(q.PollMode, "safe", "balanced", "live") {
-		return errors.New("quota poll_mode must be safe, balanced, or live")
+	if !oneOf(q.PollMode, "safe", "smart", "balanced", "live") {
+		return errors.New("quota poll_mode must be safe, smart, balanced, or live")
 	}
 	if q.ActiveMinGapSeconds <= 0 {
 		q.ActiveMinGapSeconds = defaults.ActiveMinGapSeconds
@@ -365,8 +365,8 @@ func normalizeQuotaConfig(q *QuotaConfig, defaults QuotaConfig) error {
 	if q.MaxConcurrency <= 0 {
 		q.MaxConcurrency = defaults.MaxConcurrency
 	}
-	if q.MaxConcurrency > 4 {
-		q.MaxConcurrency = 4
+	if q.MaxConcurrency > 8 {
+		q.MaxConcurrency = 8
 	}
 	return nil
 }

@@ -36,16 +36,16 @@ func (q *QuotaService) setProjectMemoTTL(ttl time.Duration) {
 
 func (q *QuotaService) getConcurrency() int {
 	if q == nil {
-		return 2
+		return 4
 	}
 	q.mu.Lock()
 	n := q.maxConcurrency
 	q.mu.Unlock()
 	if n <= 0 {
-		return 2
-	}
-	if n > 4 {
 		return 4
+	}
+	if n > 8 {
+		return 8
 	}
 	return n
 }
@@ -54,8 +54,8 @@ func (q *QuotaService) setConcurrency(n int) {
 	if q == nil || n < 1 {
 		return
 	}
-	if n > 4 {
-		n = 4
+	if n > 8 {
+		n = 8
 	}
 	q.mu.Lock()
 	q.maxConcurrency = n
@@ -76,11 +76,14 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 		tier := getMap(cached["tier"])
 		tierSource := cleanText(getString(cached, "tier_source"))
 		tierPaid, hasPaid := cached["paid"].(bool)
-		if !hasPaid && tier != nil {
+		tierTrial := tierMapIsTrial(tier) || tierMapIsTrial(cached)
+		if tierTrial {
+			tierPaid = false
+		} else if !hasPaid && tier != nil {
 			tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current"
 		}
 		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil && now.Sub(cachedAt) < ttl && proj != "" && tier != nil && tierSource != "" {
-			m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, at: cachedAt}
+			m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, at: cachedAt}
 			q.mu.Lock()
 			if q.projects == nil {
 				q.projects = map[string]quotaProject{}
@@ -119,6 +122,7 @@ func (q *QuotaService) rememberProject(account Account, email string, memo quota
 			"tier":        deepCopyMap(memo.tier),
 			"tier_source": memo.tierSource,
 			"paid":        memo.tierPaid,
+			"trial":       memo.tierTrial,
 			"cached_at":   isoTime(now),
 		}
 	}

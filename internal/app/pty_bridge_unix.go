@@ -28,6 +28,32 @@ func newSessionStdinRelay(in io.Reader) *stdinRelay {
 	return startStdinRelay(int(f.Fd()), nil)
 }
 
+// suppressStdinEcho puts stdin into no-echo mode during supervisor wait/switch
+// banners (keeping ISIG so Ctrl+C still cancels cleanly) and returns a restore func.
+func suppressStdinEcho(in io.Reader) func() {
+	f, ok := in.(*os.File)
+	if !ok {
+		return func() {}
+	}
+	fd := int(f.Fd())
+	if !term.IsTerminal(fd) {
+		return func() {}
+	}
+	orig, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
+	if err != nil {
+		return func() {}
+	}
+	saved := *orig
+	noEcho := *orig
+	noEcho.Lflag &^= unix.ECHO | unix.ECHONL
+	if setErr := unix.IoctlSetTermios(fd, ioctlSetTermios, &noEcho); setErr != nil {
+		return func() {}
+	}
+	return func() {
+		_ = unix.IoctlSetTermios(fd, ioctlSetTermios, &saved)
+	}
+}
+
 // startPTYChild starts cmd on a new pseudo-terminal, puts the user's terminal
 // in raw mode, and relays keys and output between them.
 func startPTYChild(cmd *exec.Cmd, stdin *os.File, out io.Writer) (*ptyBridge, *managedChildHandle, error) {
@@ -53,6 +79,9 @@ func startPTYChildWithRelay(cmd *exec.Cmd, stdin *os.File, out io.Writer, relay 
 	}
 
 	screen := &screenTracker{}
+	if size != nil && size.Rows > 0 {
+		screen.setTermSize(int(size.Rows), int(size.Cols))
+	}
 	input := newPTYInput(ptmx)
 
 	copyDone := make(chan struct{})
@@ -73,6 +102,9 @@ func startPTYChildWithRelay(cmd *exec.Cmd, stdin *os.File, out io.Writer, relay 
 				return
 			case <-winch:
 				_ = pty.InheritSize(stdin, ptmx)
+				if sz, szErr := pty.GetsizeFull(stdin); szErr == nil && sz != nil {
+					screen.setTermSize(int(sz.Rows), int(sz.Cols))
+				}
 			}
 		}
 	}()

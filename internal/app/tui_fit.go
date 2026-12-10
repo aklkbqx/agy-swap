@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 )
 
 // compactDuration drops the minutes once a duration runs into days, so a
@@ -48,45 +49,82 @@ func tightSlashLabel(label string, width int) string {
 }
 
 // mastheadRow1 describes the second masthead row: the brand line on the left
-// (with and without its subtitle) and the active tab's underline position.
+// (with and without its subtitle), the tab strip start column, and the active
+// tab's underline position.
 type mastheadRow1 struct {
 	left, brandOnly string
 	verOnRow1       bool
+	tabX, minGap    int
 	actX, actW      int
 	width           int
+	now             time.Time
 }
 
-// mastheadUnderlineRow lays out masthead row 1. The subtitle sits left of the
-// active-tab underline when it fits, otherwise right of it; with no room
-// either side it is left out rather than cut.
+// mastheadUnderlineRow lays out masthead row 1. The subtitle stays anchored on
+// the left under the brand mark and never jumps across or right of the tab
+// underline; when space left of tabX is tight it drops cleanly to brandOnly.
 func mastheadUnderlineRow(p palette, lang string, state *tuiState, r mastheadRow1) string {
 	muted := p.muted()
-	under := p.Blue + strings.Repeat("━", r.actW) + p.Reset
-	leftLimit := maxInt(6, r.actX-2)
+	anchorX := r.tabX
+	if anchorX <= 0 {
+		anchorX = r.actX
+	}
+	gap := maxInt(1, r.minGap)
+	leftLimit := maxInt(6, anchorX-gap)
 	if r.verOnRow1 {
-		leftLimit = maxInt(6, r.actX-1)
+		leftLimit = maxInt(6, anchorX-1)
 	}
-	rightMeta, rightMetaW := "", 0
-	if state != nil && !state.refreshing && state.accounts != nil && state.accounts.Len() > 0 {
-		metaText := tuiT(lang, "idle_0fps")
-		if r.actX+r.actW+2+visibleWidth(metaText) <= r.width {
-			rightMeta = muted + metaText + p.Reset
-			rightMetaW = 2 + visibleWidth(metaText)
-		}
-	}
-	afterUnder := ""
 	left := r.left
-	if !r.verOnRow1 && visibleWidth(r.left) > leftLimit {
-		subtitle := muted + tuiT(lang, "subtitle") + p.Reset
+	if !r.verOnRow1 && visibleWidth(left) > leftLimit {
 		left = r.brandOnly
-		if r.actX+r.actW+2+visibleWidth(subtitle)+rightMetaW <= r.width {
-			afterUnder = "  " + subtitle
-		}
 	}
 	left = truncateVisible(left, leftLimit, p)
-	row := left + strings.Repeat(" ", maxInt(1, r.actX-visibleWidth(left))) + under + afterUnder
+
+	actX, actW := r.actX, r.actW
+	sliding := false
+	if state != nil {
+		targetX, targetW := float64(r.actX), float64(r.actW)
+		if state.motionEnabled && !oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker) {
+			now := r.now
+			if now.IsZero() {
+				now = time.Now()
+			}
+			curX := state.follow("tab:x", targetX, tuiMotionSlide, now)
+			curW := state.follow("tab:w", targetW, tuiMotionSlide, now)
+			actX = int(math.Round(curX))
+			actW = maxInt(1, int(math.Round(curW)))
+			sliding = math.Abs(targetX-curX) >= 0.4
+		} else {
+			state.settle("tab:x", targetX)
+			state.settle("tab:w", targetW)
+		}
+	}
+	minActX := visibleWidth(left) + 1
+	if r.width-actW < minActX {
+		actX = maxInt(0, r.width-actW)
+	} else {
+		actX = minInt(r.width-actW, maxInt(minActX, actX))
+	}
+
+	under := p.Blue + strings.Repeat("━", actW) + p.Reset
+	if sliding && actW >= 2 {
+		peak := firstString(p.Peak, p.White)
+		if r.actX >= actX {
+			under = p.Blue + strings.Repeat("━", actW-1) + peak + "━" + p.Reset
+		} else {
+			under = peak + "━" + p.Blue + strings.Repeat("━", actW-1) + p.Reset
+		}
+	}
+	rightMeta := ""
+	if state != nil && !state.refreshing && state.accounts != nil && state.accounts.Len() > 0 {
+		metaText := tuiT(lang, "idle_0fps")
+		if actX+actW+2+visibleWidth(metaText) <= r.width {
+			rightMeta = muted + metaText + p.Reset
+		}
+	}
+	row := left + strings.Repeat(" ", maxInt(1, actX-visibleWidth(left))) + under
 	if rightMeta != "" {
-		if rGap := r.width - r.actX - r.actW - visibleWidth(afterUnder) - visibleWidth(rightMeta); rGap >= 2 {
+		if rGap := r.width - actX - actW - visibleWidth(rightMeta); rGap >= 2 {
 			row += strings.Repeat(" ", rGap) + rightMeta
 		}
 	}

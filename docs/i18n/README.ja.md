@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.0: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.0: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (日本語)
@@ -31,7 +31,7 @@ Gemini・Claude/GPT の 5 時間枠と週間クォータを確認し、`Enter` �
 | 長時間の CLI 作業を 0% で止めない | `agy-swap run --auto-swap` がクォータ枯渇前にアイドル時の事前コンパクトとマスク済み引き継ぎメモを作成し、次の利用可能アカウントで継続します |
 | リポジトリ別・複数ターミナルで運用する | `profile` / `bind` でディレクトリ別にポリシーを紐付け、`--sync-session` でバックグラウンド更新の上書きを防ぎ、他ターミナルの切り替えも自動で取り込みます |
 | メインアカウントとトークンを保護する | `account protect` で自動ローテーションから保護し、アカウント単位の HTTP トランスポートとローカル ID を分離。`VERIFY` や規約停止時はサーキットブレーカーで即時停止します |
-| スクリプト連携と診断を行う | `next --family claude`、`recommend`、Starship/tmux/zsh 向け `statusline`、`doctor`、AES-GCM 暗号化 `backup`、`--json` 出力に対応します |
+| スクリプト連携と診断を行う | `next --family claude`、`recommend`、クリック切替対応 `statusline` HUD / TUI Studio、`click-debug`、`logs`、`doctor`、AES-GCM 暗号化 `backup`、`--json` 出力に対応します |
 
 ## インストール
 
@@ -64,12 +64,11 @@ agy-swap                      # TUI を開き、クォータを確認して Ente
 agy-swap run --auto-swap      # 任意: 監視付き自動切り替えで agy を起動
 ```
 
-## v3.0 の主な更新
+## v3.1 の主な更新
 
-- TUI ダッシュボードを 112 列の Obsidian コンソールへ全面刷新し、マルチプール表示・一覧テーブル・狭幅/ASCII フォールバック・`L` キーでの 5 言語ライブ切替（EN/TH/JA/KO/ZH）・アイドル時 `0fps` と `M` モーション切替を追加しました。
-- 監視付き `auto-swap` は macOS/Linux の対話セッションでターン境界の事前コンパクト（`turn-boundary`、入力開始時は中断）に対応し、タイムアウト時や Windows ではリアクティブ切替へフォールバック。マスク済みの 48 KB 引き継ぎメモと最大 192 KB のプライベート詳細コンテキスト（`0600`）を `~/.gemini/handoffs/` に保存します。
-- 同一アカウントでの一時エラー復旧時は `--resume` で自動再開し、Pro/Ultra プランではオプトインでの別アカウント `--resume` と初回ターン失敗時のクリーン引き継ぎフォールバックに対応します。
-- `account protect`、`VERIFY`/規約停止時のフェイルクローズド・サーキットブレーカー、アカウント単位の HTTP 分離、非同期 IDE リロード、`agy-swap sessions` / `auto-swap sessions` を導入しました。
+- 統合 `agy-statusline` HUD と対話型 TUI Studio（`agy-swap statusline ui`）を本体に組み込み、署名付き OSC 8 `Cmd+Click` アカウント切替（`agy-swap://`）、OS ハンドラー管理（`click-handler`）、6 段階の秘匿診断 `click-debug` を追加しました（詳細は [docs/statusline.md](../statusline.md)）。
+- `Pro·trial` プラン識別とモデル別の利用可能判定（`gem·ltd` / `Not included in plan`）を CLI・TUI・HUD・`auto-swap` 全体で統一し、片方のプールのみ枯渇した際の同一アカウント内モデル切替（`auto_swap.same_account_model_policy`）に対応しました。
+- 自動マスキング付きの診断ジャーナル `agy-swap logs` を追加し、v3.0 の 112 列 Obsidian コンソール・5 言語ライブ切替（`L`）・`turn-boundary` 引き継ぎのバナー誤検知とクールダウン制御を強化しました。
 
 ## 対話型ターミナルコンソールと自動切り替え
 
@@ -102,6 +101,8 @@ agy-swap profile list                  # ワークスペース別プロファイ
 agy-swap limits --refresh              # 5 時間枠・週間枠の詳細を表示
 agy-swap limit set 1 6h --group claude # 手動クールダウンの設定・解除
 agy-swap statusline install            # Starship / tmux / zsh 用ステータスラインを設定
+agy-swap statusline ui                 # 対話型 TUI Studio と Cmd+Click 設定を開く
+agy-swap logs                          # 秘匿済みの最新サーベイザー診断ログを表示
 agy-swap doctor                        # ローカル設定・認証状態・安全設定を診断
 agy-swap verify dev@company.com        # VERIFY 状態のアカウントの Google 認証ページを開く
 ```

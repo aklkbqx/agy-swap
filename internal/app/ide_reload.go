@@ -187,9 +187,15 @@ func extractHubTier(resp map[string]any) (id, name, source string, paid, hasPaid
 			if tier := getMap(container[key]); tier != nil {
 				if tid := cleanText(getString(tier, "id")); tid != "" {
 					tname := firstNonEmptyText(tier["name"], tierNames[tid], tid)
-					isPaid := !isFreeTierID(tid)
-					if explicit, ok := tierMapExplicitPaid(tier); ok {
-						isPaid = isPaid && explicit
+					isTrial := tierMapIsTrial(tier)
+					if isTrial && !tierTextLooksTrial(tname) {
+						tname += " · Trial"
+					}
+					isPaid := !isFreeTierID(tid) && !isTrial
+					if !isTrial {
+						if explicit, ok := tierMapExplicitPaid(tier); ok {
+							isPaid = isPaid && explicit
+						}
 					}
 					return tid, tname, "paid", isPaid, true
 				}
@@ -653,7 +659,7 @@ func (a *Application) shouldRunAsyncIDEReload() bool {
 		return true
 	}
 	if runtime.GOOS == "windows" {
-		if os.Getenv("AGY_SWAP_SKIP_SYNC") == "1" || os.Getenv("AGY_SWAP_SKIP_HUB_RELOAD") == "1" {
+		if shouldSkipSyncForEnv() || os.Getenv("AGY_SWAP_SKIP_HUB_RELOAD") == "1" {
 			return false
 		}
 		realHome, err := os.UserHomeDir()

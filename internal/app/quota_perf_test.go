@@ -894,14 +894,14 @@ func TestForceModelsBypassesLocalHub(t *testing.T) {
 	}
 }
 
-func TestDefaultQuotaMaxConcurrencyIsTwo(t *testing.T) {
+func TestDefaultQuotaMaxConcurrencyIsFour(t *testing.T) {
 	def := defaultSettings()
-	if def.Quota.MaxConcurrency != 2 {
-		t.Fatalf("defaultSettings().Quota.MaxConcurrency = %d, want 2", def.Quota.MaxConcurrency)
+	if def.Quota.MaxConcurrency != 4 {
+		t.Fatalf("defaultSettings().Quota.MaxConcurrency = %d, want 4", def.Quota.MaxConcurrency)
 	}
 	qs := NewQuotaService(NewHTTPService(io.Discard), nil)
-	if qs.maxConcurrency != 2 {
-		t.Fatalf("NewQuotaService.maxConcurrency = %d, want 2", qs.maxConcurrency)
+	if qs.maxConcurrency != 4 {
+		t.Fatalf("NewQuotaService.maxConcurrency = %d, want 4", qs.maxConcurrency)
 	}
 	over := def
 	over.Quota.MaxConcurrency = 99
@@ -909,8 +909,8 @@ func TestDefaultQuotaMaxConcurrencyIsTwo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("normalizeSettings error: %v", err)
 	}
-	if norm.Quota.MaxConcurrency != 4 {
-		t.Fatalf("clamped MaxConcurrency = %d, want 4", norm.Quota.MaxConcurrency)
+	if norm.Quota.MaxConcurrency != 8 {
+		t.Fatalf("clamped MaxConcurrency = %d, want 8", norm.Quota.MaxConcurrency)
 	}
 	// Verify paths helper does not leave stray files.
 	if filepath.Base(NewStore(testPaths(t)).QuotaCachePath()) != "quota-cache.json" {

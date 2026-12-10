@@ -78,6 +78,8 @@ func readTerminalKeyPausedErr(reader io.Reader, paused *atomic.Bool) (string, er
 		return "ctrl-w", nil
 	case 0x0b:
 		return "ctrl-k", nil
+	case 0x13:
+		return "ctrl-s", nil
 	default:
 		buf := []byte{first}
 		for !utf8.FullRune(buf) && len(buf) < utf8.UTFMax {

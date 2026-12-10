@@ -161,8 +161,8 @@ func TestBootGateLeaseCapturesWaitPhaseBreakdown(t *testing.T) {
 	// critical VM backoff and launch_gap.
 	lease1, err := AcquireBootGate(context.Background(), paths, BootGateOptions{
 		Enabled:   true,
-		MinGapMs:  120,
-		HoldCapMs: 300,
+		MinGapMs:  2500,
+		HoldCapMs: 3000,
 	})
 	if err != nil {
 		t.Fatalf("first AcquireBootGate failed: %v", err)
@@ -175,8 +175,8 @@ func TestBootGateLeaseCapturesWaitPhaseBreakdown(t *testing.T) {
 
 	lease2, err := AcquireBootGate(context.Background(), paths, BootGateOptions{
 		Enabled:   true,
-		MinGapMs:  120,
-		HoldCapMs: 300,
+		MinGapMs:  2500,
+		HoldCapMs: 3000,
 	})
 	if err != nil {
 		t.Fatalf("second AcquireBootGate failed: %v", err)

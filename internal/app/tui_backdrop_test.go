@@ -65,3 +65,20 @@ func TestPaletteAndFormsShareTheBackdrop(t *testing.T) {
 		t.Fatal("the palette has no backdrop")
 	}
 }
+
+func TestModalBackdropDoesNotPaintHalfBlockHeaderBar(t *testing.T) {
+	a, state := selectionState()
+	a.p = makePalette(true)
+	a.color = true
+	state.beginSwitchConfirm()
+	lines := a.tuiLines(state, 98, 32)
+	for i, line := range lines {
+		if strings.ContainsRune(stripEscapes(line), '▀') {
+			t.Fatalf("row %d rendered half-block spacer under modal backdrop: %q", i, stripEscapes(line))
+		}
+	}
+	direct := a.tuiBackdrop([]string{a.tuiHalfRowHeaderSpacer(newTUIGeometry(98, 32))}, 1, a.p.Backdrop)
+	if strings.ContainsRune(stripEscapes(direct[0]), '▀') {
+		t.Fatalf("tuiBackdrop leaked half-block bar: %q", stripEscapes(direct[0]))
+	}
+}

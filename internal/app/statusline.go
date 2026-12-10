@@ -248,13 +248,14 @@ func statuslineModelName(obj map[string]any) string {
 
 func canonicalStatuslineTierID(planTier string) (string, bool) {
 	lower := strings.ToLower(strings.TrimSpace(planTier))
+	isTrial := tierTextLooksTrial(lower)
 	switch {
 	case strings.Contains(lower, "ultra lite") || strings.Contains(lower, "ultra-lite") || strings.Contains(lower, "ultra_lite"):
-		return "g1-ultra-lite-tier", true
+		return "g1-ultra-lite-tier", !isTrial
 	case strings.Contains(lower, "ultra"):
-		return "g1-ultra-tier", true
+		return "g1-ultra-tier", !isTrial
 	case strings.Contains(lower, "pro"):
-		return "g1-pro-tier", true
+		return "g1-pro-tier", !isTrial
 	case strings.Contains(lower, "free"):
 		return "free-tier", false
 	default:
@@ -270,7 +271,11 @@ func statuslineSnapshotTier(existing Account, planTier string) map[string]any {
 	}
 	if planTier = cleanText(planTier); planTier != "" {
 		id, paid := canonicalStatuslineTierID(planTier)
-		return map[string]any{"id": id, "name": planTier, "paid": paid}
+		out := map[string]any{"id": id, "name": planTier, "paid": paid}
+		if tierTextLooksTrial(planTier) {
+			out["trial"] = true
+		}
+		return out
 	}
 	return map[string]any{"id": "unknown", "name": "Unknown"}
 }
@@ -447,6 +452,8 @@ func (a *Application) cmdStatusline(ctx context.Context, opts extendedOptions, p
 		sub = positional[0]
 	}
 	switch sub {
+	case "switch":
+		return a.cmdStatuslineSwitch(ctx, opts, positional[1:])
 	case "render", "run":
 		var data []byte
 		if !a.stdinTTY && a.In != nil {

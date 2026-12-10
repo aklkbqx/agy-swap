@@ -110,13 +110,13 @@ func tuiPoolPanelScaled(p palette, pool poolView, now time.Time, width int, digi
 	limit := func(name string, l poolLimit, other poolLimit) {
 		if !l.present {
 			if name == "5-hour" && pool.paused {
-				lines = append(lines, pad(rowSpread(name, p.Gray+"paused"+p.Reset, width, p)))
+				lines = append(lines, pad(rowSpread(p.secondary()+name+p.Reset, p.Gray+"paused"+p.Reset, width, p)))
 				lines = append(lines, pad(p.Gray+"paused until weekly resets"+p.Reset))
 			}
 			return
 		}
 		tone := poolColor(p, poolStateFor(l.fraction))
-		lines = append(lines, pad(rowSpread(name, p.Bold+tone+poolPercent(l.fraction)+p.Reset, width, p)))
+		lines = append(lines, pad(rowSpread(p.secondary()+name+p.Reset, p.Bold+tone+poolPercent(l.fraction)+p.Reset, width, p)))
 		if scale > 1 || thick > 1 {
 			for _, row := range renderThickMeter(p, l.fraction, width, maxInt(1, thick), tone) {
 				lines = append(lines, pad(row))
@@ -240,17 +240,18 @@ func tuiPoolCompactLines(p palette, pool poolView, now time.Time, width int) []s
 		}
 		percent := fmt.Sprintf("%4s", poolPercent(l.fraction))
 		label := fmt.Sprintf("%-*s", labelWidth, name)
+		styledLabel := p.secondary() + label + p.Reset
 		oneLine := width - labelWidth - 1 - len(percent) - 2 - len(reset)
 		if reset == "" || oneLine < 10 {
 			bar := renderMeter(tuiMeterStyle, l.fraction, maxInt(6, width-labelWidth-1-len(percent)), tone, p.Track, p.Reset)
-			lines = append(lines, pad(label+bar+" "+tone+percent+p.Reset))
+			lines = append(lines, pad(styledLabel+bar+" "+tone+percent+p.Reset))
 			if reset != "" {
 				lines = append(lines, pad(strings.Repeat(" ", labelWidth)+resetColor+reset+p.Reset))
 			}
 			return
 		}
 		bar := renderMeter(tuiMeterStyle, l.fraction, oneLine, tone, p.Track, p.Reset)
-		lines = append(lines, pad(label+bar+" "+tone+percent+p.Reset+"  "+resetColor+reset+p.Reset))
+		lines = append(lines, pad(styledLabel+bar+" "+tone+percent+p.Reset+"  "+resetColor+reset+p.Reset))
 	}
 	if pool.weekly.present {
 		limit("Weekly", pool.weekly, pool.limitingWindow == "weekly")
@@ -261,9 +262,9 @@ func tuiPoolCompactLines(p palette, pool poolView, now time.Time, width int) []s
 	case pool.paused:
 		const reason = "paused until weekly resets"
 		if width-labelWidth >= len(reason) {
-			lines = append(lines, pad(fmt.Sprintf("%-*s", labelWidth, "5-hour")+p.Gray+reason+p.Reset))
+			lines = append(lines, pad(p.secondary()+fmt.Sprintf("%-*s", labelWidth, "5-hour")+p.Reset+p.Gray+reason+p.Reset))
 		} else {
-			lines = append(lines, pad(fmt.Sprintf("%-*s", labelWidth, "5-hour")+p.Gray+"paused"+p.Reset))
+			lines = append(lines, pad(p.secondary()+fmt.Sprintf("%-*s", labelWidth, "5-hour")+p.Reset+p.Gray+"paused"+p.Reset))
 			lines = append(lines, pad(strings.Repeat(" ", labelWidth)+p.Gray+"until weekly resets"+p.Reset))
 		}
 	}
@@ -520,15 +521,21 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 			rightRows[1] = "   " + r5hInfo
 		}
 	}
+	var catalogNoteRow string
 	switch {
 	case pool.state == poolUsedUp && pool.backIn > 0:
-		rightRows[3] = "   " + p.Red + p.Bold + tuiT(lang, "back_in") + " " + formatDuration(pool.backIn.Seconds()) + p.Reset
+		backStr := p.Red + p.Bold + tuiT(lang, "back_in") + " " + formatDuration(pool.backIn.Seconds()) + p.Reset
+		if catalogNote != "" {
+			catalogNoteRow = backStr + muted + " · " + catalogNote + p.Reset
+		} else {
+			rightRows[3] = "   " + backStr
+		}
 	case errReason != "" && staleNote == "":
 		rightRows[3] = "   " + p.Yellow + errReason + p.Reset
 	case staleNote != "":
 		rightRows[3] = "   " + p.Yellow + staleNote + p.Reset
 	case catalogNote != "":
-		rightRows[3] = fitVisible("   "+muted+catalogNote+p.Reset, rightW, p)
+		catalogNoteRow = muted + catalogNote + p.Reset
 	default:
 		rightRows[3] = "   " + tickFg + tuiTickRuler(railW) + p.Reset
 	}
@@ -540,7 +547,36 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 		}
 		rows = append(rows, colPad(fitVisible(numCell, numW, p)+" "+rightRows[r]))
 	}
+	if catalogNoteRow != "" {
+		noteW := visibleWidth(catalogNoteRow)
+		if numW+4+noteW <= colW {
+			return append(rows, colPad(strings.Repeat(" ", numW)+"    "+catalogNoteRow))
+		}
+		if 2+noteW <= colW {
+			return append(rows, colPad("  "+catalogNoteRow))
+		}
+		return append(rows, colPad(catalogNoteRow))
+	}
 	return append(rows, colPad(strings.Repeat(" ", numW)+" "+rightRows[3]))
+}
+
+func renderHorizonExcludedThirdPartyColumn(p palette, lang string, colW int, thirdPartyNote string) []string {
+	muted := p.muted()
+	colPad := func(s string) string { return fitVisible(s, colW, p) }
+	title := p.Gray + p.Bold + tuiT(lang, "col_cg") + p.Reset
+	sub := muted + firstFitting(maxInt(6, colW-visibleWidth(title)-1), "not in plan", "n/a") + p.Reset
+	noteLine := ""
+	if thirdPartyNote != "" {
+		noteLine = muted + "  " + thirdPartyNote + p.Reset
+	}
+	return []string{
+		colPad(rowSpread(title, sub, colW, p)),
+		colPad(""),
+		colPad(muted + "  Not included in plan" + p.Reset),
+		colPad(noteLine),
+		colPad(""),
+		colPad(""),
+	}
 }
 
 func renderHorizonBayStateCard(p palette, lang string, view tuiAccountView, account Account, errReason string, width, maxRows int, now time.Time) ([]string, bool) {
@@ -622,7 +658,7 @@ func formatShortDesktopCompanion(p palette, lang string, pool poolView, now time
 	return ""
 }
 
-func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errReason, staleNote, catalogNote string, width, innerMax int, now time.Time) []string {
+func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, thirdPartyExcluded bool, errReason, staleNote, catalogNote, thirdPartyNote string, width, innerMax int, now time.Time) []string {
 	muted := p.muted()
 	innerW := width
 	if p.PanelBg == "" {
@@ -671,6 +707,15 @@ func renderHorizonBayShortRows(p palette, lang string, ordered []poolView, errRe
 		}
 		rows = append(rows, fitVisible(line, innerW, p))
 	}
+	if thirdPartyExcluded && len(rows) < innerMax {
+		msg := "Not included in plan"
+		if thirdPartyNote != "" {
+			msg += " · " + thirdPartyNote
+		}
+		titleW := 12
+		title := fitVisible(p.Gray+p.Bold+tightSlashLabel(tuiT(lang, "col_cg"), titleW)+p.Reset, titleW, p)
+		rows = append(rows, fitVisible("  "+title+" "+muted+msg+p.Reset, innerW, p))
+	}
 	if len(rows) < innerMax {
 		switch {
 		case errReason != "":
@@ -695,15 +740,16 @@ func assignBayCatalogNotes(ordered []poolView, catalogNote string, cols int) []s
 	}
 	limit := minInt(len(ordered), cols)
 	for i := 0; i < limit; i++ {
-		if ordered[i].state != poolUsedUp || ordered[i].backIn <= 0 {
+		if ordered[i].id == poolGemini {
 			notes[i] = catalogNote
 			return notes
 		}
 	}
+	notes[0] = catalogNote
 	return notes
 }
 
-func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason, staleNote, catalogNote string, innerW int, now time.Time) []string {
+func renderHorizonBayBody(p palette, lang string, ordered []poolView, thirdPartyExcluded bool, errReason, staleNote, catalogNote, thirdPartyNote string, innerW int, now time.Time) []string {
 	muted := p.muted()
 	sep := p.Track + "│" + p.Reset
 	var body []string
@@ -747,6 +793,17 @@ func renderHorizonBayBody(p palette, lang string, ordered []poolView, errReason,
 				tone + p.Bold + fitVisible(poolPercent(extra.limiting.fraction), 4, p) + p.Reset + "  " + meta
 			body = append(body, "  "+fitVisible(extraRow, innerW, p)+"  ")
 		}
+	case thirdPartyExcluded && len(ordered) == 1 && ordered[0].id == poolGemini:
+		half := (innerW - 3) / 2
+		left := renderHorizonBayColumn(p, lang, ordered[0], half, half >= 44, errReason, staleNote, catalogNote, now)
+		right := renderHorizonExcludedThirdPartyColumn(p, lang, half, thirdPartyNote)
+		midSep := sep
+		if innerW-3-2*half > 0 {
+			midSep = " " + sep
+		}
+		for i := range left {
+			body = append(body, "  "+left[i]+" "+midSep+" "+right[i]+"  ")
+		}
 	default:
 		for _, r := range renderHorizonBayColumn(p, lang, ordered[0], innerW, true, errReason, staleNote, catalogNote, now) {
 			body = append(body, "  "+r+"  ")
@@ -782,16 +839,21 @@ func (a *Application) tuiHorizonDesktopBay(state *tuiState, width, maxRows int) 
 	}
 
 	ordered := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
-	catalogNote := accountDisabledModelsNote(account, 4)
+	catalogNote := accountPositiveModelSummary(account)
+	thirdPartyNote := accountThirdPartyExcludedNote(account)
 	innerMax := maxRows
 	if p.PanelBg == "" && maxRows > 0 {
 		innerMax = maxInt(1, maxRows-2)
 	}
 	if maxRows > 0 && innerMax < 8 {
-		return renderHorizonBayShortRows(p, lang, ordered, errReason, staleNote, catalogNote, width, innerMax, now)
+		return renderHorizonBayShortRows(p, lang, ordered, view.thirdPartyExcluded, errReason, staleNote, catalogNote, thirdPartyNote, width, innerMax, now)
 	}
 
-	body := renderHorizonBayBody(p, lang, ordered, errReason, staleNote, catalogNote, maxInt(1, width-4), now)
+	bodyW := maxInt(1, width-4)
+	if p.PanelBg == "" {
+		bodyW = maxInt(1, width-8)
+	}
+	body := renderHorizonBayBody(p, lang, ordered, view.thirdPartyExcluded, errReason, staleNote, catalogNote, thirdPartyNote, bodyW, now)
 	framed := make([]string, 0, len(body)+2)
 	if maxRows <= 0 || len(body)+2 <= innerMax {
 		framed = append(framed, "")

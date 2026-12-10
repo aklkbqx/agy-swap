@@ -1,6 +1,9 @@
 package app
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 func cleanModelSlug(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -69,6 +72,54 @@ func withModelFlag(args []string, modelArg string) []string {
 	return append(out, "--model", modelArg)
 }
 
+func extractModelRoleFamilyEffort(words []string) (wantsOrch bool, family, effort string) {
+	for _, w := range words {
+		switch w {
+		case "orchestrator":
+			wantsOrch = true
+		case "gemini", "claude", "gpt":
+			if family == "" {
+				family = w
+			}
+		case "xhigh", "high", "medium", "low":
+			effort = w
+		}
+	}
+	return wantsOrch, family, effort
+}
+
+func isCarbonBaseOrchestratorFallback(words, coreTokens []string) bool {
+	if len(coreTokens) != 1 || coreTokens[0] != "carbon" || !slices.Contains(words, "orchestrator") {
+		return false
+	}
+	for _, tok := range modelLabelTokens(strings.Join(words, " ")) {
+		if tok != "pro" {
+			return false
+		}
+	}
+	return true
+}
+
+func scoreCatalogCandidate(words, labelWords []string) int {
+	matched := 0
+	for _, lw := range labelWords {
+		if slices.Contains(words, lw) {
+			matched++
+		}
+	}
+	extra := 0
+	for _, w := range words {
+		if !slices.Contains(labelWords, w) {
+			extra++
+		}
+	}
+	return matched*10 - extra
+}
+
+func catalogHasOrchestratorIDs(avail, dis []any) bool {
+	return catalogHasModel(avail, []string{"orchestrator"}) || catalogHasModel(dis, []string{"orchestrator"})
+}
+
 func resolveCatalogModelID(targetAcc Account, label string) string {
 	if targetAcc == nil || strings.TrimSpace(label) == "" {
 		return ""
@@ -78,7 +129,12 @@ func resolveCatalogModelID(targetAcc Account, label string) string {
 		return ""
 	}
 	rawAvail := getSlice(catalog["available"])
-	if len(rawAvail) == 0 {
+	rawDis := getSlice(catalog["disabled"])
+	return resolveCatalogModelFromIDs(rawAvail, label, catalogHasOrchestratorIDs(rawAvail, rawDis))
+}
+
+func resolveCatalogModelFromIDs(rawAvail []any, label string, catalogHasOrchestrator bool) string {
+	if len(rawAvail) == 0 || strings.TrimSpace(label) == "" {
 		return ""
 	}
 	lower := strings.ToLower(strings.TrimSpace(label))
@@ -87,31 +143,71 @@ func resolveCatalogModelID(targetAcc Account, label string) string {
 			return id
 		}
 	}
-	tokens := modelLabelTokens(label)
-	if len(tokens) == 0 {
+	labelWords := modelWords(label)
+	coreTokens := modelLabelTokens(label)
+	if len(coreTokens) == 0 && len(labelWords) == 0 {
 		return ""
 	}
-	for _, item := range rawAvail {
-		id, _ := item.(string)
-		words := modelWords(id)
-		if len(words) == 0 {
-			continue
-		}
-		matched := true
-		for _, tok := range tokens {
-			found := false
-			for _, w := range words {
-				if w == tok {
-					found = true
-					break
+	wantsOrch, wantFamily, wantEffort := extractModelRoleFamilyEffort(labelWords)
+
+	pickBest := func(allowCarbonOrchFallback, allowEffortlessBase, allowLegacyEffortlessOrch bool) string {
+		bestID := ""
+		bestScore := 0
+		hasBest := false
+		for _, item := range rawAvail {
+			id, _ := item.(string)
+			words := modelWords(id)
+			if len(words) == 0 {
+				continue
+			}
+			candOrch, _, candEffort := extractModelRoleFamilyEffort(words)
+			if candOrch != wantsOrch {
+				if !allowLegacyEffortlessOrch || !wantsOrch || candOrch || candEffort != "" || len(coreTokens) == 0 {
+					continue
 				}
 			}
-			if !found {
-				matched = false
-				break
+			if wantFamily != "" && !slices.Contains(words, wantFamily) {
+				continue
+			}
+			if wantEffort != "" {
+				if candEffort != "" {
+					if candEffort != wantEffort {
+						continue
+					}
+				} else if !allowEffortlessBase {
+					continue
+				}
+			}
+			if !catalogHasModel([]any{id}, coreTokens) {
+				if !allowCarbonOrchFallback || !isCarbonBaseOrchestratorFallback(words, coreTokens) {
+					continue
+				}
+			}
+			sc := scoreCatalogCandidate(words, labelWords)
+			if !hasBest || sc > bestScore || (sc == bestScore && (len(id) < len(bestID) || (len(id) == len(bestID) && id < bestID))) {
+				bestID = id
+				bestScore = sc
+				hasBest = true
 			}
 		}
-		if matched {
+		return bestID
+	}
+
+	if id := pickBest(false, false, false); id != "" {
+		return id
+	}
+	if wantsOrch {
+		if id := pickBest(true, false, false); id != "" {
+			return id
+		}
+	}
+	if wantEffort != "" {
+		if id := pickBest(false, true, false); id != "" {
+			return id
+		}
+	}
+	if wantsOrch && len(coreTokens) > 0 && !catalogHasOrchestrator {
+		if id := pickBest(false, true, true); id != "" {
 			return id
 		}
 	}
@@ -119,21 +215,26 @@ func resolveCatalogModelID(targetAcc Account, label string) string {
 }
 
 func resolveTargetModelArg(activeLabel, activeSlug string, allowLabelKey bool, targetAcc Account) string {
+	_, _, hasCatalog := storedModelCatalog(targetAcc)
 	if slug := cleanModelSlug(activeSlug); slug != "" {
 		if id := resolveCatalogModelID(targetAcc, slug); id != "" {
 			return id
 		}
-		return slug
+		if !hasCatalog {
+			return slug
+		}
 	}
 	if id := resolveCatalogModelID(targetAcc, activeLabel); id != "" {
 		return id
 	}
-	if slug := cleanModelSlug(activeLabel); slug != "" {
-		return slug
-	}
-	if allowLabelKey {
-		if key := quotaKey(activeLabel); validCatalogModelID(key) {
-			return key
+	if !hasCatalog {
+		if slug := cleanModelSlug(activeLabel); slug != "" {
+			return slug
+		}
+		if allowLabelKey {
+			if key := quotaKey(activeLabel); validCatalogModelID(key) {
+				return key
+			}
 		}
 	}
 	return ""

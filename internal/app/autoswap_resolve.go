@@ -44,6 +44,7 @@ func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEm
 
 	diskToken := a.credentials.Current(ctx)
 	diskActive := a.activeEmail(ctx, accounts, diskToken)
+	storedActive := a.credentials.StoredActiveEmail()
 	if res, handled := a.resolveManualOrDiskAdoption(ctx, settings, accounts, state, sessionEmail, diskActive, profileName, need, now); handled {
 		a.traceJournal("resolve", "manual_or_adopt", sessionEmail, res.TargetEmail, res.Status, 0, 0, map[string]any{
 			"disk_active": diskActive,
@@ -63,7 +64,7 @@ func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEm
 	if diskActive != "" && sessionEmail != "" && strings.EqualFold(diskActive, sessionEmail) {
 		_, sessionMatchesSavedDisk = accounts.Get(diskActive)
 	}
-	diskHijacked := !sessionMatchesSavedDisk && isDiskTokenHijacked(accounts, state, diskToken, diskActive)
+	diskHijacked := !sessionMatchesSavedDisk && isDiskTokenHijackedForSession(accounts, state, diskToken, diskActive, storedActive)
 	skipDwell := !sessionMatchesSavedDisk && isDiskAccountUnsavedOrHijacked(accounts, state, diskToken, diskActive, sessionEmail)
 	triggerEmail := firstString(sessionEmail, diskActive)
 	// Do not silently bypass rapidPostSwap429Window on skipDwell or diskActive
@@ -89,7 +90,7 @@ func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEm
 		}
 	}
 	if !outcome.Swapped && (outcome.Status == "no_candidate" || outcome.Status == "dwell_wait") && settings.AutoSwap.ModelPolicy == "allow-fallback" && need.checksModel(accounts) {
-		if sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) && a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
+		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) && a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
 			return autoSwapOutcome{
 				Swapped:     true,
 				Adopted:     true,
@@ -237,6 +238,11 @@ func (a *Application) resolveManualOrDiskAdoption(
 			Status:  "manual_switch_pause",
 			Reason:  fmt.Sprintf("disk account %s was manually selected and is not usable; pausing without overwriting disk", diskActive),
 		}, true
+	}
+	if a != nil && a.credentials != nil {
+		if storedActive := a.credentials.StoredActiveEmail(); storedActive != "" && !strings.EqualFold(diskActive, storedActive) {
+			return autoSwapOutcome{}, false
+		}
 	}
 	if a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, now) {
 		return autoSwapOutcome{
@@ -411,6 +417,10 @@ func (a *Application) tryRestoreLastSwapEmailForSession(ctx context.Context, set
 }
 
 func isDiskTokenHijacked(accounts *Accounts, state AutoSwapState, diskToken, diskActive string) bool {
+	return isDiskTokenHijackedForSession(accounts, state, diskToken, diskActive, "")
+}
+
+func isDiskTokenHijackedForSession(accounts *Accounts, state AutoSwapState, diskToken, diskActive, storedActive string) bool {
 	if accounts == nil {
 		return false
 	}
@@ -420,6 +430,16 @@ func isDiskTokenHijacked(accounts *Accounts, state AutoSwapState, diskToken, dis
 	}
 	if diskToken != "" && (diskActive == "" || !diskSaved) {
 		return true
+	}
+	if storedActive != "" && diskActive != "" && !strings.EqualFold(diskActive, storedActive) && !isManualSwitchActiveOnDisk(state, diskActive) {
+		return true
+	}
+	if state.LastManualSwitchEmail != "" && isManualSwitchActiveOnDisk(state, state.LastManualSwitchEmail) &&
+		diskActive != "" && !strings.EqualFold(diskActive, state.LastManualSwitchEmail) {
+		return true
+	}
+	if isManualSwitchActiveOnDisk(state, diskActive) && (storedActive == "" || strings.EqualFold(diskActive, storedActive)) {
+		return false
 	}
 	if state.LastSwapEmail != "" && diskActive != "" {
 		if _, lastSaved := accounts.Get(state.LastSwapEmail); lastSaved && !strings.EqualFold(diskActive, state.LastSwapEmail) {
@@ -660,14 +680,18 @@ func (a *Application) collectAutoSwapCandidatesWithState(cfg AutoSwapConfig, acc
 			continue
 		}
 		if wait, hasWait := accountCooldown(acc, now, family); hasWait && wait > 0 {
-			if !hasSnap || accountHasDualFamilyHeadroom(acc, cfg, need, now) {
-				recordShortestCooldown(&pool.shortestCooldown, wait)
-				if checkModel {
-					pool.addCooldownSame(modelMismatchCandidateForAt(email, acc, family, match, wait, now))
+			if a != nil && a.quota != nil && canProbeStaleAuto429Cooldown(acc, family, now) {
+				age = staleWindow + time.Second
+			} else {
+				if !hasSnap || accountHasDualFamilyHeadroom(acc, cfg, need, now) {
+					recordShortestCooldown(&pool.shortestCooldown, wait)
+					if checkModel {
+						pool.addCooldownSame(modelMismatchCandidateForAt(email, acc, family, match, wait, now))
+					}
 				}
+				pool.recordRejected(email, fmt.Sprintf("cooldown:%s", wait.Round(time.Second)))
+				continue
 			}
-			pool.recordRejected(email, fmt.Sprintf("cooldown:%s", wait.Round(time.Second)))
-			continue
 		}
 		if stateWait := state.accountCooldownRemaining(email, now); stateWait > 0 {
 			recordShortestCooldown(&pool.shortestCooldown, stateWait)

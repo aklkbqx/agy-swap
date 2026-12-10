@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/hudipc"
 )
 
 // The PTY bridge sits between the user's terminal and a supervised agy child.
@@ -64,10 +67,72 @@ const (
 type ptyBridge struct {
 	screen    *screenTracker
 	input     *ptyInput
+	clickCh   chan hudipc.SwitchRequest
 	turnMu    sync.RWMutex
 	turnState func() ptyTurnState
 	shutdown  func()
 	once      sync.Once
+}
+
+func (b *ptyBridge) enableManualClick(stateDir, swapDir string, pid int) <-chan hudipc.SwitchRequest {
+	if b == nil || b.screen == nil || b.input == nil || strings.TrimSpace(stateDir) == "" || pid <= 0 {
+		return nil
+	}
+	ch := make(chan hudipc.SwitchRequest, 8)
+	b.clickCh = ch
+	filter := newPTYClickFilter(b.screen, stateDir, swapDir, pid, ch)
+	b.input.mu.Lock()
+	b.input.clickFilter = filter
+	b.input.mu.Unlock()
+
+	if strings.TrimSpace(swapDir) != "" {
+		b.screen.setModeChangeHook(func(alt, m1000, m1002, m1003, m1006 bool, termRows int, csi string) {
+			hudipc.AppendClickDebugEvent(swapDir, hudipc.ClickDebugEvent{
+				SupPID:    pid,
+				Component: "pty",
+				Event:     "mode_change",
+				Outcome:   "ok",
+				Data: map[string]any{
+					"alt_screen":        alt,
+					"mouse1000":         m1000,
+					"mouse1002":         m1002,
+					"mouse1003":         m1003,
+					"mouse1006":         m1006,
+					"mouse_sgr_enabled": (m1000 || m1002 || m1003) && m1006,
+					"term_rows":         termRows,
+					"csi":               csi,
+				},
+			})
+		})
+		alt, m1000, m1002, m1003, m1006, termRows := b.screen.mouseSnapshot()
+		hudipc.AppendClickDebugEvent(swapDir, hudipc.ClickDebugEvent{
+			SupPID:    pid,
+			Component: "pty",
+			Event:     "filter_init",
+			Outcome:   "ok",
+			Data: map[string]any{
+				"pid":               pid,
+				"state_dir":         stateDir,
+				"term_rows":         termRows,
+				"alt_screen":        alt,
+				"mouse1000":         m1000,
+				"mouse1002":         m1002,
+				"mouse1003":         m1003,
+				"mouse1006":         m1006,
+				"mouse_sgr_enabled": b.screen.mouseSGREnabled(),
+				"term_program":      strings.TrimSpace(os.Getenv("TERM_PROGRAM")),
+				"term":              strings.TrimSpace(os.Getenv("TERM")),
+			},
+		})
+	}
+	return ch
+}
+
+func (b *ptyBridge) manualClickCh() <-chan hudipc.SwitchRequest {
+	if b == nil {
+		return nil
+	}
+	return b.clickCh
 }
 
 func (b *ptyBridge) setTurnState(fn func() ptyTurnState) {
@@ -92,18 +157,18 @@ func (b *ptyBridge) currentTurnState() ptyTurnState {
 	return fn()
 }
 
-func (b *ptyBridge) lastResetIn() time.Duration {
-	if b == nil || b.screen == nil {
-		return 0
-	}
-	return b.screen.lastResetIn()
-}
-
 func (b *ptyBridge) scanQuotaBanner() (agyErrorInfo, string, bool) {
 	if b == nil || b.screen == nil {
 		return agyErrorInfo{}, "", false
 	}
 	return b.screen.scanQuotaBanner()
+}
+
+func (b *ptyBridge) seedVisibleBanners() {
+	if b == nil || b.screen == nil {
+		return
+	}
+	b.screen.seedVisibleBanners()
 }
 
 // close releases the terminal and stops the relays. Safe to call twice.
@@ -236,8 +301,9 @@ const maxDraftTrackedRunes = 8192
 // entries stay marked as drafts until cleared/submitted, and word/line kills
 // and submit/clear keys reset it accurately.
 type ptyInput struct {
-	dst io.Writer
-	mu  sync.Mutex // serialises every write to dst and the parser state
+	dst         io.Writer
+	mu          sync.Mutex // serialises every write to dst and the parser state
+	clickFilter *ptyClickFilter
 
 	lastUser        atomic.Int64 // unix nanos of the last user keystroke
 	manualCompactAt atomic.Int64 // unix nanos when user submitted /compact
@@ -268,6 +334,12 @@ func (in *ptyInput) forwardUser(p []byte) error {
 	in.lastUser.Store(time.Now().UnixNano())
 	in.mu.Lock()
 	defer in.mu.Unlock()
+	if in.clickFilter != nil {
+		p = in.clickFilter.processInput(p)
+		if len(p) == 0 {
+			return nil
+		}
+	}
 	in.observe(p)
 	_, err := in.dst.Write(p)
 	in.lastUser.Store(time.Now().UnixNano())
@@ -748,11 +820,24 @@ type screenTracker struct {
 	tail            []byte
 	base            int64
 	state           ansiState
+	csiBuf          []byte
+	altScreen       bool
+	mouse1000       bool
+	mouse1002       bool
+	mouse1003       bool
+	mouse1006       bool
+	termRows        int
+	curRow          int
+	rowAtLineStart  bool
+	rowBuf          []byte
+	rowLines        map[int]string
+	onModeChange    func(alt, m1000, m1002, m1003, m1006 bool, termRows int, csi string)
 	lastOut         time.Time
 	idlePosInit     bool
 	lastIdleTailPos int64
 	lastIdleAt      time.Time
 	lastBannerEnd   int64
+	seenBannerKeys  map[string]struct{}
 }
 
 func (s *screenTracker) nowTime() time.Time {
@@ -762,11 +847,32 @@ func (s *screenTracker) nowTime() time.Time {
 	return time.Now()
 }
 
+type ptyModeChangeEvent struct {
+	alt      bool
+	m1000    bool
+	m1002    bool
+	m1003    bool
+	m1006    bool
+	termRows int
+	csi      string
+}
+
 func (s *screenTracker) Write(p []byte) (int, error) {
+	events, hook := s.writeLocked(p)
+	if hook != nil {
+		for _, ev := range events {
+			hook(ev.alt, ev.m1000, ev.m1002, ev.m1003, ev.m1006, ev.termRows, ev.csi)
+		}
+	}
+	return len(p), nil
+}
+
+func (s *screenTracker) writeLocked(p []byte) ([]ptyModeChangeEvent, func(bool, bool, bool, bool, bool, int, string)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.nowTime()
 	s.lastOut = now
+	var modeEvents []ptyModeChangeEvent
 	for _, b := range p {
 		switch s.state {
 		case ansiGround:
@@ -775,11 +881,15 @@ func (s *screenTracker) Write(p []byte) (int, error) {
 				s.state = ansiEsc
 			case b == '\n' || b == '\t' || (b >= 0x20 && b != 0x7f):
 				s.tail = append(s.tail, b)
+				s.recordPrintableByteLocked(b)
+			case b == '\r':
+				s.recordPrintableByteLocked(b)
 			}
 		case ansiEsc:
 			switch b {
 			case '[':
 				s.state = ansiCSI
+				s.csiBuf = s.csiBuf[:0]
 			case ']', 'P', '_', '^', 'X':
 				s.state = ansiString
 			case '(', ')', '*', '+', '#', '%':
@@ -791,7 +901,12 @@ func (s *screenTracker) Write(p []byte) (int, error) {
 			s.state = ansiGround
 		case ansiCSI:
 			if b >= 0x40 && b <= 0x7e {
+				if ev, changed := s.handleCSILocked(b); changed {
+					modeEvents = append(modeEvents, ev)
+				}
 				s.state = ansiGround
+			} else if len(s.csiBuf) < maxCSISeqParamBytes {
+				s.csiBuf = append(s.csiBuf, b)
 			}
 		case ansiString:
 			switch b {
@@ -821,7 +936,7 @@ func (s *screenTracker) Write(p []byte) (int, error) {
 			s.lastIdleAt = now
 		}
 	}
-	return len(p), nil
+	return modeEvents, s.onModeChange
 }
 
 func (s *screenTracker) hasModalOrBusyAfterLocked(idle int) bool {
@@ -1068,7 +1183,7 @@ func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
 		blockEnd := lines[i].end
 		var block strings.Builder
 		block.WriteString(trimmed)
-		hasErrorID := false
+		errorID := ""
 		extraLines := 0
 		for j := i + 1; j < len(lines) && extraLines < 3 && lines[j].end-lines[i].start <= 512; j++ {
 			nextTrimmed := strings.TrimSpace(lines[j].text)
@@ -1077,7 +1192,7 @@ func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
 			}
 			extraLines++
 			if !strings.ContainsAny(nextTrimmed, "\"`") && ptyBannerErrorIDRE.MatchString(nextTrimmed) {
-				hasErrorID = true
+				errorID = strings.ToLower(strings.TrimSpace(ptyBannerErrorIDRE.FindString(nextTrimmed)))
 			}
 			block.WriteByte('\n')
 			block.WriteString(nextTrimmed)
@@ -1085,8 +1200,18 @@ func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
 		}
 		blockText := block.String()
 		resetDur := parsePTYBannerResetDuration(blockText)
-		if resetDur <= 0 && !hasErrorID {
+		if resetDur <= 0 && errorID == "" {
 			continue
+		}
+		bannerKey := "txt:" + strings.ToLower(trimmed) + "|" + resetDur.String()
+		if errorID != "" {
+			bannerKey = "id:" + errorID
+		}
+		if s.seenBannerKeys != nil {
+			if _, seen := s.seenBannerKeys[bannerKey]; seen {
+				s.lastBannerEnd = windowBase + int64(blockEnd)
+				continue
+			}
 		}
 		lower := strings.ToLower(blockText)
 		class := agyErrClassRateLimit
@@ -1099,8 +1224,34 @@ func (s *screenTracker) scanQuotaBanner() (agyErrorInfo, string, bool) {
 			Family:  inferExhaustedFamilyFromLine(blockText),
 			ResetIn: resetDur,
 		}
+		if s.seenBannerKeys == nil {
+			s.seenBannerKeys = make(map[string]struct{})
+		} else if len(s.seenBannerKeys) >= 128 {
+			clear(s.seenBannerKeys)
+		}
+		s.seenBannerKeys[bannerKey] = struct{}{}
 		s.lastBannerEnd = windowBase + int64(blockEnd)
 		return info, trimmed, true
 	}
 	return agyErrorInfo{}, "", false
+}
+
+// seedVisibleBanners drains all currently rendered quota banners into
+// seenBannerKeys and advances lastBannerEnd so historical -c resume banners
+// cannot trigger later redraw matches.
+func (s *screenTracker) seedVisibleBanners() {
+	if s == nil {
+		return
+	}
+	for {
+		if _, _, ok := s.scanQuotaBanner(); !ok {
+			break
+		}
+	}
+	s.mu.Lock()
+	end := s.base + int64(len(s.tail))
+	if end > s.lastBannerEnd {
+		s.lastBannerEnd = end
+	}
+	s.mu.Unlock()
 }

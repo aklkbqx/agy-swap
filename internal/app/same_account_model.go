@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -107,9 +108,9 @@ func accountUsableSameAccountPools(acc Account, cfg AutoSwapConfig, failingFamil
 }
 
 func isSecondaryModelVariant(id string) bool {
-	lower := strings.ToLower(id)
+	words := modelWords(id)
 	for _, tok := range []string{"lite", "mini", "nano", "image", "tts"} {
-		if strings.Contains(lower, tok) {
+		if slices.Contains(words, tok) {
 			return true
 		}
 	}
@@ -117,13 +118,7 @@ func isSecondaryModelVariant(id string) bool {
 }
 
 func rankSameAccountModelIDs(ids []string) {
-	sort.SliceStable(ids, func(i, j int) bool {
-		secI, secJ := isSecondaryModelVariant(ids[i]), isSecondaryModelVariant(ids[j])
-		if secI != secJ {
-			return !secI
-		}
-		return ids[i] < ids[j]
-	})
+	rankModelIDsByPreference(ids)
 }
 
 func resolveModelPoolForAccount(acc Account, family string) string {
@@ -277,6 +272,18 @@ func (a *Application) refreshSameAccountModelCatalog(ctx context.Context, accoun
 	}
 }
 
+// sameAccountActiveModelAffected reports whether the failing family limits the
+// model the session is using. A limit on another family (for example a Claude
+// limit while the session runs Gemini) leaves the active model usable, so a
+// same-account model switch has nothing to offer.
+func sameAccountActiveModelAffected(acc Account, need autoSwapNeed, failingFamily string) bool {
+	active := strings.ToLower(strings.TrimSpace(need.ActiveModelFamily))
+	if active == "" || failingFamily == "" {
+		return true
+	}
+	return familiesOverlap(acc, failingFamily, active)
+}
+
 func (a *Application) peekBackupAccountSummary(settings AppSettings, accounts *Accounts, sessionEmail string, need autoSwapNeed, now time.Time) (bool, string) {
 	if accounts == nil {
 		return false, ""
@@ -350,7 +357,7 @@ func (a *Application) prepareSameAccountCrossPoolSummary(
 	}
 	effectiveAcc := overlayAccountSnapshot(acc, liveSnap)
 	failingFamily := strings.ToLower(strings.TrimSpace(firstString(need.Family, need.ActiveModelFamily)))
-	if failingFamily == "" {
+	if failingFamily == "" || !sameAccountActiveModelAffected(effectiveAcc, need, failingFamily) {
 		return sameAccountModelSummary{}, false
 	}
 
@@ -444,6 +451,9 @@ func (a *Application) sameAccountDryRunPossible(
 	}
 	effectiveAcc := overlayAccountSnapshot(acc, liveSnap)
 	failingFamily := strings.ToLower(strings.TrimSpace(firstString(need.Family, need.ActiveModelFamily)))
+	if !sameAccountActiveModelAffected(effectiveAcc, need, failingFamily) {
+		return false
+	}
 	if _, hasPool := collectSameAccountModelOptions(effectiveAcc, settings.AutoSwap, failingFamily, now); !hasPool {
 		return false
 	}

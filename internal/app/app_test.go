@@ -153,7 +153,7 @@ func TestTokenIdentityMatchesTargetAccount(t *testing.T) {
 }
 
 func TestNormalizedReleaseTag(t *testing.T) {
-	for input, want := range map[string]string{"3.0.2": "v3.0.2", "v2.2.0": "v2.2.0", " 2.2.0 ": "v2.2.0", "": ""} { //nolint:gocritic // the padded key tests trimming
+	for input, want := range map[string]string{"3.1.0": "v3.1.0", "v2.2.0": "v2.2.0", " 2.2.0 ": "v2.2.0", "": ""} { //nolint:gocritic // the padded key tests trimming
 		if got := normalizedReleaseTag(input); got != want {
 			t.Fatalf("%q normalized to %q, want %q", input, got, want)
 		}
@@ -690,7 +690,7 @@ func TestTUIOverlayKeepsFrameGeometry(t *testing.T) {
 func TestTUISuccessToastKeepsFrameGeometryAndExpires(t *testing.T) {
 	accounts := NewAccounts()
 	accounts.Set("user@example.com", quotaAccount("user@example.com", 0.85, 0.45, time.Now().Add(time.Hour)))
-	a := &Application{Version: "3.0.2", p: makePalette(false), color: false}
+	a := &Application{Version: "3.1.0", p: makePalette(false), color: false}
 	state := newTUIState(accounts, "user@example.com")
 	state.showToast("Switched to user@example.com", "success")
 
@@ -1309,7 +1309,7 @@ func TestExtendedSettingsAliasesAndEncryptedBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, errOut bytes.Buffer
-	a := &Application{Version: "3.0.2", In: strings.NewReader(""), Out: &out, Err: &errOut, paths: paths, store: store, vault: fakeAccountVault{}, p: makePalette(false)}
+	a := &Application{Version: "3.1.0", In: strings.NewReader(""), Out: &out, Err: &errOut, paths: paths, store: store, vault: fakeAccountVault{}, p: makePalette(false)}
 	if code := a.Run(context.Background(), []string{"config", "set", "policy.min_remaining_pct", "25"}); code != 0 {
 		t.Fatalf("config set code=%d err=%s", code, errOut.String())
 	}
@@ -1865,14 +1865,73 @@ func TestPaletteTrueColor(t *testing.T) {
 	}
 }
 
+func clearTrueColorEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"COLORTERM",
+		"TERM_PROGRAM",
+		"WT_SESSION",
+		"KONSOLE_VERSION",
+		"VTE_VERSION",
+		"HC_TERMINAL_ID",
+		"HC_TERMINAL_SOCKET",
+		"AGY_SWAP_TRUECOLOR",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
 func TestPaletteFallback(t *testing.T) {
+	clearTrueColorEnv(t)
 	t.Setenv("NO_COLOR", "")
-	t.Setenv("COLORTERM", "")
 	t.Setenv("TERM", "xterm-256color")
 
 	p := makePalette(true)
 	if want := "\x1b[38;5;208m"; p.Orange != want {
 		t.Errorf("Fallback Orange = %q, want %q", p.Orange, want)
+	}
+}
+
+func TestIsTrueColorSupportedMatrix(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{name: "colorterm truecolor", env: map[string]string{"TERM": "xterm-256color", "COLORTERM": "truecolor"}, want: true},
+		{name: "colorterm 24bit", env: map[string]string{"TERM": "xterm-256color", "COLORTERM": "24bit"}, want: true},
+		{name: "term xterm-direct", env: map[string]string{"TERM": "xterm-direct"}, want: true},
+		{name: "term tmux-direct", env: map[string]string{"TERM": "tmux-direct"}, want: true},
+		{name: "term wezterm", env: map[string]string{"TERM": "wezterm"}, want: true},
+		{name: "term foot", env: map[string]string{"TERM": "foot"}, want: true},
+		{name: "term_program iterm", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "iTerm.app"}, want: true},
+		{name: "term_program wezterm", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "WezTerm"}, want: true},
+		{name: "term_program ghostty", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "ghostty"}, want: true},
+		{name: "term_program vscode", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "vscode"}, want: true},
+		{name: "term_program warp", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "WarpTerminal"}, want: true},
+		{name: "wt_session", env: map[string]string{"TERM": "xterm-256color", "WT_SESSION": "1"}, want: true},
+		{name: "konsole", env: map[string]string{"TERM": "xterm-256color", "KONSOLE_VERSION": "230800"}, want: true},
+		{name: "vte modern", env: map[string]string{"TERM": "xterm-256color", "VTE_VERSION": "7400"}, want: true},
+		{name: "herdr id", env: map[string]string{"TERM": "xterm-256color", "HC_TERMINAL_ID": "abc"}, want: true},
+		{name: "override on", env: map[string]string{"TERM": "xterm-256color", "AGY_SWAP_TRUECOLOR": "1"}, want: true},
+		{name: "bare xterm-256color", env: map[string]string{"TERM": "xterm-256color"}, want: false},
+		{name: "apple terminal excluded", env: map[string]string{"TERM": "xterm-256color", "TERM_PROGRAM": "Apple_Terminal"}, want: false},
+		{name: "vte old", env: map[string]string{"TERM": "xterm-256color", "VTE_VERSION": "3200"}, want: false},
+		{name: "override off beats colorterm", env: map[string]string{"TERM": "xterm-256color", "COLORTERM": "truecolor", "AGY_SWAP_TRUECOLOR": "0"}, want: false},
+		{name: "no_color beats override", env: map[string]string{"TERM": "xterm-256color", "AGY_SWAP_TRUECOLOR": "1", "NO_COLOR": "1"}, want: false},
+		{name: "dumb term", env: map[string]string{"TERM": "dumb", "COLORTERM": "truecolor"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearTrueColorEnv(t)
+			t.Setenv("NO_COLOR", "")
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if got := isTrueColorSupported(); got != tc.want {
+				t.Fatalf("isTrueColorSupported() = %v, want %v (env=%v)", got, tc.want, tc.env)
+			}
+		})
 	}
 }
 
@@ -1914,13 +1973,13 @@ func TestAccountRowSelection(t *testing.T) {
 }
 
 func TestTUIDisplayVersionDev(t *testing.T) {
-	appDev := &Application{Version: "3.0.2", BuildID: "dev", p: makePalette(false)}
+	appDev := &Application{Version: "3.1.0", BuildID: "dev", p: makePalette(false)}
 	linesDev := appDev.tuiTopLines(newTUIState(NewAccounts(), ""), 80)
 	if !strings.Contains(strings.Join(linesDev, "\n"), "v"+appDev.Version+"-dev") {
 		t.Fatalf("TUI header missing dev tag: %q", linesDev)
 	}
 
-	appRel := &Application{Version: "3.0.2", BuildID: "release-v3.0.2", p: makePalette(false)}
+	appRel := &Application{Version: "3.1.0", BuildID: "release-v3.1.0", p: makePalette(false)}
 	linesRel := appRel.tuiTopLines(newTUIState(NewAccounts(), ""), 80)
 	if !strings.Contains(strings.Join(linesRel, "\n"), "v"+appRel.Version) || strings.Contains(strings.Join(linesRel, "\n"), "v"+appRel.Version+"-") {
 		t.Fatalf("TUI header should not have dev tag for release: %q", linesRel)

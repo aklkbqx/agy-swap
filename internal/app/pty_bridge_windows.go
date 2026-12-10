@@ -16,6 +16,8 @@ type stdinRelay struct{}
 
 func newSessionStdinRelay(_ io.Reader) *stdinRelay { return nil }
 
+func suppressStdinEcho(_ io.Reader) func() { return func() {} }
+
 func (r *stdinRelay) close() {}
 
 func (r *stdinRelay) waitParked(time.Duration) {}

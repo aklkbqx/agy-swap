@@ -97,12 +97,22 @@ func TestLedgerRowMetricsFitTheRow(t *testing.T) {
 func checkLedgerRowMetrics(t *testing.T, rowW, longest int) {
 	t.Helper()
 	m := tuiLedgerRowMetricsFor(rowW, longest)
-	total := 4 + m.nameW + 2 + m.tierW + 2 + m.poolCellW + 2 + m.poolCellW + 2 + m.resetW + 2 + m.stateW
+	afterName, afterTier := tuiLedgerColumnGaps(rowW)
+	total := 4 + m.nameW + len(afterName) + m.tierW + len(afterTier) + m.poolCellW + 2 + m.poolCellW + 2 + m.resetW + 2 + m.stateW
 	if m.showEmail {
 		total += 1 + m.emailW
 	}
 	if total != rowW {
 		t.Errorf("rowW %d: columns add up to %d", rowW, total)
+	}
+	a := &Application{p: makePalette(false)}
+	hdr := stripEscapes(a.tuiHorizonLedgerColumnHeaders("en", rowW, longest, false))
+	wantTierCol := 4 + m.nameW + len(afterName)
+	if m.showEmail {
+		wantTierCol += 1 + m.emailW
+	}
+	if got := strings.Index(hdr, "TIER"); got != wantTierCol {
+		t.Errorf("rowW %d longest %d: TIER header col = %d, want %d (%q)", rowW, longest, got, wantTierCol, hdr)
 	}
 	if m.resetW < 7 {
 		t.Errorf("rowW %d: reset column %d is too narrow for a duration", rowW, m.resetW)

@@ -62,7 +62,10 @@ func renderCompactPoolResetRow(p palette, shortName string, innerW int) string {
 	return " " + p.Gray + fitVisible(shortName, labelW, p) + p.Reset + " " + muted + note + p.Reset
 }
 
-func tuiHorizonCompactSummaryRow(p palette, lang string, _ Account, _ []poolView, _ time.Time) string {
+func tuiHorizonCompactSummaryRow(p palette, lang string, account Account, _ []poolView, _ time.Time) string {
+	if note := accountPositiveModelSummary(account); note != "" {
+		return " " + p.muted() + note + p.Reset
+	}
 	return " " + p.Green + tuiT(lang, "autoswap_armed") + p.Reset
 }
 

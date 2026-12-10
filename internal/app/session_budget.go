@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -78,11 +79,21 @@ type SessionStateRecord struct {
 	WaitReason string `json:"wait_reason,omitempty"`
 	// BlockedReason explains why auto-swap is paused while the child keeps
 	// running (State == "blocked", WaitReason holds the status).
-	BlockedReason string `json:"blocked_reason,omitempty"`
-	ResumeAt      string `json:"resume_at,omitempty"`
-	RSSMB         int64  `json:"rss_mb,omitempty"`
-	StartedAt     string `json:"started_at,omitempty"`
-	UpdatedAt     string `json:"updated_at"`
+	BlockedReason        string `json:"blocked_reason,omitempty"`
+	SupportsManualSwitch bool   `json:"supports_manual_switch,omitempty"`
+	ResumeAt             string `json:"resume_at,omitempty"`
+	RSSMB                int64  `json:"rss_mb,omitempty"`
+	PendingSwitchEmail   string `json:"pending_switch_email,omitempty"`
+	PendingSwitchAlias   string `json:"pending_switch_alias,omitempty"`
+	PendingSwitchAt      string `json:"pending_switch_at,omitempty"`
+	LastSwitchedEmail    string `json:"last_switched_email,omitempty"`
+	LastSwitchedAt       string `json:"last_switched_at,omitempty"`
+	StartedAt            string `json:"started_at,omitempty"`
+	UpdatedAt            string `json:"updated_at"`
+	PaneID               string `json:"pane_id,omitempty"`
+	ConversationID       string `json:"conversation_id,omitempty"`
+	TurnState            string `json:"turn_state,omitempty"`
+	HasSubagents         bool   `json:"has_subagents,omitempty"`
 }
 
 var (
@@ -191,14 +202,148 @@ func formatLocalSessionBudgetWarning(b LocalSessionBudget, color bool) string {
 	return out.String()
 }
 
-func (a *Application) warnLocalSessionBudget() {
+const (
+	budgetAdmissionExitCode = 75
+	defaultHardBlockSwapMB  = int64(4096)
+)
+
+// SessionAdmissionDecision describes whether a new local session launch should
+// proceed, warn, or be hard-blocked under host session/memory pressure.
+type SessionAdmissionDecision struct {
+	Allowed      bool               `json:"allowed"`
+	HardBlocked  bool               `json:"hard_blocked"`
+	Mode         string             `json:"mode"`
+	Budget       LocalSessionBudget `json:"budget"`
+	BlockReasons []string           `json:"block_reasons,omitempty"`
+}
+
+func parseBudgetEnforceMode() string {
 	if strings.TrimSpace(os.Getenv("AGY_SWAP_SESSION_GUARD")) == "0" {
-		return
+		return "off"
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGY_SWAP_BUDGET_ENFORCE"))) {
+	case "off", "0", "false", "disabled":
+		return "off"
+	case "warn", "soft":
+		return "warn"
+	case "hard", "strict":
+		return "hard"
+	default:
+		return "auto"
+	}
+}
+
+func evaluateLocalSessionAdmission(b LocalSessionBudget, mode string, force bool, realAgy bool) SessionAdmissionDecision {
+	dec := SessionAdmissionDecision{
+		Allowed: true,
+		Mode:    mode,
+		Budget:  b,
+	}
+	if mode == "off" || !b.Supported {
+		return dec
+	}
+	if force || mode == "warn" {
+		return dec
+	}
+
+	var blockReasons []string
+	switch mode {
+	case "hard":
+		if b.MaxLocalSessions > 0 && b.TotalSessions >= b.MaxLocalSessions {
+			blockReasons = append(blockReasons, fmt.Sprintf("sessions=%d>=%d", b.TotalSessions, b.MaxLocalSessions))
+		}
+		if b.VMPressureLevel >= vmPressureWarn {
+			blockReasons = append(blockReasons, fmt.Sprintf("vm_pressure=%d", b.VMPressureLevel))
+		}
+		if b.MaxCompressorMB > 0 && b.CompressorMB >= b.MaxCompressorMB {
+			blockReasons = append(blockReasons, fmt.Sprintf("compressor=%dMB>=%dMB", b.CompressorMB, b.MaxCompressorMB))
+		}
+	case "auto":
+		if !realAgy {
+			return dec
+		}
+		if b.VMPressureLevel >= vmPressureCritical {
+			blockReasons = append(blockReasons, fmt.Sprintf("vm_pressure=%d (critical)", b.VMPressureLevel))
+		} else if b.MaxLocalSessions > 0 && b.TotalSessions >= b.MaxLocalSessions {
+			if b.VMPressureLevel >= vmPressureWarn {
+				blockReasons = append(blockReasons, fmt.Sprintf("sessions=%d>=%d with vm_pressure=%d", b.TotalSessions, b.MaxLocalSessions, b.VMPressureLevel))
+			}
+			if b.MaxCompressorMB > 0 && b.CompressorMB >= b.MaxCompressorMB {
+				blockReasons = append(blockReasons, fmt.Sprintf("sessions=%d>=%d with compressor=%dMB>=%dMB", b.TotalSessions, b.MaxLocalSessions, b.CompressorMB, b.MaxCompressorMB))
+			}
+			if b.SwapUsedMB >= defaultHardBlockSwapMB {
+				blockReasons = append(blockReasons, fmt.Sprintf("sessions=%d>=%d with swap=%dMB>=%dMB", b.TotalSessions, b.MaxLocalSessions, b.SwapUsedMB, defaultHardBlockSwapMB))
+			}
+		}
+	}
+
+	if len(blockReasons) > 0 {
+		dec.Allowed = false
+		dec.HardBlocked = true
+		dec.BlockReasons = blockReasons
+	}
+	return dec
+}
+
+func formatLocalSessionBudgetBlock(dec SessionAdmissionDecision, color bool) string {
+	if !dec.HardBlocked {
+		return ""
+	}
+	b := dec.Budget
+	p := makePalette(color)
+	rail := operatorRailGlyph(color)
+	var out strings.Builder
+	fmt.Fprintf(&out,
+		"%s%s%s %s[local-budget BLOCKED]%s %d local AI sessions (%d agy + %d claude; limit %d), compressor %d MB, swap %d MB, vm_pressure %d.\n",
+		p.Red, rail, p.Reset,
+		p.Bold+p.Red, p.Reset,
+		b.TotalSessions, b.AgySessions, b.ClaudeSessions, b.MaxLocalSessions,
+		b.CompressorMB, b.SwapUsedMB, b.VMPressureLevel,
+	)
+	if len(dec.BlockReasons) > 0 {
+		fmt.Fprintf(&out,
+			"%s%s%s %sReasons:%s %s\n",
+			p.Gray, rail, p.Reset,
+			p.Gray, p.Reset,
+			strings.Join(dec.BlockReasons, "; "),
+		)
+	}
+	fmt.Fprintf(&out,
+		"%s%s%s %sPark idle:%s agy-swap watchdog --once\n",
+		p.Gray, rail, p.Reset,
+		p.Gray, p.Reset,
+	)
+	fmt.Fprintf(&out,
+		"%s%s%s %sOffload:%s %s\n",
+		p.Gray, rail, p.Reset,
+		p.Gray, p.Reset,
+		overflowHintText(),
+	)
+	fmt.Fprintf(&out,
+		"%s%s%s %sOverride:%s pass --force or set AGY_SWAP_BUDGET_ENFORCE=warn\n",
+		p.Gray, rail, p.Reset,
+		p.Gray, p.Reset,
+	)
+	return out.String()
+}
+
+func (a *Application) checkLocalSessionAdmission(s *runNowSession) (SessionAdmissionDecision, bool) {
+	mode := parseBudgetEnforceMode()
+	if mode == "off" {
+		return SessionAdmissionDecision{Allowed: true, Mode: mode}, true
 	}
 	b := probeLocalSessionBudgetFunc(parseMaxLocalSessionsEnv(), defaultMaxCompressorMB)
+	force := s != nil && s.opts.Force
+	realAgy := s != nil && isRealAgyBinary(s.execPath)
+	dec := evaluateLocalSessionAdmission(b, mode, force, realAgy)
+	if dec.HardBlocked {
+		fmt.Fprint(a.Err, formatLocalSessionBudgetBlock(dec, a.color))
+		return dec, false
+	}
 	if msg := formatLocalSessionBudgetWarning(b, a.color); msg != "" {
 		fmt.Fprint(a.Err, msg)
 	}
+	return dec, true
 }
 
 type localPSRow struct {
@@ -507,9 +652,36 @@ func parseSessionStatePID(name string) (int, bool) {
 	return pid, true
 }
 
+var (
+	sessionStateLocksMu sync.Mutex
+	sessionStateLocks   = make(map[string]*sync.Mutex)
+)
+
+func sessionStateLockFor(paths Paths, pid int) *sync.Mutex {
+	key := paths.SessionsDirPath() + ":" + strconv.Itoa(pid)
+	sessionStateLocksMu.Lock()
+	defer sessionStateLocksMu.Unlock()
+	mu := sessionStateLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		sessionStateLocks[key] = mu
+	}
+	return mu
+}
+
 // WriteSessionStateFile atomically writes a non-secret supervisor state file to
 // paths.SessionsDir/<pid>.json (0600).
 func WriteSessionStateFile(paths Paths, state SessionStateRecord) error {
+	if state.PID <= 0 {
+		return errors.New("session state PID must be positive")
+	}
+	mu := sessionStateLockFor(paths, state.PID)
+	mu.Lock()
+	defer mu.Unlock()
+	return writeSessionStateFileLocked(paths, state)
+}
+
+func writeSessionStateFileLocked(paths Paths, state SessionStateRecord) error {
 	dir := paths.SessionsDirPath()
 	if dir == "" {
 		return errors.New("sessions directory path is empty")
@@ -524,6 +696,31 @@ func WriteSessionStateFile(paths Paths, state SessionStateRecord) error {
 		state.UpdatedAt = isoTime(time.Now().UTC())
 	}
 	return atomicWriteJSON(filepath.Join(dir, strconv.Itoa(state.PID)+".json"), state)
+}
+
+// UpdateSessionStateFields atomically mutates non-secret session state fields
+// for pid while preserving existing metadata such as pending or switched badges.
+func UpdateSessionStateFields(paths Paths, pid int, mutate func(*SessionStateRecord)) error {
+	if pid <= 0 || mutate == nil {
+		return nil
+	}
+	mu := sessionStateLockFor(paths, pid)
+	mu.Lock()
+	defer mu.Unlock()
+	rec, ok := readSessionStateRecordForPID(paths, pid)
+	if !ok {
+		rec = SessionStateRecord{
+			PID:   pid,
+			State: "active",
+		}
+	}
+	mutate(&rec)
+	rec.PID = pid
+	if strings.TrimSpace(rec.State) == "" {
+		rec.State = "active"
+	}
+	rec.UpdatedAt = isoTime(time.Now().UTC())
+	return writeSessionStateFileLocked(paths, rec)
 }
 
 // RemoveSessionStateFile removes paths.SessionsDir/<pid>.json if present.

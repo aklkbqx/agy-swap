@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,7 +97,7 @@ func TestPublishSessionBlockedStateWritesAndClearsRecord(t *testing.T) {
 
 func TestStatuslineShowsSupervisorBlockedState(t *testing.T) {
 	a, _, _ := newPhaseTestApp(t)
-	pid := 6161
+	pid := os.Getpid()
 	if err := WriteSessionStateFile(a.paths, SessionStateRecord{
 		PID:           pid,
 		Account:       "a@example.invalid",

@@ -211,7 +211,11 @@ func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family s
 		return 0, false
 	}
 	if snap, ok := q.fetchSnapshot(ctx, email); ok {
-		if pct, known := accountFamilyRemainingPct(Account{"email": email, "quota_snapshot": snap}, family); known {
+		nowFn := q.now
+		if nowFn == nil {
+			nowFn = autoSwapNow
+		}
+		if pct, known := snapshotFamilyRemainingPctAt(Account{"email": email, "quota_snapshot": snap}, family, nowFn()); known {
 			return pct, true
 		}
 	}
@@ -255,14 +259,20 @@ type proactiveCompactor struct {
 	now                   func() time.Time
 	verifyBackoffFn       func() time.Duration
 
-	mu                     sync.Mutex
-	currentAttempt         int
-	attempted              map[string]bool
-	swarmDrained           map[string]bool
-	preemptions            map[string]int
-	lastAttemptAt          map[string]time.Time
-	turnsSinceAttempt      map[string]int
-	verifyBackoff          map[string]time.Time
+	mu                sync.Mutex
+	currentAttempt    int
+	attempted         map[string]bool
+	swarmDrained      map[string]bool
+	preemptions       map[string]int
+	lastAttemptAt     map[string]time.Time
+	turnsSinceAttempt map[string]int
+	verifyBackoff     map[string]time.Time
+	// compactDeferred marks an attempt that skipped /compact only to ask
+	// about a same-account model switch first.
+	compactDeferred map[string]bool
+	// compactBeforeSwap marks an account whose user chose to swap at that
+	// prompt: the next attempt compacts without asking again.
+	compactBeforeSwap      map[string]bool
 	injectingCompact       bool
 	manualCompactInFlight  bool
 	manualCompactStartedAt time.Time
@@ -336,7 +346,7 @@ func (r *cachedStoreQuotaReader) familyRemainingPct(email, family string) (float
 	if !ok {
 		return 0, false
 	}
-	return accountFamilyRemainingPct(acc, family)
+	return snapshotFamilyRemainingPctAt(acc, family, autoSwapNow())
 }
 
 func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompactor {
@@ -473,7 +483,7 @@ func (a *Application) storedFamilyRemainingPct(email, family string) (float64, b
 	if !ok {
 		return 0, false
 	}
-	return accountFamilyRemainingPct(acc, family)
+	return snapshotFamilyRemainingPctAt(acc, family, autoSwapNow())
 }
 
 func (p *proactiveCompactor) currentQuotaPct(ctx context.Context, email, family string) (float64, bool) {
@@ -566,7 +576,7 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 		return compactPlan{}, false
 	}
 	need := autoSwapNeed{Family: family, ActiveModelFamily: family, Model: label, Class: string(agyErrClassProactive)}
-	sameAccountReady := p.sameAccountPossible != nil && p.sameAccountPossible(ctx, email, need)
+	sameAccountReady := !p.compactBeforeSwapArmed(email) && p.sameAccountPossible != nil && p.sameAccountPossible(ctx, email, need)
 	convID := p.convID(sess)
 	if convID == "" && !(sameAccountReady && ((p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)) || pct <= 0)) {
 		return compactPlan{}, false
@@ -587,8 +597,7 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 			return compactPlan{}, false
 		}
 	}
-	hasActiveSwarmWork := snap.ActiveWorkers > 0 || snap.ActiveSubagents > 0
-	swarmInFlight := hasActiveSwarmWork || snap.PausedWorkers > 0
+	swarmInFlight := hasSwarmDrainWork(snap)
 	switchOutReached := p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)
 	skipCompact := false
 	switch {
@@ -677,7 +686,9 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 			return compactOutcomeBackoff
 		}
 		info := agyErrorInfo{Class: agyErrClassProactive, Action: agyErrorActions[agyErrClassProactive], Family: plan.family, ActiveModelFamily: plan.family}
+		p.setCompactDeferred(plan.email, plan.sameAccountPrompt && !plan.origSkipCompact)
 		if !sess.requestSwap(info, plan.label, plan.family) {
+			p.setCompactDeferred(plan.email, false)
 			p.setVerifyBackoff(plan.email, p.nowUTC())
 			return compactOutcomeBackoff
 		}
@@ -687,7 +698,7 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 	// Stage 1 & Stage 2: when swarm workers or subagents are active or paused,
 	// send a drain prompt and await quiescence (up to SwarmDrainDeadline) once
 	// per (email, attemptIdx) before injecting /compact in Stage 3.
-	if (plan.swarmSnap.ActiveWorkers > 0 || plan.swarmSnap.ActiveSubagents > 0 || plan.swarmSnap.PausedWorkers > 0) &&
+	if hasSwarmDrainWork(plan.swarmSnap) &&
 		!p.wasSwarmDrainedFor(plan.email, plan.attemptIdx) {
 		if outcome, ok := p.runSwarmDrainStages(ctx, stop, sess, plan); !ok {
 			return outcome
@@ -697,6 +708,7 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 	if p.isManualCompactBlocking(plan.convID, p.nowUTC()) {
 		return compactOutcomePreempted
 	}
+	p.setCompactDeferred(plan.email, false)
 	baseline := 0
 	if cps, err := p.checkpoints(plan.convID); err == nil {
 		baseline = len(cps)
@@ -789,8 +801,11 @@ func (p *proactiveCompactor) runSwarmDrainStages(ctx context.Context, stop <-cha
 			p.recordPreemptionFor(plan.email, plan.attemptIdx)
 			return compactOutcomePreempted, false
 		}
-		// Non-preemption error on drain prompt: proceed directly to Stage 3 /compact.
-		return compactOutcomeSubmitted, true
+		// Echo/write failure on the drain prompt must not silently fall through
+		// to Stage 3 /compact + swap without draining; record and back off.
+		p.emitSwarmDrain(plan.email, "inject_failed", plan.swarmSnap)
+		p.setVerifyBackoff(plan.email, p.nowUTC())
+		return compactOutcomeBackoff, false
 	}
 	p.markSwarmDrainedFor(plan.email, plan.attemptIdx)
 	p.emitSwarmDrain(plan.email, "drain_prompt", plan.swarmSnap)
@@ -1354,14 +1369,81 @@ func (p *proactiveCompactor) setScreen(s *screenTracker) {
 	p.screen = s
 }
 
-func (p *proactiveCompactor) lastScreenResetIn() time.Duration {
-	if p == nil {
-		return 0
+func (p *proactiveCompactor) setCompactDeferred(email string, deferred bool) {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return
 	}
 	p.mu.Lock()
-	s := p.screen
-	p.mu.Unlock()
-	return s.lastResetIn()
+	defer p.mu.Unlock()
+	if !deferred {
+		delete(p.compactDeferred, email)
+		return
+	}
+	if p.compactDeferred == nil {
+		p.compactDeferred = map[string]bool{}
+	}
+	p.compactDeferred[email] = true
+}
+
+// takeCompactDeferred reports, once, whether the last swap request for email
+// skipped a /compact that would otherwise have run.
+func (p *proactiveCompactor) takeCompactDeferred(email string) bool {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	deferred := p.compactDeferred[email]
+	delete(p.compactDeferred, email)
+	return deferred
+}
+
+// armCompactBeforeSwap lets the next attempt on email run /compact and then
+// swap without the same-account prompt, which the user already answered.
+func (p *proactiveCompactor) armCompactBeforeSwap(email string) {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.compactBeforeSwap == nil {
+		p.compactBeforeSwap = map[string]bool{}
+	}
+	p.compactBeforeSwap[email] = true
+	key := compactAttemptKey(email, p.currentAttempt)
+	delete(p.attempted, key)
+	delete(p.attempted, email)
+	delete(p.preemptions, key)
+	delete(p.lastAttemptAt, email)
+	delete(p.turnsSinceAttempt, email)
+	delete(p.verifyBackoff, email)
+}
+
+func (p *proactiveCompactor) compactBeforeSwapArmed(email string) bool {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.compactBeforeSwap[email]
+}
+
+// takeCompactBeforeSwap reports, once, whether email was armed by
+// armCompactBeforeSwap.
+func (p *proactiveCompactor) takeCompactBeforeSwap(email string) bool {
+	email = normalizeEmail(email)
+	if p == nil || email == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	armed := p.compactBeforeSwap[email]
+	delete(p.compactBeforeSwap, email)
+	return armed
 }
 
 // takeCheckpoint hands over the checkpoint the last compact on email

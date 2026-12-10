@@ -26,17 +26,19 @@ type runNowSession struct {
 	ui             *autoSwapTransitionUI
 	// compactor runs the proactive pre-compact on PTY sessions; nil when the
 	// session runs on the shared terminal.
-	compactor           *proactiveCompactor
-	swarmTracker        *swarmWorkerQuotaTracker
-	modeState           handoffModeState
-	chain               *HandoffChain
-	sawHealthyMCPTokens bool
-	nextCrossAccount    bool
-	lastSwapEpoch       int64
-	waitStdinParked     func()
-	activeModelOverride string
-	sessionStateOwned   bool
-	sessionStartedAt    string
+	compactor             *proactiveCompactor
+	swarmTracker          *swarmWorkerQuotaTracker
+	modeState             handoffModeState
+	chain                 *HandoffChain
+	sawHealthyMCPTokens   bool
+	nextCrossAccount      bool
+	lastSwapEpoch         int64
+	waitStdinParked       func()
+	activeModelOverride   string
+	sessionStateOwned     bool
+	sessionStartedAt      string
+	lastManualSwitchEmail string
+	lastManualSwitchAt    time.Time
 }
 
 // runRecovery is what the next launch needs after a recovery.
@@ -181,6 +183,26 @@ func (a *Application) resolveLaunchSessionEmail(ctx context.Context, s *runNowSe
 	return sessionEmail
 }
 
+func (a *Application) reconcileBootGateTargetDrift(s *runNowSession, currentArgs []string, bootHintEmail, sessionEmail string, now time.Time) ([]string, string) {
+	if bootHintEmail == "" || sessionEmail == "" || strings.EqualFold(bootHintEmail, sessionEmail) {
+		return currentArgs, ""
+	}
+	if modelVal := extractModelFlagValue(currentArgs); modelVal != "" && a != nil && a.store != nil {
+		if accs, err := a.store.Load(false); err == nil && accs != nil {
+			if targetAcc, ok := accs.Get(sessionEmail); ok && targetAcc != nil && modelCatalogFresh(targetAcc, now) {
+				match := accountModelMatch(targetAcc, modelVal)
+				if match == modelMatchDisabled || match == modelMatchAbsent {
+					currentArgs = stripModelFlag(currentArgs)
+					if s != nil {
+						s.activeModelOverride = ""
+					}
+				}
+			}
+		}
+	}
+	return currentArgs, bootHintEmail
+}
+
 func (a *Application) finishChildAttemptCleanup(sessionEmail, sessionLogPath string, createdSessionLog bool, launchTime time.Time) {
 	if sessionEmail != "" && sessionLogPath != "" {
 		if seenConvID := extractConversationIDFromLog(sessionLogPath); seenConvID != "" {
@@ -278,6 +300,13 @@ func (a *Application) acquireSessionBootGate(ctx context.Context, s *runNowSessi
 	return lease, nil
 }
 
+func shouldHijackBlockedExit(ctx context.Context, autoSwapActive bool, child runChildOutcome) bool {
+	if !autoSwapActive || child.Trigger != "" || ctx == nil || ctx.Err() != nil || child.WaitErr == nil {
+		return false
+	}
+	return oneOf(child.BlockedStatus, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded", "no_candidate", "all_exhausted_wait", "model_mismatch")
+}
+
 // superviseRunNow launches the target and, under auto-swap, recovers each time
 // the supervisor stops it on an error, until a session ends on its own or
 // recovery gives up.
@@ -299,20 +328,42 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 		}
 	}
 	var relay *stdinRelay
-	if a.shouldEnableSessionPTY(ctx, s) {
+	shouldPTY, ptyReason := a.evaluateSessionPTY(ctx, s)
+	if shouldPTY {
 		if relay = newSessionStdinRelay(a.In); relay != nil {
 			defer relay.close()
 			s.waitStdinParked = func() { relay.waitParked(250 * time.Millisecond) }
 			s.compactor = a.newProactiveCompactor(s)
 		}
 	}
-	if s.autoSwapActive {
+	if s.autoSwapActive || s.isAgyTarget {
+		ptyOutcome := "no_pty"
+		if relay != nil {
+			ptyOutcome = "pty"
+		}
+		a.logClickDebug(os.Getpid(), "supervisor", "pty_decision", ptyOutcome, ptyReason, map[string]any{
+			"stage":               "session_init",
+			"should_enable_pty":   shouldPTY,
+			"on_pty":              relay != nil,
+			"relay_ok":            relay != nil,
+			"watch_quota":         s.autoSwapActive,
+			"watch_manual_switch": s.autoSwapActive || s.isAgyTarget,
+			"term_program":        strings.TrimSpace(os.Getenv("TERM_PROGRAM")),
+			"term":                strings.TrimSpace(os.Getenv("TERM")),
+		})
+	}
+	if s.autoSwapActive || s.isAgyTarget {
 		s.sessionStateOwned = true
 		s.sessionStartedAt = isoTime(autoSwapNow())
 		_, _ = PruneDeadSessionStateFiles(a.paths)
 		defer func() {
 			_ = RemoveSessionStateFile(a.paths, os.Getpid())
 		}()
+	}
+	var paneTracker *paneCheckpointTracker
+	if s.isAgyTarget {
+		paneTracker = a.newPaneCheckpointTracker(s.cwd, s.sessionStateOwned)
+		defer paneTracker.Close()
 	}
 	var history recoveryHistory
 	var pendingFallback pendingResumeFallback
@@ -347,19 +398,32 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 		}
 		launchTime := autoSwapNow()
 		sessionEmail := a.resolveLaunchSessionEmail(ctx, s, currentArgs, launchTime)
+		bootGateDriftFrom := ""
+		if attempt > 0 {
+			currentArgs, bootGateDriftFrom = a.reconcileBootGateTargetDrift(s, currentArgs, bootHintEmail, sessionEmail, launchTime)
+		}
 		if s.sessionStateOwned {
 			chainID := ""
 			if s.chain != nil {
 				chainID = s.chain.ChainID
 			}
-			_ = WriteSessionStateFile(a.paths, SessionStateRecord{
-				PID:       os.Getpid(),
-				Account:   sessionEmail,
-				State:     "active",
-				CWD:       s.cwd,
-				ChainID:   chainID,
-				SwapCount: attempt,
-				StartedAt: s.sessionStartedAt,
+			_ = UpdateSessionStateFields(a.paths, os.Getpid(), func(rec *SessionStateRecord) {
+				rec.Account = sessionEmail
+				rec.State = "active"
+				rec.CWD = s.cwd
+				rec.ChainID = chainID
+				rec.SwapCount = attempt
+				rec.WaitReason = ""
+				rec.BlockedReason = ""
+				rec.ResumeAt = ""
+				rec.SupportsManualSwitch = true
+				if rec.StartedAt == "" {
+					rec.StartedAt = s.sessionStartedAt
+				}
+				if s.lastManualSwitchEmail != "" && !s.lastManualSwitchAt.IsZero() && launchTime.Sub(s.lastManualSwitchAt) <= 10*time.Second {
+					rec.LastSwitchedEmail = s.lastManualSwitchEmail
+					rec.LastSwitchedAt = isoTime(s.lastManualSwitchAt.UTC())
+				}
 			})
 		}
 		childArgs, sessionLogPath, createdSessionLog := a.prepareSessionLog(s, currentArgs, attempt, launchTime)
@@ -369,14 +433,21 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 		}
 		fallbackArmed := pendingFallback.armedFor(sessionEmail)
 		launchConvID := extractConversationArg(currentArgs)
+		if paneTracker != nil {
+			paneTracker.RecordLaunch(sessionEmail, s.cwd, launchConvID, firstString(s.activeModelOverride, extractModelFlagValue(childArgs)), hasInitialPromptArg(childArgs))
+		}
 		hasSwarm := s.modeState.hasSlashMode("/swarm") || (launchConvID != "" && hasSwarmOrSubagents(a.paths.Home, launchConvID))
-		a.traceJournal("session", "launched", sessionEmail, "", s.handoffMode, attempt, 0, map[string]any{
+		launchMeta := map[string]any{
 			"target":       s.command,
 			"has_swarm":    hasSwarm,
 			"pty":          relay != nil,
 			"resume_armed": fallbackArmed,
 			"boot_seq":     bootLease.BootSeq(),
-		})
+		}
+		if bootGateDriftFrom != "" {
+			launchMeta["boot_gate_drift_from"] = bootGateDriftFrom
+		}
+		a.traceJournal("session", "launched", sessionEmail, "", s.handoffMode, attempt, 0, launchMeta)
 		child := a.runManagedChildSession(ctx, managedLaunch{
 			ExecPath: s.execPath, Args: childArgs, WatchQuota: s.autoSwapActive,
 			LaunchTime: launchTime, SessionEmail: sessionEmail, SessionLogPath: sessionLogPath,
@@ -387,7 +458,14 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 		}, managedRunOpts{
 			ResumeFallbackArmed: fallbackArmed,
 			HasSwarm:            hasSwarm,
+			WatchManualSwitch:   s.autoSwapActive || s.isAgyTarget,
 			SwarmTracker:        s.swarmTracker,
+			IsBusyForManualSwitch: func() bool {
+				if launchConvID == "" || s.compactor == nil {
+					return false
+				}
+				return hasSwarmDrainWork(s.compactor.swarmActivityFor(launchConvID))
+			},
 			OnBlockedChange: func(status, reason string) {
 				a.publishSessionBlockedState(s, os.Getpid(), sessionEmail, attempt, status, reason)
 			},
@@ -396,9 +474,19 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 					bootLease.NotifyAuthReady()
 				}
 			},
+			OnChildStart: func(childPID int) {
+				if paneTracker != nil {
+					paneTracker.RecordChildPID(childPID)
+				}
+			},
 			OnCompletedTurn: func() {
 				if s.compactor != nil {
 					s.compactor.RecordCompletedTurn(sessionEmail)
+				}
+			},
+			OnTurnStateChange: func(convID, turnState, detail, model string) {
+				if paneTracker != nil {
+					paneTracker.RecordTurnState(convID, turnState, detail, model)
 				}
 			},
 		})
@@ -439,14 +527,13 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 				continue
 			}
 		}
-		if s.autoSwapActive && child.Trigger == "" && ctx.Err() == nil &&
-			oneOf(child.BlockedStatus, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded", "no_candidate", "all_exhausted_wait", "model_mismatch") {
+		if shouldHijackBlockedExit(ctx, s.autoSwapActive, child) {
 			child.Trigger = string(agyErrClassQuota)
 			child.Class = agyErrClassQuota
 			child.Family = firstNonEmpty(child.Family, child.ActiveModelFamily, s.opts.Family)
 			child.Label = firstString(child.Label, child.ActiveModelLabel)
 		}
-		if !s.autoSwapActive || child.Trigger == "" || ctx.Err() != nil {
+		if (!s.autoSwapActive && child.Class != agyErrClassManualSwitch) || child.Trigger == "" || ctx.Err() != nil {
 			if s.autoSwapActive && child.Trigger == "" && ctx.Err() == nil && child.BlockedStatus != "" {
 				s.ui.Skipped(child.BlockedStatus, child.BlockedReason)
 			}
@@ -457,7 +544,11 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 				"cancelled":       ctx.Err() != nil,
 			})
 			a.reconcileActiveSession(context.Background())
-			return a.finishRunExit(ctx, s.command, s.opts, child.WaitErr)
+			exitCode := a.finishRunExit(ctx, s.command, s.opts, child.WaitErr)
+			if paneTracker != nil && exitCode == 0 && ctx.Err() == nil && child.WaitErr == nil {
+				paneTracker.MarkCleanExit()
+			}
+			return exitCode
 		}
 		pendingFallback.clear()
 		next, code, relaunch := a.recoverRunNowWithContext(ctx, s, child, history, authMismatches, sessionEmail, sessionLogPath, currentArgs, attempt, launchTime, lastWasOneShotFallback)
@@ -581,11 +672,25 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 		"trigger":             child.Trigger,
 		"family":              child.Family,
 		"active_model_family": child.ActiveModelFamily,
-		"model":               firstString(child.Label, child.Model),
+		"model":               firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel),
 		"completed_turns":     child.CompletedTurns,
 		"blocked_status":      child.BlockedStatus,
 	})
-	convID := sessionConversationID(sessionLogPath, currentArgs, a.paths.Home, s.cwd)
+	var convID string
+	var skipHandoff bool
+	if class == agyErrClassManualSwitch {
+		convID = sessionOwnConversationID(sessionLogPath, currentArgs, a.paths.Home)
+		skipHandoff = strings.TrimSpace(convID) == "" && child.CompletedTurns == 0
+		a.logClickDebug(os.Getpid(), "supervisor", "manual_relaunch", "ok", "", map[string]any{
+			"session_email":   sessionEmail,
+			"target_email":    child.ManualTargetEmail,
+			"own_conv_id":     convID,
+			"skip_handoff":    skipHandoff,
+			"completed_turns": child.CompletedTurns,
+		})
+	} else {
+		convID = sessionConversationID(sessionLogPath, currentArgs, a.paths.Home, s.cwd)
+	}
 	seedCheckpoint, isProactive := "", false
 	if step != recoveryHalt {
 		convID, seedCheckpoint, isProactive = a.consumeProactiveCheckpoint(s, class, sessionEmail, convID)
@@ -625,11 +730,11 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 	need := autoSwapNeed{
 		Family:            targetFamily,
 		ActiveModelFamily: activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride),
-		Model:             firstString(child.Label, child.Model),
+		Model:             firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel),
 		Class:             string(class),
 		LockedFamily:      strings.TrimSpace(s.opts.Family) != "",
 	}
-	if attempt > 0 && step == recoverySwitch && class != agyErrClassProactive {
+	if attempt > 0 && step == recoverySwitch && class != agyErrClassProactive && class != agyErrClassManualSwitch {
 		if !a.activeSessionMovedOffForProfile(ctx, s.settings, sessionEmail, s.opts.Profile, need) {
 			if a.recordZeroProgressSwapForAccount(sessionEmail, child.CompletedTurns, autoSwapNow().Sub(launchTime), lastWasOneShotFallback) {
 				st := a.loadAutoSwapState()
@@ -639,7 +744,10 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 		}
 	}
 
-	briefCh := a.startRecoveryHandoffBrief(s, accounts, step, convID, sessionEmail, seedCheckpoint)
+	var briefCh <-chan handoffBriefMsg
+	if !skipHandoff {
+		briefCh = a.startRecoveryHandoffBrief(s, accounts, step, convID, sessionEmail, seedCheckpoint)
+	}
 	if step == recoveryRetry {
 		// Upstream errors usually clear within seconds; give them that
 		// before the same account starts the next request.
@@ -652,35 +760,15 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 	targetEmail, adopted, fallbackSwap, swapPaced := sessionEmail, false, false, false
 	sameAccountModel := ""
 	if step == recoverySwitch {
-		outcome, ok := a.executeRecoverySwitch(ctx, s, child, sessionEmail, targetFamily, briefCh)
-		if !ok {
-			if ctx.Err() != nil {
-				return stop()
-			}
-			if class == agyErrClassProactive && !oneOf(outcome.Status, "circuit_open", "manual_switch_pause", "same_account_stopped") &&
-				sessionEmail != "" && strings.TrimSpace(convID) != "" && a.canResumeProactiveAccount(ctx, sessionEmail) {
-				fmt.Fprintf(a.Err, "agy-swap: no backup ready after compact (%s); resuming %s...\n", firstString(outcome.Reason, outcome.Status), sessionEmail)
-				step = recoveryRetry
-				targetEmail = sessionEmail
-			} else {
-				a.reportSkippedRecoveryOutcome(s, outcome, briefCh)
-				if outcome.Status == "same_account_stopped" {
-					if _, exit, _ := stop(); exit != 0 {
-						return runRecovery{}, exit, false
-					}
-					return runRecovery{}, 1, false
-				}
-				return stop()
-			}
-		} else {
-			targetEmail, adopted, fallbackSwap, swapPaced = outcome.TargetEmail, outcome.Adopted, outcome.Fallback, outcome.paced
-			if outcome.SameAccountModel {
-				sameAccountModel = outcome.TargetModel
-				targetFamily = firstString(outcome.TargetFamily, targetFamily)
-			} else {
-				s.lastSwapEpoch = a.resolveSharedSwapEpoch(autoSwapNow())
-			}
+		var res recoverySwitchResult
+		var next bool
+		res, next = a.resolveRecoverySwitchBranch(ctx, s, accounts, child, class, sessionEmail, targetFamily, convID, briefCh, stop)
+		if !next {
+			return res.rec, res.code, res.relaunch
 		}
+		step, targetEmail, targetFamily = res.step, res.targetEmail, res.targetFamily
+		adopted, fallbackSwap, swapPaced = res.adopted, res.fallbackSwap, res.swapPaced
+		sameAccountModel = res.sameAccountModel
 	}
 	if freshAccs, reloadErr := a.store.Load(false); reloadErr == nil && freshAccs != nil {
 		accounts = freshAccs
@@ -701,6 +789,7 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 		adopted:            adopted,
 		fallback:           fallbackSwap,
 		forceClean:         isProactive,
+		skipHandoff:        skipHandoff,
 		hasSeedCP:          strings.TrimSpace(seedCheckpoint) != "",
 		swapPaced:          swapPaced,
 		swapStart:          swapStart,
@@ -737,19 +826,126 @@ func (a *Application) canResumeProactiveAccount(ctx context.Context, email strin
 	return true
 }
 
-func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSession, child runChildOutcome, sessionEmail, targetFamily string, _ <-chan handoffBriefMsg) (autoSwapOutcome, bool) {
-	if child.Class == agyErrClassQuota || child.Class == agyErrClassRateLimit {
-		a.applyRecovery429Cooldown(s, child, sessionEmail)
+type recoverySwitchResult struct {
+	step             recoveryStep
+	targetEmail      string
+	targetFamily     string
+	sameAccountModel string
+	adopted          bool
+	fallbackSwap     bool
+	swapPaced        bool
+	rec              runRecovery
+	code             int
+	relaunch         bool
+}
+
+func (a *Application) resolveRecoverySwitchBranch(
+	ctx context.Context,
+	s *runNowSession,
+	accounts *Accounts,
+	child runChildOutcome,
+	class agyErrorClass,
+	sessionEmail, targetFamily, convID string,
+	briefCh <-chan handoffBriefMsg,
+	stop func() (runRecovery, int, bool),
+) (recoverySwitchResult, bool) {
+	if class == agyErrClassManualSwitch {
+		outcome, ok := a.executeManualRecoverySwitch(ctx, s, accounts, child, sessionEmail)
+		if !ok {
+			if ctx.Err() != nil {
+				rec, code, rel := stop()
+				return recoverySwitchResult{rec: rec, code: code, relaunch: rel}, false
+			}
+			return recoverySwitchResult{step: recoveryRetry, targetEmail: sessionEmail, targetFamily: targetFamily}, true
+		}
+		s.lastSwapEpoch = a.resolveSharedSwapEpoch(autoSwapNow())
+		return recoverySwitchResult{step: recoverySwitch, targetEmail: outcome.TargetEmail, targetFamily: targetFamily}, true
 	}
+
+	outcome, ok := a.executeRecoverySwitch(ctx, s, child, sessionEmail, targetFamily, convID)
+	if ok {
+		res := recoverySwitchResult{
+			step:         recoverySwitch,
+			targetEmail:  outcome.TargetEmail,
+			targetFamily: targetFamily,
+			adopted:      outcome.Adopted,
+			fallbackSwap: outcome.Fallback,
+			swapPaced:    outcome.paced,
+		}
+		if outcome.SameAccountModel {
+			res.sameAccountModel = outcome.TargetModel
+			res.targetFamily = firstString(outcome.TargetFamily, targetFamily)
+		} else {
+			s.lastSwapEpoch = a.resolveSharedSwapEpoch(autoSwapNow())
+		}
+		return res, true
+	}
+
+	if ctx.Err() != nil {
+		rec, code, rel := stop()
+		return recoverySwitchResult{rec: rec, code: code, relaunch: rel}, false
+	}
+	if outcome.Status == compactBeforeSwapStatus {
+		// The user chose to swap at the prompt that runs before
+		// /compact: resume here, compact, then swap without asking again.
+		fmt.Fprintf(a.Err, "agy-swap: compacting on %s before swapping to a backup account...\n", sessionEmail)
+		s.compactor.armCompactBeforeSwap(sessionEmail)
+		return recoverySwitchResult{step: recoveryRetry, targetEmail: sessionEmail, targetFamily: targetFamily}, true
+	}
+	if class == agyErrClassProactive && !oneOf(outcome.Status, "circuit_open", "manual_switch_pause", "same_account_stopped") &&
+		sessionEmail != "" && strings.TrimSpace(convID) != "" && a.canResumeProactiveAccount(ctx, sessionEmail) {
+		fmt.Fprintf(a.Err, "agy-swap: no backup ready after compact (%s); resuming %s...\n", firstString(outcome.Reason, outcome.Status), sessionEmail)
+		return recoverySwitchResult{step: recoveryRetry, targetEmail: sessionEmail, targetFamily: targetFamily}, true
+	}
+	a.reportSkippedRecoveryOutcome(s, outcome, briefCh)
+	if outcome.Status == "same_account_stopped" {
+		if _, exit, _ := stop(); exit != 0 {
+			return recoverySwitchResult{code: exit}, false
+		}
+		return recoverySwitchResult{code: 1}, false
+	}
+	rec, code, rel := stop()
+	return recoverySwitchResult{rec: rec, code: code, relaunch: rel}, false
+}
+
+// compactBeforeSwapStatus asks recovery to resume on the session account so the
+// deferred /compact runs before the swap the user chose.
+const compactBeforeSwapStatus = "compact_before_swap"
+
+func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSession, child runChildOutcome, sessionEmail, targetFamily, convID string) (autoSwapOutcome, bool) {
 	need := autoSwapNeed{
 		Family:            targetFamily,
 		ActiveModelFamily: activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride),
-		Model:             firstString(child.Label, child.Model),
+		Model:             firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel),
 		Class:             string(child.Class),
 		LockedFamily:      strings.TrimSpace(s.opts.Family) != "",
 	}
+	record429 := func(outcome autoSwapOutcome, cancelled bool) {
+		if child.Class != agyErrClassQuota && child.Class != agyErrClassRateLimit {
+			return
+		}
+		if outcome.Swapped && !outcome.SameAccountModel {
+			a.applyRecovery429Cooldown(s, child, sessionEmail)
+			return
+		}
+		if !cancelled && !oneOf(outcome.Status, "circuit_open", "manual_switch_pause", "hourly_budget_exceeded", "daily_budget_exceeded", "dwell_wait", "cancelled", "error") {
+			a.applyRecovery429Cooldown(s, child, sessionEmail)
+		}
+	}
+	// A proactive attempt may have skipped /compact only to ask first; once
+	// the user has answered "swap", the follow-up attempt must not ask again.
+	// Both marks are consumed on every switch so a reactive error that lands
+	// before the deferred /compact cannot leave them armed for later attempts.
+	promptAnswered, compactDeferred := false, false
+	if s.compactor != nil {
+		armed := s.compactor.takeCompactBeforeSwap(sessionEmail)
+		deferred := s.compactor.takeCompactDeferred(sessionEmail)
+		if child.Class == agyErrClassProactive {
+			promptAnswered, compactDeferred = armed, deferred
+		}
+	}
 	var offered sameAccountModelChoice
-	if a.shouldCheckSameAccountSwitchBeforeSwap(ctx, s, sessionEmail, need) {
+	if !promptAnswered && a.shouldCheckSameAccountSwitchBeforeSwap(ctx, s, sessionEmail, need) {
 		ch, resolved, cancelled := a.resolveSameAccountModelSwitchInteractive(ctx, s, sessionEmail, need)
 		if cancelled {
 			return autoSwapOutcome{Status: "cancelled", Reason: "cancelled at same-account model prompt"}, false
@@ -761,13 +957,19 @@ func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSessio
 				// The prompt may have waited a while; re-check the circuit
 				// breaker and disk ownership before relaunching on this account.
 				if a.shouldCheckSameAccountSwitchBeforeSwap(ctx, s, sessionEmail, need) {
-					return sameAccountSwitchOutcome(sessionEmail, ch.ModelID, ch.Family), true
+					out := sameAccountSwitchOutcome(sessionEmail, ch.ModelID, ch.Family)
+					record429(out, false)
+					return out, true
 				}
 				fmt.Fprintf(a.Err, "agy-swap: %s no longer owns the active sign-in; checking backup accounts instead of switching model.\n", sessionEmail)
 				offered = sameAccountModelChoice{}
 			case "stop":
 				return autoSwapOutcome{Status: "same_account_stopped", Reason: "stopped at same-account model switch prompt"}, false
 			}
+		}
+		if offered.Action == "swap_account" && compactDeferred && strings.TrimSpace(convID) != "" &&
+			ctx.Err() == nil && a.canResumeProactiveAccount(ctx, sessionEmail) {
+			return autoSwapOutcome{Status: compactBeforeSwapStatus, Reason: "compacting on the session account before swapping"}, false
 		}
 	}
 	outcome, cancelled := a.awaitAutoSwapTarget(ctx, s, sessionEmail, need)
@@ -780,13 +982,17 @@ func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSessio
 			a.shouldCheckSameAccountSwitchBeforeSwap(ctx, s, sessionEmail, need) {
 			fmt.Fprintf(a.Err, "agy-swap: no backup account ready (%s); switching %s to %s.\n",
 				firstString(outcome.Reason, outcome.Status), sessionEmail, offered.FallbackModelID)
-			return sameAccountSwitchOutcome(sessionEmail, offered.FallbackModelID, offered.FallbackFamily), true
+			out := sameAccountSwitchOutcome(sessionEmail, offered.FallbackModelID, offered.FallbackFamily)
+			record429(out, false)
+			return out, true
 		}
+		record429(outcome, false)
 		if offered.Action == "swap_account" {
 			outcome.preserveBrief = true
 		}
 		return outcome, false
 	}
+	record429(outcome, false)
 	return outcome, true
 }
 
@@ -909,11 +1115,8 @@ func (a *Application) applyRecovery429Cooldown(s *runNowSession, child runChildO
 	// Best effort: a failed write only means the account may be picked again sooner.
 	fallback := time.Duration(s.settings.AutoSwap.AccountCooldownAfter429Seconds) * time.Second
 	resetIn := child.ResetIn
-	if resetIn <= 0 && s.compactor != nil {
-		resetIn = s.compactor.lastScreenResetIn()
-	}
 	coolFamily := firstString(child.Family, activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride))
-	_ = a.cool429AccountWithReset(sessionEmail, coolFamily, firstString(child.Label, child.Model), fallback, resetIn)
+	_ = a.cool429AccountWithReset(sessionEmail, coolFamily, firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel), fallback, resetIn)
 }
 
 func (a *Application) lookupRecoveryTargetAccount(accounts *Accounts, targetEmail string) Account {
@@ -966,12 +1169,29 @@ type recoveryRelaunchSpec struct {
 	adopted            bool
 	fallback           bool
 	forceClean         bool
+	skipHandoff        bool
 	hasSeedCP          bool
 	swapPaced          bool
 	swapStart          time.Time
 }
 
 func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSession, accounts *Accounts, spec recoveryRelaunchSpec, briefCh <-chan handoffBriefMsg) runRecovery {
+	if spec.skipHandoff {
+		tierLabel, remPct, remKnown := a.targetQuotaSummary(spec.targetEmail, spec.targetFamily)
+		baseArgs := append([]string(nil), s.opts.RunArgs...)
+		modelOverride, stripOrig := resolveRelaunchModelOverride(s, spec)
+		s.activeModelOverride = modelOverride
+		if modelOverride != "" {
+			baseArgs = withModelFlag(baseArgs, modelOverride)
+		} else if stripOrig {
+			baseArgs = stripModelFlag(baseArgs)
+		}
+		s.ui.Switched("switched", spec.targetEmail, tierLabel, remPct, remKnown, time.Since(spec.swapStart), handoffBriefResult{}, "clean-switch")
+		return runRecovery{
+			Args:    baseArgs,
+			History: recoveryHistory{Class: spec.class, At: autoSwapNow(), Step: spec.step},
+		}
+	}
 	owner := a.recordConversationOwner(spec.convID, spec.sessionEmail, autoSwapNow())
 	if owner == "" && (spec.step == recoveryRetry || spec.step == recoveryRefresh || spec.sameAccountModel != "") && spec.sessionEmail != "" && strings.EqualFold(spec.sessionEmail, spec.targetEmail) {
 		owner = spec.sessionEmail
@@ -1099,6 +1319,20 @@ func (a *Application) resolveSharedSwapEpoch(now time.Time) int64 {
 		}
 	}
 	return now.UTC().UnixNano()
+}
+
+// sessionOwnConversationID returns only the conversation belonging to this
+// session's log or explicit args, never picking an unrelated cwd chat.
+func sessionOwnConversationID(logPath string, args []string, home string) string {
+	if id, fromUserMsg := extractConversationIDFromLogWithSource(logPath); id != "" {
+		if !fromUserMsg {
+			if explicit := extractConversationArg(args); explicit != "" && !strings.EqualFold(explicit, id) && isChildConversationOf(home, explicit, id) {
+				return explicit
+			}
+		}
+		return id
+	}
+	return extractConversationArg(args)
 }
 
 // sessionConversationID finds the conversation the stopped session was in:
@@ -1757,6 +1991,15 @@ func (a *Application) poolChangeRevealedViableCandidate(
 // .reactive-guard-refresh.lock with bounded clock-skew retries and same-account
 // post-reset resume.
 func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession, sessionEmail string, need autoSwapNeed) (outcome autoSwapOutcome, cancelled bool) {
+	defer func() {
+		s.ui.ClearWait()
+	}()
+	restoreEcho := func() {}
+	if s.interactiveTTY && a != nil && a.stdinTTY {
+		restoreEcho = suppressStdinEcho(a.In)
+	}
+	defer restoreEcho()
+
 	maxWait := s.settings.AutoSwap.MaxWaitSeconds
 	if maxWait <= 0 {
 		maxWait = defaultMaxWaitSeconds
@@ -1772,13 +2015,18 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 			if s.chain != nil {
 				chainID = s.chain.ChainID
 			}
-			_ = WriteSessionStateFile(a.paths, SessionStateRecord{
-				PID:       os.Getpid(),
-				Account:   firstString(outcome.TargetEmail, sessionEmail),
-				State:     "active",
-				CWD:       s.cwd,
-				ChainID:   chainID,
-				StartedAt: s.sessionStartedAt,
+			_ = UpdateSessionStateFields(a.paths, os.Getpid(), func(rec *SessionStateRecord) {
+				rec.Account = firstString(outcome.TargetEmail, sessionEmail)
+				rec.State = "active"
+				rec.CWD = s.cwd
+				rec.ChainID = chainID
+				rec.WaitReason = ""
+				rec.BlockedReason = ""
+				rec.ResumeAt = ""
+				rec.SupportsManualSwitch = true
+				if rec.StartedAt == "" {
+					rec.StartedAt = s.sessionStartedAt
+				}
 			})
 		} else {
 			_ = RemoveSessionStateFile(a.paths, os.Getpid())
@@ -1833,15 +2081,18 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 		if startedAt == "" {
 			startedAt = isoTime(autoSwapNow())
 		}
-		_ = WriteSessionStateFile(a.paths, SessionStateRecord{
-			PID:        os.Getpid(),
-			Account:    sessionEmail,
-			State:      "waiting_reset",
-			CWD:        s.cwd,
-			ChainID:    chainID,
-			WaitReason: outcome.Status,
-			ResumeAt:   isoTime(waitUntil),
-			StartedAt:  startedAt,
+		_ = UpdateSessionStateFields(a.paths, os.Getpid(), func(rec *SessionStateRecord) {
+			rec.Account = sessionEmail
+			rec.State = "waiting_reset"
+			rec.CWD = s.cwd
+			rec.ChainID = chainID
+			rec.WaitReason = outcome.Status
+			rec.BlockedReason = ""
+			rec.ResumeAt = isoTime(waitUntil)
+			rec.SupportsManualSwitch = true
+			if rec.StartedAt == "" {
+				rec.StartedAt = startedAt
+			}
 		})
 		stateFileWritten = true
 		_ = a.AppendEnduranceEvent(EnduranceEventWaitForReset, sessionEmail, map[string]any{
@@ -1854,25 +2105,31 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 		watch := a.newPoolChangeWatch()
 		structWatch := a.newPoolStructuralWatch()
 		isResetWait := oneOf(outcome.Status, "no_candidate", "all_exhausted_wait", "model_mismatch")
+		isGateWait := oneOf(outcome.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded")
 		sliceCap := 5 * time.Second
 		if !s.interactiveTTY && isResetWait && waitDur > 60*time.Second {
 			sliceCap = 60 * time.Second
 		}
 
-		remaining := waitDur
+		remaining := waitUntil.Sub(autoSwapNow())
 		adoptedEarly := false
 		circuitTripped := false
 		peerCacheReady := false
 		for remaining > 0 && !adoptedEarly && !circuitTripped && !peerCacheReady {
 			s.ui.UpdateWait(remaining, outcome.Status)
 			slice := min(remaining, sliceCap)
-			elapsed, filesChanged := sleepOrWake(ctx, slice, watch)
+			_, filesChanged := sleepOrWake(ctx, slice, watch)
 			if ctx.Err() != nil {
 				s.ui.ClearWait()
 				return outcome, true
 			}
-			remaining -= elapsed
+			remaining = waitUntil.Sub(autoSwapNow())
 			if filesChanged {
+				if freshSettings, sErr := a.loadSettings(); sErr == nil {
+					if norm, nErr := normalizeSettings(freshSettings); nErr == nil {
+						s.settings = norm
+					}
+				}
 				if st := a.loadAutoSwapState(); st.CircuitOpen {
 					circuitTripped = true
 					outcome = autoSwapOutcome{
@@ -1885,6 +2142,15 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 			if a.activeSessionMovedOffForProfile(ctx, s.settings, sessionEmail, s.opts.Profile, need) {
 				adoptedEarly = true
 				break
+			}
+			if isGateWait && filesChanged {
+				if accs, loadErr := a.store.Load(false); loadErr == nil && accs != nil {
+					st := a.loadAutoSwapState()
+					if _, stopped, _ := autoSwapGateCheckWithOptions(s.settings.AutoSwap, accs, st, sessionEmail, need.Family, true, false, autoSwapNow()); !stopped {
+						peerCacheReady = true
+						break
+					}
+				}
 			}
 			if isResetWait && filesChanged {
 				structuralChanged := structWatch != nil && structWatch.Changed()
@@ -2088,11 +2354,15 @@ func (a *Application) activeSessionMovedOffForProfile(ctx context.Context, setti
 	if _, saved := accs.Get(nowEmail); !saved {
 		return false
 	}
+	state := a.loadAutoSwapState()
+	if storedActive := a.credentials.StoredActiveEmail(); storedActive != "" && !strings.EqualFold(nowEmail, storedActive) && !isManualSwitchActiveOnDisk(state, nowEmail) {
+		return false
+	}
 	if norm, normErr := normalizeSettings(settings); normErr == nil {
 		settings = norm
 	}
 	floor := adoptFloorSwitchIn
-	if isManualSwitchActiveOnDisk(a.loadAutoSwapState(), nowEmail) {
+	if isManualSwitchActiveOnDisk(state, nowEmail) {
 		floor = adoptFloorPositive
 	}
 	return a.isAdoptableAccountForSessionWithFloor(ctx, settings, accs, nowEmail, sessionEmail, profileName, need, false, floor, autoSwapNow())

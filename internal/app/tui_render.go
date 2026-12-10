@@ -22,18 +22,20 @@ const (
 )
 
 type tuiAccountView struct {
-	email           string
-	name            string
-	avatar          string
-	selected        bool
-	active          bool
-	health          string
-	tone            tuiHealthTone
-	needsAttention  bool
-	attentionReason string
-	pools           []poolView
-	status          tuiAccountStatus
-	verify          *eligibilityError
+	email              string
+	name               string
+	avatar             string
+	selected           bool
+	active             bool
+	health             string
+	tone               tuiHealthTone
+	needsAttention     bool
+	attentionReason    string
+	pools              []poolView
+	status             tuiAccountStatus
+	geminiRestricted   bool
+	thirdPartyExcluded bool
+	verify             *eligibilityError
 	// banded: the list draws the selection as a band over the rows, so the
 	// block itself carries neither the tint nor the selection bar.
 	banded bool
@@ -271,20 +273,19 @@ func (a *Application) tuiLines(state *tuiState, width, height int) []string {
 	lines, footerStart := a.tuiFrameLines(state, maxInt(1, width), height)
 	modal := oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker)
 	if a.p.BodyBg != "" {
-		hairline := maxInt(0, state.bodyTop-1)
+		mastheadRows := maxInt(0, state.bodyTop)
 		for i, line := range lines {
 			if i >= footerStart {
 				continue
 			}
-			// Masthead rows already carry BarBg (unless dimmed under a modal);
-			// the hairline and body rows carry Obsidian BodyBg edge to edge.
-			if i < hairline && !modal && a.p.BarBg != "" {
+			// Masthead rows (including the half-row BarBg/BodyBg transition) carry their own bg.
+			if i < mastheadRows && !modal && a.p.BarBg != "" {
 				continue
 			}
 			lines[i] = paintBodyBg(line, a.p.Reset, a.p.BodyBg)
 		}
 	}
-	lines = a.tuiRefreshSweep(state, lines, width+2, now)
+	lines = a.tuiRefreshSweep(state, lines, footerStart, width+2, now)
 	return a.tuiWipe(state, lines, footerStart, width+2, now)
 }
 
@@ -322,9 +323,16 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 		state.hits = state.hits[:0]
 	}
 	g := newTUIGeometry(width, height)
+	modalOpen := state != nil && oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker)
 	topPad := g.frameHeight >= tuiHeaderAirMinHeight && g.frameWidth >= 48
 	lines, headerChips := a.tuiMastheadLinesWithHits(a.displayVersion(), state, g, topPad)
-	lines = append(lines, a.tuiRuleRow(g, a.p.Track))
+	if g.frameWidth >= 48 && g.frameHeight >= 16 {
+		if modalOpen {
+			lines = append(lines, a.bodyRow("", g))
+		} else {
+			lines = append(lines, a.tuiHalfRowHeaderSpacer(g))
+		}
+	}
 	if state != nil {
 		state.bodyTop = len(lines)
 	}
@@ -352,7 +360,7 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 	if state != nil {
 		open = easeOutCubic(state.fxProgress(state.modalOpenedAt, tuiMotionModal, a.renderTime()))
 	}
-	if state != nil && oneOfMode(state.mode, tuiDialogOpen, tuiPalette, tuiForm, tuiLangPicker) {
+	if modalOpen {
 		// A modal sits on a backdrop; its status line and key hints stay lit.
 		lines = a.tuiBackdrop(lines, footerStart, lerpColor(a.p.Gray, a.p.Backdrop, open))
 	}
@@ -400,8 +408,21 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 				}
 			}
 		case tuiForm:
-			lines = a.tuiOverlayOpening(lines, a.tuiFormLines(state, g.innerWidth), g.innerWidth, g.frameHeight, open)
+			content, formHits := a.tuiFormContent(state, g.innerWidth, maxInt(6, g.frameHeight-4))
+			lines = a.tuiOverlayOpening(lines, content, g.innerWidth, g.frameHeight, open)
 			overlayDrawn = true
+			if open >= 1 {
+				top, left, _ := tuiOverlayBox(g, len(content))
+				for _, h := range formHits {
+					if h.top >= 0 && h.bottom <= g.frameHeight-4 {
+						h.top += top + 1
+						h.bottom += top + 1
+						h.left += left + 2
+						h.right += left + 2
+						state.addHit(h)
+					}
+				}
+			}
 		}
 		if state.toastActive(a.renderTime()) {
 			lines = a.tuiToastOverlay(lines, state, g.innerWidth, g.frameHeight)
@@ -424,6 +445,8 @@ func tuiActiveTabIndex(view tuiView) int {
 		return 3
 	case tuiViewDoctor:
 		return 4
+	case tuiViewBackup:
+		return 5
 	default:
 		return 0
 	}

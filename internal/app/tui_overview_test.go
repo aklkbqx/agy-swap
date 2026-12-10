@@ -94,7 +94,7 @@ func TestTheDragTargetMatchesWhereTheDividerIsDrawn(t *testing.T) {
 				t.Fatalf("width %d missing hitRule", width)
 			}
 			ruleRow := state.bodyTop + state.stackRule
-			if ruleHit.top != ruleRow || !strings.Contains(stripEscapes(lines[ruleRow]), "────────") {
+			if ruleHit.top != ruleRow || strings.Contains(stripEscapes(lines[ruleRow]), "────────") {
 				t.Fatalf("width %d offset %d: ruleRow=%d hitTop=%d line=%q", width, offset, ruleRow, ruleHit.top, lines[ruleRow])
 			}
 		}

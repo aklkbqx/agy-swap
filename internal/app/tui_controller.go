@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/hudcli"
 )
 
 type tuiController struct {
@@ -20,6 +22,7 @@ type tuiController struct {
 	suspendPause      func(action func() int) int
 	startJob          func(kind, label string, work func(context.Context) tuiJobResult)
 	startRefresh      func(force, quiet bool)
+	startSmartRefresh func()
 	invalidateRefresh func()
 	accountsChanged   func()
 	performSwitch     func()
@@ -249,6 +252,32 @@ func (c *tuiController) searchKey(key string) {
 	}
 }
 
+func tuiStatuslineHooks() hudcli.Hooks {
+	return hudcli.Hooks{
+		InstallClickHandler: func() (string, error) {
+			info, err := InstallClickHandlerForBinary("")
+			if err != nil {
+				return "", err
+			}
+			if info.Path != "" {
+				return info.Method + " (" + info.Path + ")", nil
+			}
+			return info.Method, nil
+		},
+		UninstallClickHandler: func() (string, error) {
+			return "removed agy-swap:// handler", UninstallClickHandler()
+		},
+		ClickHandlerStatus: func() (bool, string) {
+			info := InspectClickHandler()
+			detail := info.Method
+			if info.Path != "" {
+				detail += " · " + info.Path
+			}
+			return info.Installed, detail
+		},
+	}
+}
+
 func (c *tuiController) runAddAccount() {
 	c.app.inTUISuspend = true
 	code := c.suspend(func() int { return c.app.addLoginFlow(c.ctx()) })
@@ -359,7 +388,7 @@ func (c *tuiController) commitTUILanguage() {
 func (c *tuiController) runAction(id string) {
 	if c.app.demo {
 		switch id {
-		case "dashboard", "quota", "profiles", "history", "settings", "language", "toggle-motion", "help", "quit", "switch-account", "refresh", "edit-tags", "toggle-tier", "profile-create", "profile-edit", "profile-remove", "history-clear", "settings-edit", "settings-reset", "alias-create", "split-widen", "split-narrow", "split-reset":
+		case "dashboard", "quota", "profiles", "history", "settings", "language", "toggle-motion", "help", "quit", "switch-account", "refresh", "force-refresh", "edit-tags", "toggle-tier", "profile-create", "profile-edit", "profile-remove", "history-clear", "settings-edit", "settings-reset", "alias-create", "split-widen", "split-narrow", "split-reset":
 		default:
 			c.demoNotice()
 			return
@@ -396,7 +425,13 @@ func (c *tuiController) runAction(id string) {
 	case "run-now":
 		c.suspend(func() int { return c.app.cmdRunNow(c.ctx(), extendedOptions{}, []string{"now"}) })
 	case "statusline-install":
-		c.runSuspendedOutput(func() int { return c.app.cmdStatusline(c.ctx(), extendedOptions{}, []string{"install"}) })
+		c.runSuspendedOutput(func() int {
+			return hudcli.RunWithHooks([]string{"install"}, c.app.In, c.app.Out, c.app.Err, c.app.Version, c.app.BuildID, os.Getenv, tuiStatuslineHooks())
+		})
+	case "statusline-studio":
+		c.suspend(func() int {
+			return hudcli.RunWithHooks([]string{"ui"}, c.app.In, c.app.Out, c.app.Err, c.app.Version, c.app.BuildID, os.Getenv, tuiStatuslineHooks())
+		})
 	case "completion":
 		c.runSuspendedOutput(func() int { return c.app.cmdCompletion(extendedOptions{}, []string{detectCompletionShell()}) })
 	case "update-check":
@@ -417,8 +452,15 @@ func (c *tuiController) runAction(id string) {
 	case "next-account":
 		c.runSuspendedOutput(func() int { return c.app.cmdNext(c.ctx(), cliArgs{}) })
 	case "refresh":
-		c.state.message, c.state.messageType = "Refreshing quota…", "info"
-		c.startRefresh(true, false)
+		if c.startSmartRefresh != nil {
+			c.startSmartRefresh()
+		} else if c.startRefresh != nil {
+			c.startRefresh(false, false)
+		}
+	case "force-refresh":
+		if c.startRefresh != nil {
+			c.startRefresh(true, false)
+		}
 	case "edit-tags":
 		c.app.beginTUIForm(c.state, "tags")
 	case "toggle-tier":

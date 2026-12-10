@@ -7,8 +7,25 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const blockedTriggerTTL = 2 * time.Minute
+
+type ptySessionActivity struct {
+	turnStarted atomic.Bool
+}
+
+func (p *ptySessionActivity) markTurnStarted() {
+	if p != nil {
+		p.turnStarted.Store(true)
+	}
+}
+
+func (p *ptySessionActivity) hasTurnStarted() bool {
+	return p != nil && p.turnStarted.Load()
+}
 
 type blockedTrigger struct {
 	info   agyErrorInfo
@@ -238,6 +255,34 @@ func (t *childTrigger) setAuthMismatch(actualEmail string) bool {
 	return true
 }
 
+func (t *childTrigger) setManualSwitch(email, alias string) bool {
+	if t == nil {
+		return false
+	}
+	email = strings.TrimSpace(email)
+	if email == "" {
+		return false
+	}
+	t.mu.Lock()
+	if t.outcome.Class != agyErrClassNone {
+		t.mu.Unlock()
+		return false
+	}
+	t.outcome.Class = agyErrClassManualSwitch
+	t.outcome.Trigger = string(agyErrClassManualSwitch)
+	t.outcome.ManualTargetEmail = email
+	t.outcome.ManualTargetAlias = strings.TrimSpace(alias)
+	t.outcome.BlockedStatus = ""
+	t.outcome.BlockedReason = ""
+	t.blocked = nil
+	fn := t.onTrigger
+	t.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return true
+}
+
 func (t *childTrigger) setBlocked(status, reason string) {
 	if t == nil || strings.TrimSpace(status) == "" {
 		return
@@ -394,10 +439,21 @@ func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retr
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	sawTurnError := false
+	turnActive := false
+	sawStreamGen := false
+	shuttingDown := false
 	for scanner.Scan() {
 		line := scanner.Text()
 		if ideTurnSendRE.MatchString(line) {
 			sawTurnError = false
+			turnActive = true
+			sawStreamGen = false
+		}
+		if turnActive && isAgyStreamGenerateLine(line) {
+			sawStreamGen = true
+		}
+		if isShutdownLogLine(line) {
+			shuttingDown = true
 		}
 		if (allowPlainFatal || isStructuredFatalOutputLine(line)) && func() bool {
 			fatalInfo, isFatal := supervisorFatalHaltForOutput(line)
@@ -416,7 +472,7 @@ func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retr
 			if trig.setPostResumeFallback(trimmed) {
 				trig.notifyResumeFallback(trimmed)
 			}
-		} else if trig.resumeFallbackArmed() && isResumeFirstTurnCompletedLine(line) && !sawTurnError {
+		} else if trig.resumeFallbackArmed() && isResumeFirstTurnCompletedLine(line) && !sawTurnError && !shuttingDown && turnActive && sawStreamGen {
 			trig.markFirstTurnCompleted()
 		} else if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || (info.Class == agyErrClassRateLimit && retried.admitRateLimit(time.Now())) || (info.Class != agyErrClassRateLimit && retried.admit(time.Now()))) {
 			if info.Class == agyErrClassRateLimit {

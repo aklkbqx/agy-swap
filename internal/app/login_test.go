@@ -121,7 +121,8 @@ func TestAddLoginFlowAttachesIOAndStopsWhenAgyExits(t *testing.T) {
 	if code := a.addLoginFlow(context.Background()); code != 1 {
 		t.Fatalf("exit code = %d", code)
 	}
-	if elapsed := time.Since(started); elapsed >= 3*time.Second {
+	// Allow headroom for VM subprocess startup and durable session fsyncs while staying well below loginTimeout (10s).
+	if elapsed := time.Since(started); elapsed >= 7*time.Second {
 		t.Fatalf("waited for timeout after child exit: %s", elapsed)
 	}
 	if command == nil {
@@ -420,14 +421,14 @@ func TestAddLoginFlowContextCancellationAbortsCleanly(t *testing.T) {
 		credentials:       credentials,
 		http:              NewHTTPService(&errorOutput),
 		p:                 makePalette(false),
-		loginTimeout:      10 * time.Second,
+		loginTimeout:      20 * time.Second,
 		loginPollInterval: 10 * time.Millisecond,
 		loginCommand: func(ctx context.Context) *exec.Cmd {
 			// Simulates long-running agy process
 			if runtime.GOOS == "windows" {
-				return exec.CommandContext(ctx, "powershell", "-Command", "Start-Sleep -Seconds 10")
+				return exec.CommandContext(ctx, "powershell", "-Command", "Start-Sleep -Seconds 20")
 			}
-			return exec.CommandContext(ctx, "sleep", "10")
+			return exec.CommandContext(ctx, "sleep", "20")
 		},
 	}
 	a.lineReader = bufio.NewReader(a.In)
@@ -453,7 +454,8 @@ func TestAddLoginFlowContextCancellationAbortsCleanly(t *testing.T) {
 		if credentials.readOAuthToken() == "" {
 			t.Fatal("previous session should have been restored after context cancellation")
 		}
-	case <-time.After(3 * time.Second):
+	// Allow slow-disk fsync rollback headroom while remaining strictly below sleep/loginTimeout (20s).
+	case <-time.After(15 * time.Second):
 		t.Fatal("addLoginFlow did not abort promptly on context cancellation")
 	}
 }

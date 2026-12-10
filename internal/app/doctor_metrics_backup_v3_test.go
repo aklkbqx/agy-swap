@@ -31,6 +31,9 @@ func TestBackupExcludesMCPOAuthTokensLKG(t *testing.T) {
 	if !isExcludedFromBackupExport(a.paths.MCPOAuthGuardLockPath()) {
 		t.Fatalf("expected .mcp-oauth-guard.lock to be excluded")
 	}
+	if !isExcludedFromBackupExport(a.paths.MCPOAuthGuardStatePath()) {
+		t.Fatalf("expected mcp-oauth-guard-state.json to be excluded")
+	}
 	filtered := filterBackupExportPaths([]string{
 		a.paths.Accounts,
 		lkgPath,
@@ -151,6 +154,15 @@ func TestDoctorMCPOAuthTokensAndStaleWorktreesNonMutating(t *testing.T) {
 		if _, statErr := os.Stat(cleanWT); statErr != nil {
 			t.Fatalf("clean worktree missing after non-mutating doctor: %v", statErr)
 		}
+	}
+
+	// Removing stale LKG backup when live file is {} must report status "ok" and empty_object state.
+	if rmErr := os.Remove(bakMCP); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	report := CheckMCPOAuthTokensHealth(a.paths)
+	if report.Status != "ok" || report.LiveState != "empty_object" || report.BackupState != "missing" {
+		t.Fatalf("empty {} with no backup health = %+v, want status=ok live_state=empty_object backup_state=missing", report)
 	}
 }
 

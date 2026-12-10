@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (简体中文)
@@ -31,7 +31,7 @@
 | 长会话触顶时自动续跑 | `agy-swap run --auto-swap` 在配额归零前对空闲会话做回合边界压缩，生成脱敏交接摘要并切到下一个可用账号继续任务 |
 | 多仓库与多终端并行 | 用 `profile` / `bind` 按目录绑定策略，用 `--sync-session` 防止后台刷新覆盖当前账号，并跨终端同步已切换的活跃账号 |
 | 保护主账号与本地凭证 | 通过 `account protect` 将主账号移出自动轮换，按账号隔离 HTTP 传输与本地 ID，遇到 `VERIFY` 或条款限制立即触发熔断停止 |
-| 脚本自动化与诊断 | 支持 `next --family claude`、`recommend`、Starship/tmux/zsh `statusline`、`doctor`、AES-GCM 加密 `backup` 以及 `--json` 输出 |
+| 脚本自动化与诊断 | 支持 `next --family claude`、`recommend`、支持点击切换的 `statusline` HUD / TUI Studio、`click-debug`、`logs`、`doctor`、AES-GCM 加密 `backup` 以及 `--json` 输出 |
 
 ## 安装方式
 
@@ -64,12 +64,11 @@ agy-swap                      # 打开终端界面，查看配额后按 Enter �
 agy-swap run --auto-swap      # 可选：启用受监管的自动配额切换运行 agy
 ```
 
-## v3.0 重点更新
+## v3.1 重点更新
 
-- 全新重写的 112 列 Obsidian 终端控制台，整合多配额池仪表区与单行账号表格，支持窄窗口与 ASCII 回退、按 `L` 实时切换五种界面语言（EN/TH/JA/KO/ZH）以及默认空闲 `0fps` 与 `M` 动效开关。
-- 受监管 `auto-swap` 支持在 macOS 和 Linux 的交互会话中于回合边界（`turn-boundary`）提前压缩空闲上下文（若开始输入会立即中止，不清空输入内容），超时或 Windows 自动回退到响应式切换，并在 `~/.gemini/handoffs/` 生成 `0600` 权限的 48 KB 脱敏摘要加最高 192 KB 私有上下文。
-- 同账号临时错误恢复后自动使用 `--resume` 继续原会话；Pro/Ultra 付费账号支持按需开启跨账号 `--resume`，首轮失败时自动回退到已准备的脱敏摘要。
-- 强化账号安全与多终端稳定性：新增 `account protect`、遇到 `VERIFY` 或条款中断立即触发熔断、按账号隔离 HTTP 传输、异步 IDE hub 重载以及 `agy-swap sessions` / `auto-swap sessions`。
+- 将统一 `agy-statusline` HUD 与交互式 TUI Studio（`agy-swap statusline ui`）内置进主程序，支持带签名的 OSC 8 `Cmd+Click` 账号芯片切换（`agy-swap://`）、系统处理器管理（`click-handler`）及 6 阶段脱敏诊断 `click-debug`（详见 [docs/statusline.md](../statusline.md)）。
+- 区分 `Pro·trial` 订阅与付费套餐，统一 CLI、TUI、HUD 与 `auto-swap` 的模型可用性显示（`gem·ltd` 与 `Not included in plan`），并在单池配额耗尽时支持同账号切换其他可用模型（`auto_swap.same_account_model_policy`）。
+- 新增自动脱敏的轮转诊断日志 `agy-swap logs`，并在 v3.0 的 112 列 Obsidian 控制台、5 语种切换（`L`）与回合边界交接基础上进一步加固启动横幅防重放与单池冷却控制。
 
 ## 交互控制台与自动切换
 
@@ -102,6 +101,8 @@ agy-swap profile list                  # 查看工作区账号配置
 agy-swap limits --refresh              # 查看 5 小时与每周配额窗口
 agy-swap limit set 1 6h --group claude # 设置或清除手动冷却时间
 agy-swap statusline install            # 为 Starship、tmux 或 zsh 配置状态栏
+agy-swap statusline ui                 # 打开交互式 TUI Studio 与 Cmd+Click 芯片设置
+agy-swap logs                          # 查看最近的自动脱敏调度诊断日志
 agy-swap doctor                        # 检查本地存储、封装脚本、IDE 同步与安全状态
 agy-swap verify dev@company.com        # 打开 Google 账号验证页面
 ```

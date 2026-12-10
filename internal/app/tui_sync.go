@@ -27,6 +27,12 @@ const (
 	// tuiPassiveLimitRefreshGap rate-limits upstream quota verification after
 	// passive log limit hits so stale snapshots still get refreshed.
 	tuiPassiveLimitRefreshGap = time.Minute
+	// tuiLocalHubRefreshGap bounds zero-cost loopback reads from a running local
+	// `agy --hub` process while Antigravity is active.
+	tuiLocalHubRefreshGap = 12 * time.Second
+	// tuiSmartManualFreshWindow lets `r` (Smart Sync) reuse cross-process hot
+	// snapshots written within the last 15 seconds while refreshing older rows.
+	tuiSmartManualFreshWindow = 15 * time.Second
 )
 
 // fileStamp is what a file looked like: enough to see that it changed.
@@ -217,12 +223,18 @@ func (w *tuiActivity) lastRead() time.Time {
 	return w.read
 }
 
+func (w *tuiActivity) lastActivityAt() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.at
+}
+
 func (a *Application) startTUIActivityPoll(workerCtx context.Context, activity *tuiActivity, activeEmail string, pollTime time.Time, events chan<- tuiEvent) {
 	lastRead := activity.lastRead()
 	go func() {
 		activity.poll(pollTime)
 		busy := activity.due(pollTime)
-		ev := tuiActivityPollEvent{busy: busy, now: pollTime}
+		ev := tuiActivityPollEvent{busy: busy, activeAt: activity.lastActivityAt(), now: pollTime}
 		if busy && !a.demo {
 			if fresh, vc, hit := a.checkPassiveActivityLogs(activeEmail, lastRead, pollTime); hit && fresh != nil {
 				ev.passiveAccounts = fresh
@@ -301,9 +313,7 @@ func accountNeedsPostSwitchVerify(account Account, now time.Time) bool {
 	return false
 }
 
-// startupRefreshNeededFor reports whether email needs an initial passive
-// refresh when opening the TUI under safe polling.
-func (s *tuiState) startupRefreshNeededFor(email string, now time.Time) bool {
+func (s *tuiState) startupRefreshNeededForMode(email string, now time.Time, mode string, staleWindow time.Duration) bool {
 	if s == nil || s.accounts == nil || email == "" {
 		return false
 	}
@@ -314,32 +324,40 @@ func (s *tuiState) startupRefreshNeededFor(email string, now time.Time) bool {
 	if getString(account, "token_data") == "" && getString(account, "secret_ref") == "" {
 		return false
 	}
-	if _, ineligible := accountEligibility(account); ineligible {
+	if _, ineligible := accountEligibility(account); ineligible || isAccountReauthRequired(account) {
+		return false
+	}
+	if accountBackoffUntil(account).After(now) {
 		return false
 	}
 	age, hasSnap := quotaAge(account, now)
 	if !hasSnap {
-		return strings.EqualFold(email, s.active)
+		return strings.EqualFold(email, s.active) || mode == "smart"
 	}
 	if strings.EqualFold(email, s.active) {
 		return age >= quotaCache-quotaDueSlack
 	}
+	if mode == "smart" {
+		return !quotaDueAtSmartMode(account, false, time.Time{}, time.Time{}, staleWindow).After(now)
+	}
 	return !quotaDueAtForMode(account, false, time.Time{}, time.Time{}, "safe").After(now)
 }
 
-// startupRefreshEmails selects accounts due on TUI launch. Non-safe modes
-// return nil (full stale-cache pass); safe mode returns an explicit slice
-// excluding healthy idle accounts so opening the TUI does not poll them.
+// startupRefreshEmails selects accounts due on TUI launch. Non-safe/non-smart
+// modes return nil (full stale-cache pass); safe mode refreshes only the active
+// account when stale/missing; smart mode refreshes active plus uncached,
+// post-reset, or stale standby accounts without disturbing fresh healthy backups.
 func (s *tuiState) startupRefreshEmails(now time.Time, mode string) []string {
-	if mode != "safe" {
+	if mode != "safe" && mode != "smart" {
 		return nil
 	}
 	due := make([]string, 0, 2)
 	if s == nil || s.accounts == nil {
 		return due
 	}
+	staleWindow := candidateStaleWindow(s.settings)
 	for _, email := range s.accounts.Order {
-		if s.startupRefreshNeededFor(email, now) {
+		if s.startupRefreshNeededForMode(email, now, mode, staleWindow) {
 			due = append(due, email)
 		}
 	}
@@ -353,8 +371,8 @@ func (s *tuiState) dueEmails(now time.Time, tried map[string]time.Time, backoff 
 }
 
 // dueEmailsForMode returns the accounts due for background refresh under the
-// configured poll mode ("safe", "balanced", or "live"). VERIFY and SUSPENDED
-// accounts are always excluded from background polling.
+// configured poll mode ("smart", "safe", "balanced", or "live"). VERIFY and
+// SUSPENDED accounts are always excluded from background polling.
 func (s *tuiState) dueEmailsForMode(now time.Time, tried map[string]time.Time, backoff func(email string) time.Time, activity bool, mode string) []string {
 	if s.accounts == nil {
 		return nil
@@ -369,11 +387,12 @@ func (s *tuiState) dueEmailsForMode(now time.Time, tried map[string]time.Time, b
 			continue // never poll VERIFY, SUSPENDED, or reauth_required accounts automatically
 		}
 		active := strings.EqualFold(email, s.active)
-		if active && activity && !backoff(email).After(now) {
+		if active && activity && !backoff(email).After(now) && !accountBackoffUntil(account).After(now) {
 			due = append(due, email)
 			continue
 		}
-		if !quotaDueAtForMode(account, active, tried[email], backoff(email), mode).After(now) {
+		staleWindow := candidateStaleWindow(s.settings)
+		if !quotaDueAtForModeWithStale(account, active, tried[email], backoff(email), mode, staleWindow).After(now) {
 			due = append(due, email)
 		}
 	}
@@ -455,11 +474,12 @@ type tuiRefreshCoordinator struct {
 	render          func()
 	accountsChanged func()
 
-	refreshing   bool
-	refreshQuiet bool
-	revision     uint64
-	cancelFn     context.CancelFunc
-	wg           sync.WaitGroup
+	refreshing    bool
+	refreshQuiet  bool
+	refreshForced bool
+	revision      uint64
+	cancelFn      context.CancelFunc
+	wg            sync.WaitGroup
 }
 
 func newTUIRefreshCoordinator(workerCtx context.Context, a *Application, state *tuiState, events chan<- tuiEvent, render, accountsChanged func()) *tuiRefreshCoordinator {
@@ -493,17 +513,28 @@ func (r *tuiRefreshCoordinator) cancelCurrent() {
 }
 
 func (r *tuiRefreshCoordinator) start(force, quiet bool) {
-	r.startFor(nil, force, quiet, true)
+	_ = r.startWithOptions(nil, force, false, quiet, false)
+}
+
+func (r *tuiRefreshCoordinator) startSmart() {
+	_ = r.startWithOptions(nil, false, true, false, false)
 }
 
 func (r *tuiRefreshCoordinator) startFor(emails []string, force, quiet, syncLogs bool) {
+	_ = r.startWithOptions(emails, force, false, quiet, syncLogs)
+}
+
+func (r *tuiRefreshCoordinator) startWithOptions(emails []string, force, smart, quiet, syncLogs bool) bool {
 	if r.refreshing {
 		// A background refresh never interrupts an active run, and pressing r
-		// twice while a manual refresh is already running keeps the first run.
-		// Only a manual refresh during a quiet background read cancels the
-		// partial/non-forced background read so the user's request runs now.
-		if quiet || !r.refreshQuiet {
-			return
+		// twice (or r while force R is running) keeps the first run. Manual
+		// Force Refresh (R) preempts an in-flight non-forced manual Smart Sync,
+		// and any manual refresh preempts a quiet background read.
+		if quiet {
+			return false
+		}
+		if !r.refreshQuiet && (!force || r.refreshForced) {
+			return false
 		}
 		r.cancelCurrent()
 	}
@@ -513,8 +544,14 @@ func (r *tuiRefreshCoordinator) startFor(emails []string, force, quiet, syncLogs
 	r.cancelFn = cancel
 	r.refreshing = true
 	r.refreshQuiet = quiet
+	r.refreshForced = force && !quiet
 	r.state.refreshDone, r.state.refreshTotal = 0, 0
 	if !quiet {
+		if force {
+			r.state.message, r.state.messageType = "Refreshing quota…", "info"
+		} else {
+			r.state.message, r.state.messageType = "Syncing quota…", "info"
+		}
 		r.state.refreshing = true
 		r.state.refreshStartedAt = time.Now()
 		r.state.beginAnimation("refresh", 0)
@@ -526,11 +563,12 @@ func (r *tuiRefreshCoordinator) startFor(emails []string, force, quiet, syncLogs
 	go func() {
 		defer r.wg.Done()
 		defer cancel()
-		r.runRefreshWorker(reqCtx, revision, emails, force, syncLogs)
+		r.runRefreshWorker(reqCtx, revision, emails, force, smart, syncLogs)
 	}()
+	return true
 }
 
-func (r *tuiRefreshCoordinator) makeProgressHandler(reqCtx context.Context, revision uint64) quotaProgress {
+func (r *tuiRefreshCoordinator) makeProgressHandler(reqCtx context.Context, revision uint64, vaultSeen map[string]bool, vaultMu *sync.Mutex) quotaProgress {
 	return func(index, total int, account Account, status string) {
 		if reqCtx.Err() != nil {
 			return
@@ -541,7 +579,15 @@ func (r *tuiRefreshCoordinator) makeProgressHandler(reqCtx context.Context, revi
 		}
 		var vp *bool
 		if ref := getString(account, "secret_ref"); ref != "" && getString(account, "token_data") == "" && r.app.vault != nil {
-			present := vaultHas(reqCtx, r.app.vault, ref)
+			vaultMu.Lock()
+			present, known := vaultSeen[ref]
+			vaultMu.Unlock()
+			if !known {
+				present = vaultHas(reqCtx, r.app.vault, ref)
+				vaultMu.Lock()
+				vaultSeen[ref] = present
+				vaultMu.Unlock()
+			}
 			vp = &present
 		}
 		select {
@@ -558,7 +604,7 @@ func (r *tuiRefreshCoordinator) makeProgressHandler(reqCtx context.Context, revi
 	}
 }
 
-func (r *tuiRefreshCoordinator) runRefreshWorker(reqCtx context.Context, revision uint64, emails []string, force, syncLogs bool) {
+func (r *tuiRefreshCoordinator) runRefreshWorker(reqCtx context.Context, revision uint64, emails []string, force, smart, syncLogs bool) {
 	if revision == 1 && !r.app.demo {
 		r.app.reconcileActiveSession(reqCtx)
 	}
@@ -567,9 +613,13 @@ func (r *tuiRefreshCoordinator) runRefreshWorker(reqCtx context.Context, revisio
 	}
 	fresh, loadErr := r.app.store.Load(!r.app.demo && syncLogs)
 	errs := map[string]string{}
+	probedVault := map[string]bool{}
+	var probedMu sync.Mutex
 	if loadErr == nil && fresh != nil && fresh.Len() > 0 && !r.app.demo && r.app.quota != nil {
-		onProgress := r.makeProgressHandler(reqCtx, revision)
+		onProgress := r.makeProgressHandler(reqCtx, revision, probedVault, &probedMu)
 		switch {
+		case smart:
+			errs = r.app.quota.RefreshSmart(reqCtx, fresh, tuiSmartManualFreshWindow, onProgress)
 		case emails == nil:
 			errs = r.app.quota.Refresh(reqCtx, fresh, force, onProgress)
 		case len(emails) > 0:
@@ -584,7 +634,7 @@ func (r *tuiRefreshCoordinator) runRefreshWorker(reqCtx context.Context, revisio
 	}
 	var vaultCache map[string]bool
 	if loadErr == nil && fresh != nil {
-		vaultCache = r.app.warmVaultCache(reqCtx, fresh)
+		vaultCache = r.app.warmVaultCacheWithSeed(reqCtx, fresh, probedVault)
 	}
 	if reqCtx.Err() != nil {
 		return
@@ -599,6 +649,8 @@ func (r *tuiRefreshCoordinator) invalidate() {
 	r.cancelCurrent()
 	r.revision++
 	r.refreshing = false
+	r.refreshQuiet = false
+	r.refreshForced = false
 	r.state.refreshing = false
 	r.state.refreshDone, r.state.refreshTotal = 0, 0
 }
@@ -628,6 +680,7 @@ func (r *tuiRefreshCoordinator) applyDone(ev tuiAccountsEvent) bool {
 	}
 	r.cancelCurrent()
 	r.refreshing = false
+	r.refreshForced = false
 	r.state.refreshing = false
 	r.state.refreshDone, r.state.refreshTotal = 0, 0
 	if r.accountsChanged != nil {
@@ -641,5 +694,48 @@ func (r *tuiRefreshCoordinator) applyDone(ev tuiAccountsEvent) bool {
 			r.state.beginAnimation(map[string]string{"success": "success", "warning": "error"}[kind], 360*time.Millisecond)
 		}
 	}
+	r.refreshQuiet = false
+	return true
+}
+
+// applyLocalHubEvent merges an async local-hub quota snapshot onto the live
+// account entry without resurrecting deleted accounts, creating case-variant
+// duplicates, overwriting newer snapshots, or clobbering concurrent metadata.
+func applyLocalHubEvent(accounts *Accounts, email string, incoming Account) bool {
+	if accounts == nil || incoming == nil || strings.TrimSpace(email) == "" {
+		return false
+	}
+	canonical := ""
+	var live Account
+	for _, em := range accounts.Order {
+		if strings.EqualFold(em, email) {
+			canonical = em
+			live = accounts.ByEmail[em]
+			break
+		}
+	}
+	if canonical == "" || live == nil {
+		return false
+	}
+	inSnap := getMap(incoming["quota_snapshot"])
+	if inSnap == nil {
+		return false
+	}
+	inObs, inErr := parseUTC(getString(inSnap, "observed_at"))
+	if curSnap := getMap(live["quota_snapshot"]); curSnap != nil {
+		curObs, curErr := parseUTC(getString(curSnap, "observed_at"))
+		if curErr == nil && (inErr != nil || inObs.Before(curObs)) {
+			return false
+		}
+	}
+	merged := copyAccount(live)
+	merged["quota_snapshot"] = deepCopyMap(inSnap)
+	delete(merged, "backoff_until")
+	reconcileSnapshotLogLimits(merged)
+	if shouldClearEligibility(merged, nil) {
+		delete(merged, "eligibility")
+	}
+	clearAccountReauthRequiredOnAccount(merged)
+	accounts.Set(canonical, merged)
 	return true
 }

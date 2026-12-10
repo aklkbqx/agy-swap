@@ -97,9 +97,9 @@ func (c *tuiController) handlePaletteKey(key string) bool {
 	switch key {
 	case "esc", "ctrl-c":
 		state.mode = tuiBrowse
-	case "up", "k":
+	case "up", "k", "shift-tab":
 		state.movePalette(-1)
-	case "down", "j":
+	case "down", "j", "tab":
 		state.movePalette(1)
 	case "page-up":
 		state.movePalette(-5)
@@ -132,9 +132,9 @@ func (c *tuiController) handleLangPickerKey(key string) {
 	switch key {
 	case "esc", "ctrl-c":
 		state.cancelLangPicker()
-	case "up", "k":
+	case "up", "k", "shift-tab":
 		state.moveLang(-1)
-	case "down", "j":
+	case "down", "j", "tab":
 		state.moveLang(1)
 	case "enter":
 		c.commitTUILanguage()
@@ -163,27 +163,53 @@ func (c *tuiController) handleFormKey(rawKey string) {
 	}
 }
 
-func (c *tuiController) handleBrowseNavKey(key string) bool {
+func (c *tuiController) cycleView(delta int) {
+	order := []tuiView{
+		tuiViewDashboard,
+		tuiViewProfiles,
+		tuiViewHistory,
+		tuiViewSettings,
+		tuiViewDoctor,
+		tuiViewBackup,
+	}
+	cur := 0
+	for i, v := range order {
+		if v == c.state.view {
+			cur = i
+			break
+		}
+	}
+	next := order[cycleIndex(cur, delta, len(order))]
+	c.setView(next)
+	if next == tuiViewDoctor {
+		c.startDoctor(false)
+	}
+}
+
+func (c *tuiController) moveBrowseSelection(delta int) {
 	state := c.state
+	switch state.view {
+	case tuiViewProfiles:
+		state.moveProfile(delta)
+	case tuiViewHistory:
+		state.moveHistory(delta)
+	case tuiViewSettings:
+		state.moveSettings(delta)
+	case tuiViewDoctor:
+		state.moveDoctor(delta)
+	case tuiViewBackup:
+		state.moveBackup(delta)
+	case tuiViewDashboard:
+		state.move(delta)
+	}
+}
+
+func (c *tuiController) handleBrowseNavKey(key string) bool {
 	switch key {
 	case "up", "k":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(-1)
-		case tuiViewHistory:
-			state.moveHistory(-1)
-		case tuiViewDashboard:
-			state.move(-1)
-		}
+		c.moveBrowseSelection(-1)
 	case "down", "j":
-		switch state.view {
-		case tuiViewProfiles:
-			state.moveProfile(1)
-		case tuiViewHistory:
-			state.moveHistory(1)
-		case tuiViewDashboard:
-			state.move(1)
-		}
+		c.moveBrowseSelection(1)
 	case "page-up":
 		c.browsePage(-1)
 	case "page-down":
@@ -205,6 +231,12 @@ func (c *tuiController) browsePage(dir int) {
 		state.moveProfile(5 * dir)
 	case tuiViewHistory:
 		state.moveHistory(5 * dir)
+	case tuiViewSettings:
+		state.moveSettings(dir)
+	case tuiViewDoctor:
+		state.moveDoctor(dir)
+	case tuiViewBackup:
+		state.moveBackup(dir)
 	default:
 		state.move(dir * maxInt(1, len(state.visibleEmails())/2))
 	}
@@ -217,6 +249,12 @@ func (c *tuiController) browseBoundary(last bool) {
 		state.profileIndex = pick2(last, maxInt(0, len(state.profileNames)-1), 0)
 	case tuiViewHistory:
 		state.historyIndex = pick2(last, maxInt(0, len(state.history)-1), 0)
+	case tuiViewSettings:
+		state.settingsIndex = pick2(last, 4, 0)
+	case tuiViewDoctor:
+		state.doctorIndex = pick2(last, maxInt(0, state.doctorActionCount()-1), 0)
+	case tuiViewBackup:
+		state.backupIndex = pick2(last, 3, 0)
 	default:
 		state.moveToBoundary(last)
 	}
@@ -234,6 +272,10 @@ func (c *tuiController) handleBrowseModeOrViewSwitchKey(key string) (handled, qu
 			return true, true
 		}
 		c.setView(tuiViewDashboard)
+	case "tab", "right":
+		c.cycleView(1)
+	case "shift-tab", "left":
+		c.cycleView(-1)
 	case "ctrl-k", ":":
 		state.beginPalette()
 	case "?":
@@ -252,7 +294,7 @@ func (c *tuiController) handleBrowseModeOrViewSwitchKey(key string) (handled, qu
 		c.setView(tuiViewDoctor)
 		c.startDoctor(false)
 	case "b":
-		if state.view == tuiViewDashboard {
+		if state.view != tuiViewBackup {
 			c.setView(tuiViewBackup)
 		} else {
 			c.setView(tuiViewDashboard)
@@ -272,8 +314,11 @@ func (c *tuiController) handleBrowseAccountAndViewKey(key string) bool {
 		case tuiViewDoctor:
 			c.startDoctor(false)
 		case tuiViewDashboard:
-			state.message, state.messageType = "Refreshing quota…", "info"
-			c.startRefresh(true, false)
+			if c.startSmartRefresh != nil {
+				c.startSmartRefresh()
+			} else if c.startRefresh != nil {
+				c.startRefresh(false, false)
+			}
 		}
 	case "a":
 		c.openFormOrRun(state.view == tuiViewSettings, "alias", false, c.runAddAccount)
@@ -320,11 +365,51 @@ func (c *tuiController) handleBrowseEnterKey() {
 	case tuiViewProfiles:
 		if len(state.profileNames) > 0 {
 			c.app.beginTUIForm(state, "profile-edit")
+		} else if state.accounts != nil && state.accounts.Len() > 0 {
+			c.app.beginTUIForm(state, "profile-create")
+		}
+	case tuiViewHistory:
+		if len(state.history) > 0 {
+			c.beginDemoGuardedForm("history-export")
 		}
 	case tuiViewSettings:
-		c.app.beginTUIForm(state, "settings")
+		switch state.settingsIndex {
+		case 1:
+			state.beginLangPicker()
+		case 2:
+			c.app.beginTUIForm(state, "settings")
+			if state.form != nil && len(state.form.Fields) > 4 {
+				state.form.Index = 4
+			}
+		case 3:
+			c.app.beginTUIForm(state, "settings")
+			if state.form != nil && len(state.form.Fields) > 10 {
+				state.form.Index = 10
+			}
+		case 4:
+			c.beginDemoGuardedForm("alias")
+		default:
+			c.app.beginTUIForm(state, "settings")
+		}
 	case tuiViewDoctor:
-		c.startDoctor(false)
+		switch state.doctorIndex {
+		case 1:
+			c.toggleTUIMotion()
+		case 2:
+			state.beginLangPicker()
+		case 3:
+			if c.app.demo {
+				c.demoNotice()
+			} else {
+				c.app.tuiVerifySelected(c.ctx(), state)
+			}
+		default:
+			c.startDoctor(false)
+		}
+	case tuiViewBackup:
+		kinds := []string{"backup-export", "backup-export-encrypted", "backup-import", "backup-verify"}
+		idx := maxInt(0, minInt(len(kinds)-1, state.backupIndex))
+		c.beginDemoGuardedForm(kinds[idx])
 	}
 }
 
@@ -357,7 +442,7 @@ func (c *tuiController) handleBrowseEditAndLayoutKey(key string) {
 			c.beginDemoGuardedForm("binding")
 		}
 	case "w":
-		if state.view == tuiViewDashboard {
+		if state.view == tuiViewDashboard || state.view == tuiViewDoctor {
 			if a.demo {
 				c.demoNotice()
 			} else {
@@ -480,8 +565,8 @@ func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool
 		armFrame()
 		return false
 	}
-	// Uppercase 'L' and 'M' trigger Display Language & Motion controls without
-	// colliding with lowercase 'l' (Logout) or 'm' (Vault Migrate).
+	// Uppercase 'L', 'M', and 'R' trigger Display Language, Motion, and Force
+	// Refresh controls without colliding with lowercase 'l', 'm', or 'r'.
 	switch rawKey {
 	case "L":
 		state.keyFlash = "L"
@@ -494,6 +579,16 @@ func (c *tuiController) handleKeyEvent(rawKey, key string, armFrame func()) bool
 		c.toggleTUIMotion()
 		a.renderTUI(state, outFile)
 		armFrame()
+		return false
+	case "R":
+		if state.view == tuiViewDashboard {
+			state.keyFlash = "R"
+			if c.startRefresh != nil {
+				c.startRefresh(true, false)
+			}
+			a.renderTUI(state, outFile)
+			armFrame()
+		}
 		return false
 	}
 	if handled, quit := c.handleBrowseModeOrViewSwitchKey(key); handled {

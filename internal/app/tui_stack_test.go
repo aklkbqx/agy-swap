@@ -16,16 +16,14 @@ func stackedApp() (*Application, *tuiState) {
 	return a, state
 }
 
-// stackedRule is the frame line index of the body hairline rule between Telemetry Bay and Account Ledger.
-func stackedRule(t *testing.T, lines []string, bodyTop int) int {
+// stackedRule is the frame line index of the body separator row between Telemetry Bay and Account Ledger.
+func stackedRule(t *testing.T, state *tuiState, lines []string) int {
 	t.Helper()
-	for i := maxInt(0, bodyTop); i < len(lines)-4; i++ {
-		if strings.HasPrefix(strings.TrimSpace(stripEscapes(lines[i])), "────") {
-			return i
-		}
+	row := state.bodyTop + state.stackRule
+	if row < maxInt(0, state.bodyTop) || row >= len(lines)-4 {
+		t.Fatalf("stackedRule row=%d out of body bounds [bodyTop=%d, len=%d):\n%s", row, state.bodyTop, len(lines), stripEscapes(strings.Join(lines, "\n")))
 	}
-	t.Fatalf("no body rule from row %d:\n%s", bodyTop, stripEscapes(strings.Join(lines, "\n")))
-	return -1
+	return row
 }
 
 func blankLine(line string) bool { return strings.TrimSpace(stripEscapes(line)) == "" }
@@ -33,26 +31,39 @@ func blankLine(line string) bool { return strings.TrimSpace(stripEscapes(line)) 
 func TestTheStackedDashboardKeepsAirAroundTheTitleAndTheRule(t *testing.T) {
 	a, state := stackedApp()
 	lines := a.tuiLines(state, state.width-2, state.height)
-	rule := stackedRule(t, lines, state.bodyTop)
+	rule := stackedRule(t, state, lines)
 	text := stripEscapes(strings.Join(lines, "\n"))
-	if !blankLine(lines[rule-1]) || !blankLine(lines[rule+1]) {
-		t.Fatalf("the rule needs a blank row above and below:\n%s", text)
+	if !blankLine(lines[rule]) {
+		t.Fatalf("the idle split zone needs a single clean blank spacer row:\n%s", text)
 	}
-	if !strings.Contains(stripEscapes(lines[rule+2]), "ACCOUNTS") {
-		t.Fatalf("expected ACCOUNTS header below the rule air:\n%s", text)
+	if !strings.Contains(stripEscapes(lines[rule+1]), "ACCOUNTS") {
+		t.Fatalf("expected ACCOUNTS header cleanly after the 1-row spacer:\n%s", text)
+	}
+	// Hovering does NOT render any static line; dragging highlights the grip cleanly.
+	a.p.Track = "\x1b[38;5;238m"
+	a.p.Gray = "\x1b[38;5;245m"
+	state.hover.kind = hitRule
+	hoverLines := a.tuiLines(state, state.width-2, state.height)
+	if strings.Contains(stripEscapes(hoverLines[rule]), "────────") {
+		t.Fatalf("hovering split zone must NOT render a rule at row %d, got %q", rule, stripEscapes(hoverLines[rule]))
+	}
+	state.dragging = true
+	dragLines := a.tuiLines(state, state.width-2, state.height)
+	if !strings.Contains(stripEscapes(dragLines[rule]), "────────") {
+		t.Fatalf("expected active drag grip rule at row %d, got %q", rule, stripEscapes(dragLines[rule]))
 	}
 }
 
 func TestTheStackedRuleMovesWithTheOffsetAndStopsAtTheEnds(t *testing.T) {
 	a, state := stackedApp()
-	base := stackedRule(t, a.tuiLines(state, state.width-2, state.height), state.bodyTop)
+	base := stackedRule(t, state, a.tuiLines(state, state.width-2, state.height))
 	state.stackOffset = 2
-	if got := stackedRule(t, a.tuiLines(state, state.width-2, state.height), state.bodyTop); got != base+2 {
+	if got := stackedRule(t, state, a.tuiLines(state, state.width-2, state.height)); got != base+2 {
 		t.Fatalf("offset +2 put the rule at %d, want %d", got, base+2)
 	}
 	state.stackOffset = -100
 	lines := a.tuiLines(state, state.width-2, state.height)
-	top := stackedRule(t, lines, state.bodyTop)
+	top := stackedRule(t, state, lines)
 	if state.stackOffset != top-base {
 		t.Fatalf("the offset was not clamped to where the rule stopped: %d, want %d", state.stackOffset, top-base)
 	}
@@ -61,7 +72,7 @@ func TestTheStackedRuleMovesWithTheOffsetAndStopsAtTheEnds(t *testing.T) {
 	}
 	state.stackOffset = 100
 	lines = a.tuiLines(state, state.width-2, state.height)
-	if bottom := stackedRule(t, lines, state.bodyTop); bottom > state.bodyTop+tuiBodyRowsFor(state.height)-4 {
+	if bottom := stackedRule(t, state, lines); bottom > state.bodyTop+tuiBodyRowsFor(state.height)-4 {
 		t.Fatalf("the ledger must keep room, rule at %d:\n%s", bottom, stripEscapes(strings.Join(lines, "\n")))
 	}
 }
@@ -69,14 +80,14 @@ func TestTheStackedRuleMovesWithTheOffsetAndStopsAtTheEnds(t *testing.T) {
 func TestTheStackedRuleCanBeDraggedToARow(t *testing.T) {
 	a, state := stackedApp()
 	lines := a.tuiLines(state, state.width-2, state.height)
-	rule := stackedRule(t, lines, state.bodyTop)
+	rule := stackedRule(t, state, lines)
 	row := rule + 1 // terminal rows start at 1
 	onRule := func(row int) bool { _, ok := state.hitAt(row-1, 10, hitRule); return ok }
 	if !onRule(row) || onRule(row-3) {
 		t.Fatalf("hit test wrong around terminal row %d", row)
 	}
 	state.dragStackRule(row + 2)
-	if got := stackedRule(t, a.tuiLines(state, state.width-2, state.height), state.bodyTop); got != rule+2 {
+	if got := stackedRule(t, state, a.tuiLines(state, state.width-2, state.height)); got != rule+2 {
 		t.Fatalf("dragging to row %d put the rule at line %d, want %d", row+2, got, rule+2)
 	}
 }
@@ -114,10 +125,10 @@ func TestTheStackedRuleStaysWhenEverythingFits(t *testing.T) {
 	state.motionEnabled = false
 	state.width, state.height = 80, 44
 	a.tuiLines(state, state.width-2, state.height)
-	base := stackedRule(t, a.tuiLines(state, state.width-2, state.height), state.bodyTop)
+	base := stackedRule(t, state, a.tuiLines(state, state.width-2, state.height))
 	for _, offset := range []int{-5, 5} {
 		state.stackOffset = offset
-		if got := stackedRule(t, a.tuiLines(state, state.width-2, state.height), state.bodyTop); got != base || state.stackOffset != 0 {
+		if got := stackedRule(t, state, a.tuiLines(state, state.width-2, state.height)); got != base || state.stackOffset != 0 {
 			t.Fatalf("offset %d moved the rule to %d (from %d), offset now %d", offset, got, base, state.stackOffset)
 		}
 	}

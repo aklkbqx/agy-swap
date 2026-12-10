@@ -47,24 +47,29 @@ type PoolSnapshot struct {
 
 // AccountSnapshot represents one non-secret account/profile entry.
 type AccountSnapshot struct {
-	Provider        string         `json:"provider"`
-	ID              string         `json:"id"`
-	Label           string         `json:"label"`
-	Email           string         `json:"email,omitempty"`
-	Alias           string         `json:"alias,omitempty"`
-	Slot            int            `json:"slot,omitempty"`
-	Tier            string         `json:"tier,omitempty"`
-	Active          bool           `json:"active"`
-	Eligible        bool           `json:"eligible"`
-	Protected       bool           `json:"protected,omitempty"`
-	Disabled        bool           `json:"disabled,omitempty"`
-	Health          AccountHealth  `json:"health"`
-	RemainingPct    *float64       `json:"remaining_pct"`
-	Pools           []PoolSnapshot `json:"pools,omitempty"`
-	EarliestResetAt string         `json:"earliest_reset_at,omitempty"`
-	ObservedAt      string         `json:"observed_at,omitempty"`
-	Stale           bool           `json:"stale,omitempty"`
-	Warnings        []string       `json:"warnings,omitempty"`
+	Provider           string         `json:"provider"`
+	ID                 string         `json:"id"`
+	Label              string         `json:"label"`
+	Email              string         `json:"email,omitempty"`
+	Alias              string         `json:"alias,omitempty"`
+	Slot               int            `json:"slot,omitempty"`
+	Tier               string         `json:"tier,omitempty"`
+	Paid               *bool          `json:"paid,omitempty"`
+	Trial              bool           `json:"trial,omitempty"`
+	Restricted         bool           `json:"restricted,omitempty"`
+	Active             bool           `json:"active"`
+	Eligible           bool           `json:"eligible"`
+	Protected          bool           `json:"protected,omitempty"`
+	Disabled           bool           `json:"disabled,omitempty"`
+	Health             AccountHealth  `json:"health"`
+	RemainingPct       *float64       `json:"remaining_pct"`
+	UsableRemainingPct *float64       `json:"usable_remaining_pct,omitempty"`
+	ModelSummary       string         `json:"model_summary,omitempty"`
+	Pools              []PoolSnapshot `json:"pools,omitempty"`
+	EarliestResetAt    string         `json:"earliest_reset_at,omitempty"`
+	ObservedAt         string         `json:"observed_at,omitempty"`
+	Stale              bool           `json:"stale,omitempty"`
+	Warnings           []string       `json:"warnings,omitempty"`
 }
 
 // ProviderCapabilities advertises how each provider can be controlled safely.
@@ -273,6 +278,12 @@ func RecommendStickyFillFirst(accounts []AccountSnapshot, stickyFloorPct float64
 		// Prefer non-active candidates when active dropped below sticky floor.
 		if candidates[i].Active != candidates[j].Active {
 			return !candidates[i].Active
+		}
+		if candidates[i].Restricted != candidates[j].Restricted {
+			return !candidates[i].Restricted
+		}
+		if candidates[i].Trial != candidates[j].Trial {
+			return !candidates[i].Trial
 		}
 		ri := -1.0
 		if candidates[i].RemainingPct != nil {

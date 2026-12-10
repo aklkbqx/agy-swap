@@ -7,11 +7,32 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/hudipc"
 )
 
 // supervisorPIDEnv tells processes started by agy (such as the statusline
 // command) which agy-swap supervisor owns the session.
 const supervisorPIDEnv = "AGY_SWAP_SUPERVISOR_PID"
+
+var supervisorAncestorFunc = hudipc.IsLiveSupervisorAncestor
+
+// shouldSkipSyncForEnv reports whether AGY_SWAP_SKIP_SYNC=1 comes from a genuine
+// caller or live ancestor supervisor rather than a leaked daemon environment.
+func shouldSkipSyncForEnv() bool {
+	if os.Getenv("AGY_SWAP_SKIP_SYNC") != "1" {
+		return false
+	}
+	raw := strings.TrimSpace(os.Getenv(supervisorPIDEnv))
+	if raw == "" {
+		return true
+	}
+	pid, err := strconv.Atoi(raw)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return supervisorAncestorFunc(pid)
+}
 
 // blockedStateFreshness bounds how long a published "blocked" state is shown.
 // The live notifier republishes at least once per notice interval while a
@@ -53,21 +74,26 @@ func (a *Application) publishSessionBlockedState(s *runNowSession, pid int, acco
 	if s.chain != nil {
 		chainID = s.chain.ChainID
 	}
-	rec := SessionStateRecord{
-		PID:       pid,
-		Account:   account,
-		State:     "active",
-		CWD:       s.cwd,
-		ChainID:   chainID,
-		SwapCount: swapCount,
-		StartedAt: s.sessionStartedAt,
-	}
-	if status = strings.TrimSpace(status); status != "" {
-		rec.State = "blocked"
-		rec.WaitReason = status
-		rec.BlockedReason = strings.TrimSpace(reason)
-	}
-	_ = WriteSessionStateFile(a.paths, rec)
+	trimmedStatus := strings.TrimSpace(status)
+	_ = UpdateSessionStateFields(a.paths, pid, func(rec *SessionStateRecord) {
+		rec.Account = account
+		rec.CWD = s.cwd
+		rec.ChainID = chainID
+		rec.SwapCount = swapCount
+		rec.SupportsManualSwitch = true
+		if s.sessionStartedAt != "" {
+			rec.StartedAt = s.sessionStartedAt
+		}
+		if trimmedStatus != "" {
+			rec.State = "blocked"
+			rec.WaitReason = trimmedStatus
+			rec.BlockedReason = strings.TrimSpace(reason)
+		} else {
+			rec.State = "active"
+			rec.WaitReason = ""
+			rec.BlockedReason = ""
+		}
+	})
 }
 
 func readSessionStateRecordForPID(paths Paths, pid int) (SessionStateRecord, bool) {
@@ -93,7 +119,7 @@ func (a *Application) supervisorBlockedSegment(now time.Time) string {
 		return ""
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(os.Getenv(supervisorPIDEnv)))
-	if err != nil || pid <= 0 {
+	if err != nil || pid <= 0 || !supervisorAncestorFunc(pid) {
 		return ""
 	}
 	rec, ok := readSessionStateRecordForPID(a.paths, pid)

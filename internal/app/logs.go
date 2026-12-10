@@ -386,12 +386,12 @@ func modelFamily(label string) string {
 	if wordPresent(lower, "argon") {
 		return "argon"
 	}
-	for _, word := range []string{"gemini", "flash", "neon", "hydrogen"} {
+	for _, word := range []string{"gemini", "flash", "neon", "hydrogen", "carbon"} {
 		if wordPresent(lower, word) {
 			return "gemini"
 		}
 	}
-	for _, word := range []string{"claude", "anthropic"} {
+	for _, word := range []string{"claude", "anthropic", "opus", "sonnet", "haiku"} {
 		if wordPresent(lower, word) {
 			return "claude"
 		}
@@ -706,7 +706,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 				if latest != nil && hasResponse {
 					latest.Response = true
 				}
-				if hasError {
+				if hasError && isLogScannerErrorLine(line) {
 					match := errorLogPattern.FindStringSubmatch(line)
 					if match == nil {
 						match = resetsInPattern.FindStringSubmatch(line)
@@ -722,7 +722,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 						model = inferExhaustedModelFromLine(line, model)
 						duration, okDuration := parseDuration(match[1])
 						observed, okTime := parseLogTimestamp(line, info.ModTime())
-						if email != "" && model.Family != "" && okDuration && duration > 0 && okTime && !containsASCIIFold(line, "model_capacity_exhausted") {
+						if email != "" && model.Family != "" && okDuration && duration > longQuotaResetThreshold && okTime && !containsASCIIFold(line, "model_capacity_exhausted") {
 							reset := observed.Add(duration)
 							now := time.Now()
 							if reset.After(now) && reset.Sub(now) <= maxLimitDuration {
@@ -744,7 +744,15 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 				}
 				if hasExit {
 					if match := streamExitLogPattern.FindStringSubmatch(line); match != nil {
+						request := pending[match[1]]
 						delete(pending, match[1])
+						if request != nil && request.Response && !request.Failed {
+							// agy 1.5.26 may emit "Stream goroutine exited" just before
+							// "Stream completed"; record available evidence before clearing pending.
+							if completed, ok := parseLogTimestamp(line, info.ModTime()); ok {
+								record(request.Email, request.Model, "available", completed, nil)
+							}
+						}
 					}
 				}
 			}

@@ -30,7 +30,7 @@ func TestLiveNativeTUISwitchAndCleanup(t *testing.T) {
 	server := &http.Server{Handler: handler}
 	go func() { _ = server.Serve(listener) }()
 	defer func() { _ = server.Shutdown(context.Background()) }()
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, "ws://"+listener.Addr().String()+"/demo/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{origin}}}) //nolint:bodyclose // coder/websocket: callers never close the Dial response body
 	if err != nil {

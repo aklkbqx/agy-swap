@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.0.0: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.0: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (ภาษาไทย)
@@ -31,7 +31,7 @@
 | รันงาน CLI ต่อเนื่องแม้โควตาใกล้หมด | `agy-swap run --auto-swap` บีบอัดบริบทตอนว่างก่อนโควตาเหลือ 0% สร้างสรุปส่งต่อแบบปิดบังข้อมูลส่วนตัว และทำงานต่อบนบัญชีถัดไปที่พร้อมใช้ |
 | แยกโปรเจกต์หรือเปิดหลายเทอร์มินัล | ผูกโฟลเดอร์โปรเจกต์ด้วย `profile` / `bind` กันโทเคนจากหน้าต่างอื่นมาทับ (`--sync-session`) และซิงก์บัญชีที่สลับแล้วข้ามเทอร์มินัล |
 | ปกป้องบัญชีหลักและข้อมูลส่วนตัว | ล็อกบัญชีหลักไม่ให้ถูกหมุนอัตโนมัติด้วย `account protect` แยก HTTP transport และ ID ต่อบัญชี และหยุดอัตโนมัติเมื่อเจอ `VERIFY` หรือข้อจำกัดการใช้งาน |
-| สคริปต์และแสดงผลบนพรอมต์ | หมุนบัญชี (`next --family claude`), อธิบายบัญชีที่แนะนำ (`recommend`), ติดตั้ง `statusline` (Starship, tmux, zsh), ตรวจระบบ (`doctor`), สำรองข้อมูลเข้ารหัส AES-GCM และส่งออก `--json` |
+| สคริปต์และแสดงผลบนพรอมต์ | หมุนบัญชี (`next --family claude`), อธิบายบัญชีที่แนะนำ (`recommend`), ใช้ `statusline` HUD และ TUI Studio พร้อมคลิกสลับบัญชีด้วย `Cmd+Click`, ตรวจระบบ (`doctor`), ดูบันทึกระบบ (`logs`), สำรองข้อมูลเข้ารหัส AES-GCM และส่งออก `--json` |
 
 ## การติดตั้ง
 
@@ -64,12 +64,11 @@ agy-swap                      # เปิดคอนโซล TUI ดูโค�
 agy-swap run --auto-swap      # ตัวเลือกเสริม: รัน agy พร้อมระบบสลับบัญชีและส่งต่องานอัตโนมัติ
 ```
 
-## อะไรใหม่ใน v3.0
+## อะไรใหม่ใน v3.1
 
-- ออกแบบหน้าจอ TUI ใหม่ทั้งหมดเป็นคอนโซล Obsidian กว้างสูงสุด 112 คอลัมน์ พร้อมแถบแสดงโควตาหลายพูล ตารางบัญชีอ่านง่าย รองรับหน้าจอแคบและโหมด ASCII สลับภาษาในหน้าจอได้สดๆ 5 ภาษาด้วยปุ่ม `L` (อังกฤษ ไทย ญี่ปุ่น เกาหลี จีนตัวย่อ) และคง `0fps` ตอนไม่ได้ใช้งานพร้อมปุ่ม `M` ปรับแอนิเมชัน
-- ระบบ `auto-swap` บีบอัดบริบทตอนว่างระหว่างรอบคำสั่ง (`turn-boundary`) บน macOS และ Linux ก่อนโควตาหมดโดยไม่ล้างข้อความที่คุณกำลังพิมพ์ พร้อมสลับกลับไปแบบ reactive เมื่อหมดเวลาหรืออยู่บน Windows และสร้างสรุปส่งต่อ 48 KB คู่กับบริบทส่วนตัวสูงสุด 192 KB ที่สิทธิ์ `0600` ใน `~/.gemini/handoffs/`
-- รองรับการเปิดบทสนทนาเดิมต่ออัตโนมัติ (`--resume`) เมื่อกู้คืนในบัญชีเดิม และเปิดเลือกใช้ `--resume` ข้ามบัญชีบนแพ็กเกจ Pro/Ultra พร้อม fallback กลับไปใช้สรุปส่งต่ออัตโนมัติหากรอบแรกไม่สำเร็จ
-- เพิ่มความปลอดภัยระดับบัญชีและหลายเทอร์มินัลด้วย `account protect`, circuit breaker ที่หยุดทันทีเมื่อเจอ `VERIFY` หรือข้อจำกัด ToS, การแยก HTTP transport ต่อบัญชี, รีโหลด IDE hub แบบไม่บล็อก และคำสั่ง `agy-swap sessions` / `auto-swap sessions`
+- รวมระบบ `agy-statusline` HUD และหน้าต่างปรับแต่ง TUI Studio (`agy-swap statusline ui`) เข้ามาใน `agy-swap` โดยตรง รองรับการกด `Cmd+Click` บนชิปบัญชี (`agy-swap://`) คำสั่ง `click-handler` และตัวตรวจสถานะ `click-debug` (อ่านเพิ่มเติมใน [docs/statusline.md](../statusline.md))
+- แยกแสดงสิทธิ์แผน `Pro·trial` และความพร้อมใช้งานรายโมเดล (`gem·ltd` และ `Not included in plan`) ให้ตรงกันทั้ง TUI, HUD และ `auto-swap` พร้อมตัวเลือกสลับโมเดลภายในบัญชีเดิมเมื่อหมดเพียงพูลเดียว (`auto_swap.same_account_model_policy`)
+- เพิ่มบันทึกเหตุการณ์ `agy-swap logs` แบบหมุนเวียนและปิดบังข้อมูลลับอัตโนมัติ พร้อมยกระดับการตรวจแบนเนอร์เริ่มต้นและคูลดาวน์รายพูลต่อยอดจากคอนโซล Obsidian และระบบส่งต่อบริบทใน v3.0
 
 ## คอนโซล TUI แบบโต้ตอบ
 
@@ -116,6 +115,8 @@ agy-swap recommend                     # อธิบายบัญชีถั
 agy-swap switch 2                      # สลับบัญชีด้วยอีเมล ชื่อเล่น หรือเลขลำดับ
 agy-swap next --family claude          # รีเฟรชและสลับไปบัญชีถัดไปที่ยังมีโควตา Claude/GPT
 agy-swap statusline install            # แสดงโควตาบนพรอมต์ Starship, tmux หรือ zsh
+agy-swap statusline ui                 # เปิด TUI Studio และตั้งค่าชิป Cmd+Click
+agy-swap logs                          # ดูบันทึกเหตุการณ์ supervisor journal ล่าสุด
 agy-swap sessions                      # ตรวจเซสชัน agy ในเครื่องและ session budget บน macOS
 ```
 

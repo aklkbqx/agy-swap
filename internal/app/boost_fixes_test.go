@@ -172,14 +172,18 @@ func TestTUISubviewEscReturnsToDashboardAndSettingsBindingKey(t *testing.T) {
 		}
 	}
 
-	// In Settings, 'b' should return to Dashboard and 'f' should open the binding form.
+	// In Settings, 'b' switches to Backup and 'b' again returns to Dashboard; 'f' opens the binding form.
 	state.view = tuiViewSettings
 	c.handleKeyEvent("b", "b", func() {})
+	if state.view != tuiViewBackup {
+		t.Fatalf("expected 'b' in Settings view to switch to Backup, got %v", state.view)
+	}
+	c.handleKeyEvent("b", "b", func() {})
 	if state.view != tuiViewDashboard {
-		t.Fatalf("expected 'b' in Settings view to return to Dashboard, got %v", state.view)
+		t.Fatalf("expected 'b' in Backup view to return to Dashboard, got %v", state.view)
 	}
 	if state.form != nil {
-		t.Fatalf("expected 'b' in Settings view not to open form, got %#v", state.form)
+		t.Fatalf("expected 'b' in Settings/Backup views not to open form, got %#v", state.form)
 	}
 
 	state.view = tuiViewSettings

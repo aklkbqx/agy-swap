@@ -696,6 +696,8 @@ func isDeniedWorktreePath(relPath string) bool {
 	case "accounts.json",
 		"vault.json",
 		"mcp_oauth_tokens.json",
+		"mcp-oauth-tokens.lkg.bak",
+		"mcp-oauth-guard-state.json",
 		"oauth_creds.json",
 		"google_accounts.json",
 		".netrc",

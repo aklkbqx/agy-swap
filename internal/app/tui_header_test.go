@@ -14,7 +14,7 @@ func headerApp() (*Application, *tuiState) {
 func TestHeaderShowsTheWordmarkVersionAndCreditWhenThereIsRoom(t *testing.T) {
 	a, state := headerApp()
 	line := a.tuiHeaderLinesWithVersion("2.13.0", state, 118)[0]
-	for _, want := range []string{"agy/swap", "v2.13.0", "Accounts", "LOCAL", "[L:EN]"} {
+	for _, want := range []string{"agy/swap", "v2.13.0", "◉", "◫", "◷", "❖", "✚", "▣", "LOCAL", "[L:EN]"} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("header is missing %q: %q", want, line)
 		}
