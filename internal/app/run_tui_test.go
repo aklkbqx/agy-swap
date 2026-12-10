@@ -145,6 +145,22 @@ func TestRunTUICardStylingAndSurfaceParity(t *testing.T) {
 	if strings.Contains(rcPlain, "\x1b[") || !strings.Contains(rcPlain, "|") {
 		t.Fatalf("plain/ascii receipt invalid: %q", rcPlain)
 	}
+
+	// Long detail lines wrap cleanly within width and keep the rail prefix on every line.
+	longDetail := "handoff RESUME (clean+checkpoint) · 4 steps (2 active) · 3 files · 18.0 KB · 1.6s -> relaunching..."
+	wrapped := renderRunReceipt(pColor, runToneSuccess, "switched to alpha@example.invalid", []string{longDetail}, 72, false)
+	wrappedLines := strings.Split(strings.TrimRight(wrapped, "\n"), "\n")
+	if len(wrappedLines) < 3 {
+		t.Fatalf("expected long receipt detail to wrap across >=3 total lines, got %d: %q", len(wrappedLines), wrapped)
+	}
+	for i, line := range wrappedLines {
+		if !strings.Contains(line, "┃") {
+			t.Fatalf("wrapped line %d missing rail glyph: %q", i, line)
+		}
+		if got := visibleWidth(line); got > 72 {
+			t.Fatalf("wrapped line %d width %d > 72: %q", i, got, line)
+		}
+	}
 }
 
 func TestInlineCardWriterRedrawClearCommitAndModes(t *testing.T) {

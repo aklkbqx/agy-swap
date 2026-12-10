@@ -21,5 +21,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "run" {
+		os.Exit(application.RunDemoRuntime(context.Background(), os.Args[2:]))
+	}
 	os.Exit(application.Run(context.Background(), os.Args[1:]))
 }

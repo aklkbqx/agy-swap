@@ -163,29 +163,34 @@ func renderRunCardHeaderContent(p palette, left, right string, innerW int) strin
 }
 
 func renderRunReceipt(p palette, tone runCardTone, headline string, details []string, width int, ascii bool) string {
-	_ = width
 	accent := runToneColor(p, tone)
 	rail := runCardRailGlyph(p)
 	glyph := runToneGlyph(tone)
+	head := rail + " agy/swap  " + glyph + " " + headline
+	detailPrefix := rail + " "
+	detailSuffix := ""
+	if p.Reset != "" {
+		head = accent + p.Bold + rail + p.Reset + " " + tuiWordmark(p) + "  " + accent + p.Bold + glyph + p.Reset + " " + p.White + headline + p.Reset
+		detailPrefix = firstString(p.Blue, p.muted()) + rail + p.Reset + " " + p.secondary()
+		detailSuffix = p.Reset
+	}
 
 	lines := make([]string, 0, 1+len(details))
-	if p.Reset == "" {
-		lines = append(lines, rail+" agy/swap  "+glyph+" "+headline)
-		for _, d := range details {
-			if strings.TrimSpace(d) == "" {
-				continue
-			}
-			lines = append(lines, rail+" "+d)
+	lines = append(lines, head)
+	detailMax := 0
+	if width > 0 {
+		detailMax = maxInt(20, width-3)
+	}
+	for _, d := range details {
+		if strings.TrimSpace(d) == "" {
+			continue
 		}
-	} else {
-		head := accent + p.Bold + glyph + p.Reset + " " + p.White + headline + p.Reset
-		lines = append(lines, accent+p.Bold+rail+p.Reset+" "+tuiWordmark(p)+"  "+head)
-		detailRail := firstString(p.Blue, p.muted()) + rail + p.Reset
-		for _, d := range details {
-			if strings.TrimSpace(d) == "" {
-				continue
-			}
-			lines = append(lines, detailRail+" "+p.secondary()+d+p.Reset)
+		segs := []string{strings.TrimSpace(cleanText(d))}
+		if detailMax > 0 {
+			segs = wrapRunText(d, detailMax)
+		}
+		for _, seg := range segs {
+			lines = append(lines, detailPrefix+seg+detailSuffix)
 		}
 	}
 	if ascii {
