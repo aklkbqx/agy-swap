@@ -132,7 +132,7 @@ func (a *Application) repairRunSessionToken(ctx context.Context) {
 	installID, installUUID := a.resolveAccountIdentity(storedActive)
 	if a.credentials.applyUnlockedWithIdentity(ctx, tok, storedActive, installID, installUUID, false) {
 		a.traceJournal("token", "repaired", storedActive, "", "applied", 0, 0, nil)
-		fmt.Fprintf(a.Err, "agy-swap: repaired active session token for %s\n", storedActive)
+		a.emitRuntimeNotice(nil, runToneInfo, fmt.Sprintf("repaired active session token for %s", storedActive), "")
 	} else {
 		a.traceJournal("token", "repair_failed", storedActive, "", "apply_rejected", 0, 0, nil)
 	}
@@ -639,7 +639,7 @@ func (a *Application) recoverAuthMismatch(ctx context.Context, s *runNowSession,
 		s.ui.Skipped("halted", fmt.Sprintf("session authenticated as %s and could not restore token for %s", conflicting, expected))
 		return stop()
 	}
-	fmt.Fprintf(a.Err, "agy-swap: session authenticated as %s instead of %s; restored %s (%d/%d)\n", conflicting, expected, expected, authMismatches+1, maxAuthMismatchRelaunches)
+	a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("session authenticated as %s instead of %s; restored %s (%d/%d)", conflicting, expected, expected, authMismatches+1, maxAuthMismatchRelaunches), "")
 	tierLabel, remPct, remKnown := a.targetQuotaSummary(expected, firstString(s.opts.Family, child.Family))
 	s.ui.Switched("restored", expected, tierLabel, remPct, remKnown, time.Since(swapStart), handoffBriefResult{}, "relaunch")
 	return runRecovery{
@@ -888,13 +888,13 @@ func (a *Application) resolveRecoverySwitchBranch(
 	if outcome.Status == compactBeforeSwapStatus {
 		// The user chose to swap at the prompt that runs before
 		// /compact: resume here, compact, then swap without asking again.
-		fmt.Fprintf(a.Err, "agy-swap: compacting on %s before swapping to a backup account...\n", sessionEmail)
+		a.emitRuntimeNotice(s, runToneInfo, fmt.Sprintf("compacting on %s before swapping to a backup account...", sessionEmail), "")
 		s.compactor.armCompactBeforeSwap(sessionEmail)
 		return recoverySwitchResult{step: recoveryRetry, targetEmail: sessionEmail, targetFamily: targetFamily}, true
 	}
 	if class == agyErrClassProactive && !oneOf(outcome.Status, "circuit_open", "manual_switch_pause", "same_account_stopped") &&
 		sessionEmail != "" && strings.TrimSpace(convID) != "" && a.canResumeProactiveAccount(ctx, sessionEmail) {
-		fmt.Fprintf(a.Err, "agy-swap: no backup ready after compact (%s); resuming %s...\n", firstString(outcome.Reason, outcome.Status), sessionEmail)
+		a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("no backup ready after compact (%s); resuming %s...", firstString(outcome.Reason, outcome.Status), sessionEmail), "")
 		return recoverySwitchResult{step: recoveryRetry, targetEmail: sessionEmail, targetFamily: targetFamily}, true
 	}
 	a.reportSkippedRecoveryOutcome(s, outcome, briefCh)
@@ -961,7 +961,7 @@ func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSessio
 					record429(out, false)
 					return out, true
 				}
-				fmt.Fprintf(a.Err, "agy-swap: %s no longer owns the active sign-in; checking backup accounts instead of switching model.\n", sessionEmail)
+				a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("%s no longer owns the active sign-in; checking backup accounts instead of switching model.", sessionEmail), "")
 				offered = sameAccountModelChoice{}
 			case "stop":
 				return autoSwapOutcome{Status: "same_account_stopped", Reason: "stopped at same-account model switch prompt"}, false
@@ -980,8 +980,8 @@ func (a *Application) executeRecoverySwitch(ctx context.Context, s *runNowSessio
 		if offered.FallbackModelID != "" && ctx.Err() == nil &&
 			!oneOf(outcome.Status, "circuit_open", "manual_switch_pause", "cancelled") &&
 			a.shouldCheckSameAccountSwitchBeforeSwap(ctx, s, sessionEmail, need) {
-			fmt.Fprintf(a.Err, "agy-swap: no backup account ready (%s); switching %s to %s.\n",
-				firstString(outcome.Reason, outcome.Status), sessionEmail, offered.FallbackModelID)
+			a.emitRuntimeNotice(s, runToneInfo, fmt.Sprintf("no backup account ready (%s); switching %s to %s.",
+				firstString(outcome.Reason, outcome.Status), sessionEmail, offered.FallbackModelID), "")
 			out := sameAccountSwitchOutcome(sessionEmail, offered.FallbackModelID, offered.FallbackFamily)
 			record429(out, false)
 			return out, true
@@ -1135,7 +1135,7 @@ func (a *Application) lookupRecoveryTargetAccount(accounts *Accounts, targetEmai
 func (a *Application) reportSkippedRecoveryOutcome(s *runNowSession, outcome autoSwapOutcome, briefCh <-chan handoffBriefMsg) {
 	if outcome.preserveBrief || oneOf(outcome.Status, "model_mismatch", "same_account_stopped") {
 		if file, _ := a.collectHandoffBrief(s, "clean-summary", false, briefCh); file != "" {
-			fmt.Fprintf(a.Err, "agy-swap: preserved handoff brief at %s\n", file)
+			a.emitRuntimeNotice(s, runToneInfo, "preserved handoff brief", file)
 		}
 	}
 	s.ui.Skipped(outcome.Status, outcome.Reason)
@@ -1213,11 +1213,11 @@ func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSessi
 	if !sameAccount && s.handoffMode == "resume" && s.settings.AutoSwap.AllowCrossAccountResume && handoffMode == "clean-summary" && a.Err != nil {
 		switch {
 		case hasSwarmOrSubagents(a.paths.Home, spec.convID):
-			fmt.Fprintf(a.Err, "agy-swap: active swarm/subagent state detected; forcing 2-tier clean-summary handoff for cross-account switch to %s\n", spec.targetEmail)
+			a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("active swarm/subagent state detected; forcing 2-tier clean-summary handoff for cross-account switch to %s", spec.targetEmail), "")
 		case a.isAccountFreeTier(spec.targetEmail):
-			fmt.Fprintf(a.Err, "agy-swap: target %s is Free-tier; falling back from cross-account --resume to 2-tier clean-summary handoff\n", spec.targetEmail)
+			a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("target %s is Free-tier; falling back from cross-account --resume to 2-tier clean-summary handoff", spec.targetEmail), "")
 		default:
-			fmt.Fprintf(a.Err, "agy-swap: source or target %s is not a confirmed paid account; falling back from cross-account --resume to 2-tier clean-summary handoff\n", spec.targetEmail)
+			a.emitRuntimeNotice(s, runToneWarn, fmt.Sprintf("source or target %s is not a confirmed paid account; falling back from cross-account --resume to 2-tier clean-summary handoff", spec.targetEmail), "")
 		}
 	}
 	crossAccount := handoffMode == "resume" && !sameAccount
@@ -1471,7 +1471,7 @@ func (a *Application) collectHandoffBrief(s *runNowSession, handoffMode string, 
 
 func (a *Application) collectHandoffBriefFull(s *runNowSession, handoffMode string, crossAccount, targetConfirmedPaid bool, targetEmail string, briefCh <-chan handoffBriefMsg) (file string, res handoffBriefResult, orchHints SessionOrchestrationHints) {
 	if handoffMode == "resume" && crossAccount {
-		fmt.Fprintln(a.Err, "agy-swap: warning: --handoff=resume reuses conversation trajectory across accounts.")
+		a.emitRuntimeNotice(s, runToneWarn, "warning: --handoff=resume reuses conversation trajectory across accounts.", "")
 	}
 	if briefCh == nil {
 		return "", handoffBriefResult{}, SessionOrchestrationHints{}
@@ -2107,8 +2107,26 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 		isResetWait := oneOf(outcome.Status, "no_candidate", "all_exhausted_wait", "model_mismatch")
 		isGateWait := oneOf(outcome.Status, "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded")
 		sliceCap := 5 * time.Second
-		if !s.interactiveTTY && isResetWait && waitDur > 60*time.Second {
+		if s.interactiveTTY && s.ui != nil && !s.ui.reducedMotion {
+			sliceCap = time.Second
+		} else if !s.interactiveTTY && isResetWait && waitDur > 60*time.Second {
 			sliceCap = 60 * time.Second
+		}
+
+		nextEmail := firstString(outcome.RecoveryEmail, sessionEmail)
+		nextTier := ""
+		if nextEmail != "" && a.store != nil {
+			if accs, lErr := a.store.Load(false); lErr == nil && accs != nil {
+				if acc, ok := accs.Get(nextEmail); ok {
+					nextTier = accountTierDisplayLabel(acc)
+				}
+			}
+		}
+		meta := waitCardMeta{
+			AccountEmail: nextEmail,
+			AccountTier:  nextTier,
+			ResumeAt:     waitUntil,
+			Reason:       outcome.Reason,
 		}
 
 		remaining := waitUntil.Sub(autoSwapNow())
@@ -2116,7 +2134,7 @@ func (a *Application) awaitAutoSwapTarget(ctx context.Context, s *runNowSession,
 		circuitTripped := false
 		peerCacheReady := false
 		for remaining > 0 && !adoptedEarly && !circuitTripped && !peerCacheReady {
-			s.ui.UpdateWait(remaining, outcome.Status)
+			s.ui.UpdateWaitDetail(remaining, waitDur, outcome.Status, meta)
 			slice := min(remaining, sliceCap)
 			_, filesChanged := sleepOrWake(ctx, slice, watch)
 			if ctx.Err() != nil {

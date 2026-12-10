@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -86,61 +88,114 @@ func (p *autoSwapPool) mismatchSummary(model string) *modelMismatchSummary {
 	}
 }
 
-func formatModelMismatchFallbackLine(idx int, cand modelMismatchCandidate) string {
-	var parts []string
-	if cand.Tier != "" {
-		parts = append(parts, cand.Tier)
+func renderModelMismatchCard(summary modelMismatchSummary, timeout time.Duration, hasWait bool, selectedIdx int, p palette, width int, lang string, ascii bool) []string {
+	if width <= 0 {
+		width = 80
 	}
-	if cand.Known {
-		parts = append(parts, fmt.Sprintf("%.0f%% left", cand.Pct))
+	innerW := maxInt(18, width-3)
+	labelW := minInt(11, maxInt(7, innerW/7))
+
+	rows := []string{
+		renderRunKVRow(p, tuiT(lang, "run_lbl_model"), p.White+p.Bold+cleanText(summary.RequiredModel)+p.Reset, labelW, innerW),
+		renderRunKVRow(p, tuiT(lang, "run_lbl_status"), p.Yellow+"Not confirmed on ready backup accounts"+p.Reset, labelW, innerW),
 	}
-	switch cand.Match {
-	case modelMatchUnknown:
-		parts = append(parts, "catalog unverified")
-	case modelMatchDisabled:
-		parts = append(parts, "model disabled")
-	case modelMatchAbsent:
-		parts = append(parts, "model absent")
+	if len(summary.CooldownSame) > 0 {
+		cool := summary.CooldownSame[0]
+		rows = append(rows, renderRunKVRow(p, tuiT(lang, "run_lbl_next"), p.White+cleanText(cool.Email)+p.Reset+" "+p.muted()+"(↺ "+formatWaitCountdown(cool.Wait)+")"+p.Reset, labelW, innerW))
 	}
-	if len(cand.ModelsHint) > 0 {
-		parts = append(parts, "has "+strings.Join(cand.ModelsHint, ", "))
+	rows = append(rows, "", p.muted()+p.Bold+tuiT(lang, "run_sec_options")+p.Reset)
+
+	itemIdx := 0
+	if hasWait {
+		waitMeta := ""
+		if len(summary.CooldownSame) > 0 {
+			waitMeta = summary.CooldownSame[0].Email + " · ↺ " + formatWaitCountdown(summary.CooldownSame[0].Wait)
+		}
+		rows = append(rows, renderRunOptionRow(
+			p,
+			"[w]",
+			tuiT(lang, "run_act_wait_model"),
+			waitMeta,
+			firstString(p.Blue, p.Cyan)+p.Bold+tuiT(lang, "run_default_tag")+p.Reset,
+			selectedIdx == itemIdx,
+			false,
+			innerW,
+		))
+		itemIdx++
 	}
-	return fmt.Sprintf("[%d] %s (%s)", idx+1, cand.Email, strings.Join(parts, " · "))
+
+	barW := minInt(10, maxInt(4, innerW/8))
+	for i, fb := range summary.Fallbacks {
+		var metaParts []string
+		if fb.Tier != "" {
+			metaParts = append(metaParts, fb.Tier)
+		}
+		switch fb.Match {
+		case modelMatchUnknown:
+			metaParts = append(metaParts, "catalog unverified")
+		case modelMatchDisabled:
+			metaParts = append(metaParts, "model disabled")
+		case modelMatchAbsent:
+			metaParts = append(metaParts, "model absent")
+		}
+		if len(fb.ModelsHint) > 0 {
+			metaParts = append(metaParts, "has "+strings.Join(fb.ModelsHint, ", "))
+		}
+		keyTag := fmt.Sprintf("[%d]", i+1)
+		if len(summary.Fallbacks) == 1 {
+			keyTag = "[f]"
+		}
+		rows = append(rows, renderRunOptionRow(
+			p,
+			keyTag,
+			fb.Email,
+			strings.Join(metaParts, " · "),
+			renderRunQuotaMeter(p, fb.Pct, fb.Known, barW),
+			selectedIdx == itemIdx,
+			false,
+			innerW,
+		))
+		itemIdx++
+	}
+
+	rows = append(rows, renderRunOptionRow(
+		p,
+		"[q]",
+		tuiT(lang, "run_act_stop"),
+		"",
+		"",
+		selectedIdx == itemIdx,
+		false,
+		innerW,
+	))
+
+	rightTag := fmt.Sprintf("%s %ds", tuiT(lang, "run_auto_in"), maxInt(1, int(timeout.Seconds())))
+	var footer []keyHint
+	footer = append(footer, keyHint{"[↑↓]", tuiT(lang, "key_move"), 2}, keyHint{"[Enter]", tuiT(lang, "key_choose"), 3})
+	if hasWait {
+		footer = append(footer, keyHint{"[w]", tuiT(lang, "run_act_wait_model"), 5})
+	}
+	footer = append(footer, keyHint{"[r]", tuiT(lang, "run_act_refresh"), 5}, keyHint{"[q]", tuiT(lang, "run_act_stop"), 5})
+
+	return renderRunCard(p, runCardSpec{
+		Title:    tuiT(lang, "run_title_model_compat"),
+		RightTag: rightTag,
+		Tone:     runToneWarn,
+		Rows:     rows,
+		Footer:   footer,
+		Width:    width,
+		Lang:     lang,
+	}, ascii)
 }
 
 func renderModelMismatchPrompt(summary modelMismatchSummary, timeout time.Duration, hasWait, color bool) string {
 	p := makePalette(color)
-	rail := operatorRailGlyph(color)
-	var b strings.Builder
-	fmt.Fprintf(&b, "\n%s%s%s %sagy-swap%s %s· model compatibility check%s\n",
-		p.Yellow, rail, p.Reset, p.Bold+p.White, p.Reset, p.Gray, p.Reset)
-	fmt.Fprintf(&b, "%s%s%s Current model %s%s%s is not confirmed available on any ready backup account.\n",
-		p.Yellow, rail, p.Reset, p.Bold+p.White, summary.RequiredModel, p.Reset)
-	for _, cool := range summary.CooldownSame {
-		fmt.Fprintf(&b, "%s%s%s   same-model resetting: %s (%s)\n",
-			p.Blue, rail, p.Reset, cool.Email, formatWaitCountdown(cool.Wait))
+	defIdx := 0
+	if !hasWait {
+		defIdx = len(summary.Fallbacks)
 	}
-	for i, fb := range summary.Fallbacks {
-		fmt.Fprintf(&b, "%s%s%s   fallback candidate: %s\n",
-			p.Gray, rail, p.Reset, formatModelMismatchFallbackLine(i, fb))
-	}
-	defaultAction := "q"
-	if hasWait {
-		defaultAction = "w"
-	}
-	var opts []string
-	if hasWait {
-		opts = append(opts, "[w] Wait for same model (default)")
-	}
-	if len(summary.Fallbacks) == 1 {
-		opts = append(opts, "[f] Fallback to "+summary.Fallbacks[0].Email)
-	} else if len(summary.Fallbacks) > 1 {
-		opts = append(opts, fmt.Sprintf("[f/1-%d] Fallback", len(summary.Fallbacks)))
-	}
-	opts = append(opts, "[r] Refresh catalogs", "[q] Stop & keep handoff")
-	fmt.Fprintf(&b, "%s%s%s %s\n", p.Blue, rail, p.Reset, strings.Join(opts, " · "))
-	fmt.Fprintf(&b, "%s%s%s Choice [%s, auto in %ds]: ", p.Blue, rail, p.Reset, defaultAction, maxInt(1, int(timeout.Seconds())))
-	return b.String()
+	lines := renderModelMismatchCard(summary, timeout, hasWait, defIdx, p, 80, "en", tuiUseASCII(os.Getenv))
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func parseModelMismatchInput(raw string, summary modelMismatchSummary, hasWait bool) (modelMismatchChoice, bool) {
@@ -174,6 +229,59 @@ func parseModelMismatchInput(raw string, summary modelMismatchSummary, hasWait b
 
 var promptWakePollInterval = time.Second
 
+func buildModelMismatchPromptItems(summary modelMismatchSummary, hasWait bool) ([]inlinePromptItem, map[string]string, int) {
+	items := make([]inlinePromptItem, 0, len(summary.Fallbacks)+2)
+	hotkeys := map[string]string{
+		"r": "r",
+		"q": "q",
+	}
+	if hasWait {
+		items = append(items, inlinePromptItem{ID: "wait", Hotkey: "w"})
+		hotkeys["w"] = "w"
+	}
+	if len(summary.Fallbacks) > 0 {
+		hotkeys["f"] = "f"
+	}
+	for i, fb := range summary.Fallbacks {
+		hk := strconv.Itoa(i + 1)
+		items = append(items, inlinePromptItem{ID: "fallback:" + fb.Email, Hotkey: hk})
+		hotkeys[hk] = hk
+	}
+	stopIdx := len(items)
+	items = append(items, inlinePromptItem{ID: "stop", Hotkey: "q"})
+	defIdx := stopIdx
+	if hasWait {
+		defIdx = 0
+	}
+	return items, hotkeys, defIdx
+}
+
+func modelMismatchChoiceFromPromptResult(res inlinePromptResult, summary modelMismatchSummary, hasWait bool) modelMismatchChoice {
+	switch res.Kind {
+	case "cancel":
+		return modelMismatchChoice{Action: "stop"}
+	case "timeout":
+		return defaultModelMismatchChoice(hasWait)
+	case "wake":
+		return modelMismatchChoice{Action: "wake"}
+	case "hotkey":
+		if ch, ok := parseModelMismatchInput(res.Hotkey, summary, hasWait); ok {
+			return ch
+		}
+	case "item":
+		if res.ItemID == "wait" {
+			return modelMismatchChoice{Action: "wait"}
+		}
+		if res.ItemID == "stop" {
+			return modelMismatchChoice{Action: "stop"}
+		}
+		if strings.HasPrefix(res.ItemID, "fallback:") {
+			return modelMismatchChoice{Action: "fallback", FallbackEmail: strings.TrimPrefix(res.ItemID, "fallback:")}
+		}
+	}
+	return defaultModelMismatchChoice(hasWait)
+}
+
 func (a *Application) promptModelMismatchWithWake(ctx context.Context, s *runNowSession, summary modelMismatchSummary, hasWait bool, wakeCheck func() bool) (modelMismatchChoice, error) {
 	timeoutSec := s.settings.AutoSwap.ModelPromptTimeoutSeconds
 	if timeoutSec <= 0 {
@@ -186,6 +294,44 @@ func (a *Application) promptModelMismatchWithWake(ctx context.Context, s *runNow
 	if s.waitStdinParked != nil {
 		s.waitStdinParked()
 	}
+
+	lang := normalizeTUILanguage(s.settings.UI.Language)
+	reduced := isAutoSwapReducedMotion()
+	if s.ui != nil {
+		reduced = s.ui.reducedMotion
+	}
+	if !reduced && readerIsTerminalFile(a.In) && writerTerminal(a.Err) {
+		items, hotkeys, defIdx := buildModelMismatchPromptItems(summary, hasWait)
+		p := makePalette(a.color)
+		ascii := tuiUseASCII(os.Getenv)
+		res, err := runInlinePrompt(ctx, inlinePromptConfig{
+			In:           a.In,
+			Out:          a.Err,
+			Interactive:  true,
+			Items:        items,
+			DefaultIndex: defIdx,
+			Timeout:      timeout,
+			WakeCheck:    wakeCheck,
+			Hotkeys:      hotkeys,
+			RenderFn: func(selected int, rem time.Duration, width int) []string {
+				return renderModelMismatchCard(summary, rem, hasWait, selected, p, width, lang, ascii)
+			},
+		})
+		if err == nil {
+			choice := modelMismatchChoiceFromPromptResult(res, summary, hasWait)
+			switch res.Kind {
+			case "wake":
+				a.emitRuntimeNotice(s, runToneSuccess, "compatible account detected; switching...", "")
+			case "timeout":
+				a.emitRuntimeNotice(s, runToneInfo, fmt.Sprintf("prompt timed out; selecting %s.", choice.Action), "")
+			}
+			return choice, nil
+		}
+		if !errors.Is(err, errInlinePromptNotTTY) {
+			return modelMismatchChoice{}, err
+		}
+	}
+
 	deadline := time.Now().Add(timeout)
 	for {
 		rem := time.Until(deadline)
@@ -198,12 +344,12 @@ func (a *Application) promptModelMismatchWithWake(ctx context.Context, s *runNow
 			return modelMismatchChoice{}, err
 		}
 		if woken {
-			_, _ = fmt.Fprintln(a.Err, "\nagy-swap: compatible account detected; switching...")
+			a.emitRuntimeNotice(s, runToneSuccess, "compatible account detected; switching...", "")
 			return modelMismatchChoice{Action: "wake"}, nil
 		}
 		if timedOut {
 			choice := defaultModelMismatchChoice(hasWait)
-			_, _ = fmt.Fprintf(a.Err, "\nagy-swap: prompt timed out; selecting %s.\n", choice.Action)
+			a.emitRuntimeNotice(s, runToneInfo, fmt.Sprintf("prompt timed out; selecting %s.", choice.Action), "")
 			return choice, nil
 		}
 		if choice, ok := parseModelMismatchInput(line, summary, hasWait); ok {
@@ -417,7 +563,7 @@ func (a *Application) resolveModelMismatchInteractive(
 			outcome = next
 		case "refresh":
 			if a.refreshModelCatalogsForMismatchFor(ctx, sessionEmail, need.Model) == 0 {
-				_, _ = fmt.Fprintln(a.Err, "agy-swap: all backup model catalogs were already checked within the last 5m.")
+				a.emitRuntimeNotice(s, runToneInfo, "all backup model catalogs were already checked within the last 5m.", "")
 			}
 			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
 			if next.Swapped || next.Status == "circuit_open" {

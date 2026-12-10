@@ -223,12 +223,20 @@ func newLiveBlockedNotifier(publish func(status, reason string)) *reactiveBlocke
 
 func renderReactiveBlockedNotice(status, reason string, color, rawTTY bool) string {
 	p := makePalette(color)
-	rail := operatorRailGlyph(color)
+	rail := runCardRailGlyph(p)
 	why := firstString(strings.TrimSpace(reason), "no eligible backup account available")
-	line := fmt.Sprintf("%s%s%s %sagy-swap: auto-swap paused (%s): %s%s",
-		p.Yellow, rail, p.Reset,
-		p.Yellow, status, why, p.Reset,
-	)
+	var line string
+	if p.Reset == "" {
+		line = fmt.Sprintf("%s agy/swap  ⚠ auto-swap paused (%s): %s", rail, status, why)
+	} else {
+		line = fmt.Sprintf("%s%s%s %s  %s⚠%s %sauto-swap paused (%s):%s %s%s%s",
+			p.Yellow, rail, p.Reset,
+			tuiWordmark(p),
+			p.Yellow, p.Reset,
+			p.Yellow+p.Bold, status, p.Reset,
+			p.secondary(), why, p.Reset,
+		)
+	}
 	if rawTTY {
 		return "\r\n" + line + "\r\n"
 	}

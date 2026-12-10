@@ -709,7 +709,14 @@ func (a *Application) startManagedWatchersWithOpts(
 
 func formatWindowsCleanSummaryBanner(color bool) string {
 	p := makePalette(color)
-	return fmt.Sprintf("  %sNote: PTY pre-compact is unavailable on Windows; auto-swap uses clean-summary handoffs only.%s\n", p.Yellow, p.Reset)
+	return renderRunReceipt(
+		p,
+		runToneWarn,
+		"PTY pre-compact is unavailable on Windows",
+		[]string{"auto-swap uses clean-summary handoffs only."},
+		80,
+		tuiUseASCII(os.Getenv),
+	)
 }
 
 func maybePrintWindowsCleanSummaryBanner(w io.Writer, interactiveTTY, autoSwapActive, isAgyTarget bool, goos string, color bool) {

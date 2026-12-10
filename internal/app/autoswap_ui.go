@@ -12,9 +12,16 @@ type autoSwapTransitionUI struct {
 	w             io.Writer
 	color         bool
 	reducedMotion bool
+	ascii         bool
+	lang          string
 	p             palette
+	live          *inlineCardWriter
 	waitActive    bool
+	waitTotal     time.Duration
+	waitMeta      waitCardMeta
 	lastWaitText  string
+	lastTrigger   string
+	lastFamily    string
 }
 
 func isAutoSwapReducedMotion() bool {
@@ -26,14 +33,28 @@ func isAutoSwapReducedMotion() bool {
 }
 
 func newAutoSwapTransitionUI(w io.Writer, color bool) *autoSwapTransitionUI {
+	return newAutoSwapTransitionUIWithLang(w, color, "en")
+}
+
+func newAutoSwapTransitionUIWithLang(w io.Writer, color bool, lang string) *autoSwapTransitionUI {
 	useColor := color && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb"
 	reduced := isAutoSwapReducedMotion() || !writerTerminal(w)
 	return &autoSwapTransitionUI{
 		w:             w,
 		color:         useColor,
 		reducedMotion: reduced,
+		ascii:         tuiUseASCII(os.Getenv),
+		lang:          normalizeTUILanguage(lang),
 		p:             makePalette(useColor),
+		live:          newInlineCardWriter(w, !reduced),
 	}
+}
+
+func (u *autoSwapTransitionUI) uiWidth() int {
+	if u == nil {
+		return 80
+	}
+	return resolveRunTUIWidth(u.w)
 }
 
 func operatorRailGlyph(color bool) string {
@@ -79,21 +100,30 @@ func autoSwapReasonLabel(trigger string) string {
 	return "Quota reached"
 }
 
-func formatAutoSwapBanner(trigger, family string, color bool) string {
-	p := makePalette(color)
-	rail := operatorRailGlyph(color)
+func renderAutoSwapStartCard(trigger, family string, p palette, width int, lang string, ascii bool) []string {
 	reasonLabel := autoSwapReasonLabel(trigger)
 	if fam := strings.TrimSpace(family); fam != "" {
 		reasonLabel += " (" + titleWord(fam) + ")"
 	}
-	return fmt.Sprintf(
-		"%s%s%s %sagy-swap%s %s· auto-swap%s\n%s%s%s %s%s%s · draining session...\n",
-		p.Orange, rail, p.Reset,
-		p.Bold+p.White, p.Reset,
-		p.Gray, p.Reset,
-		p.Blue, rail, p.Reset,
-		p.Yellow, reasonLabel, p.Reset,
-	)
+	innerW := maxInt(18, width-3)
+	labelW := minInt(12, maxInt(8, innerW/6))
+	rows := []string{
+		renderRunKVRow(p, tuiT(lang, "run_lbl_trigger"), p.Yellow+reasonLabel+p.Reset, labelW, innerW),
+		renderRunKVRow(p, tuiT(lang, "run_lbl_status"), p.secondary()+tuiT(lang, "run_draining")+p.Reset, labelW, innerW),
+	}
+	return renderRunCard(p, runCardSpec{
+		Title: tuiT(lang, "run_title_autoswap"),
+		Tone:  runToneAccent,
+		Rows:  rows,
+		Width: width,
+		Lang:  lang,
+	}, ascii)
+}
+
+func formatAutoSwapBanner(trigger, family string, color bool) string {
+	p := makePalette(color)
+	lines := renderAutoSwapStartCard(trigger, family, p, 76, "en", tuiUseASCII(os.Getenv))
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func formatWaitCountdown(d time.Duration) string {
@@ -117,10 +147,12 @@ func renderAutoSwapWaitLine(remaining time.Duration, status string, color bool, 
 	p := makePalette(color)
 	rail := operatorRailGlyph(color)
 	countdown := formatWaitCountdown(remaining)
+	headline := runWaitStatusHeadline("en", status)
 	line := fmt.Sprintf(
-		"%s%s%s %swaiting %s%s (%s) · Ctrl+C to stop",
+		"%s%s%s %swaiting %s%s (%s · %s) · Ctrl+C to stop",
 		p.Yellow, rail, p.Reset,
 		p.White, countdown, p.Reset,
+		headline,
 		status,
 	)
 	if inline {
@@ -129,10 +161,56 @@ func renderAutoSwapWaitLine(remaining time.Duration, status string, color bool, 
 	return line + "\n"
 }
 
+func renderAutoSwapWaitCard(p palette, lang string, remaining, total time.Duration, status string, meta waitCardMeta, width int, ascii bool) []string {
+	innerW := maxInt(18, width-3)
+	labelW := minInt(12, maxInt(8, innerW/6))
+	headline := runWaitStatusHeadline(lang, status)
+	if r := strings.TrimSpace(meta.Reason); r != "" && !strings.EqualFold(r, headline) {
+		headline += " · " + cleanText(r)
+	}
+	rows := renderRunKVWrappedRows(p, tuiT(lang, "run_lbl_reason"), headline, p.Yellow, labelW, innerW)
+	if strings.TrimSpace(meta.AccountEmail) != "" {
+		nextVal := p.White + cleanText(meta.AccountEmail) + p.Reset
+		if t := strings.TrimSpace(meta.AccountTier); t != "" {
+			nextVal += " " + p.muted() + "[" + cleanText(t) + "]" + p.Reset
+		}
+		if !meta.ResumeAt.IsZero() {
+			nextVal += " " + p.muted() + "· ~" + meta.ResumeAt.Local().Format("15:04") + p.Reset
+		}
+		rows = append(rows, renderRunKVRow(p, tuiT(lang, "run_lbl_next"), nextVal, labelW, innerW))
+	}
+	if total > 0 {
+		elapsed := total - remaining
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		pct := float64(elapsed) / float64(total) * 100
+		if pct > 100 {
+			pct = 100
+		}
+		barW := minInt(22, maxInt(8, innerW-labelW-12))
+		rows = append(rows, renderRunKVRow(p, tuiT(lang, "run_lbl_progress"), renderRunQuotaMeter(p, pct, true, barW), labelW, innerW))
+	}
+	return renderRunCard(p, runCardSpec{
+		Title:    tuiT(lang, "run_title_waiting"),
+		RightTag: formatWaitCountdown(remaining),
+		Tone:     runToneWarn,
+		Rows:     rows,
+		Footer: []keyHint{
+			{"[Ctrl+C]", tuiT(lang, "run_act_stop"), 5},
+			{"[·]", tuiT(lang, "run_watching_pool"), 3},
+		},
+		Width: width,
+		Lang:  lang,
+	}, ascii)
+}
+
 func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float64, known bool, elapsed time.Duration, brief handoffBriefResult, handoffMode string, color bool) string {
 	p := makePalette(color)
-	rail := operatorRailGlyph(color)
+	return renderAutoSwapSwitchedReceipt(mode, targetEmail, tierLabel, pct, known, elapsed, brief, handoffMode, p, 80, tuiUseASCII(os.Getenv))
+}
 
+func renderAutoSwapSwitchedReceipt(mode, targetEmail, tierLabel string, pct float64, known bool, elapsed time.Duration, brief handoffBriefResult, handoffMode string, p palette, width int, ascii bool) string {
 	actionWord := "switched to"
 	switch mode {
 	case "adopted":
@@ -152,75 +230,78 @@ func renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel string, pct float6
 		details = append(details, tierLabel)
 	}
 	if known {
-		details = append(details, fmt.Sprintf("%.0f%%", pct))
+		if p.Reset != "" {
+			details = append(details, renderRunQuotaMeter(p, pct, true, 8))
+		} else {
+			details = append(details, fmt.Sprintf("%.0f%%", pct))
+		}
 	}
-	suffix := ""
+	headline := fmt.Sprintf("%s %s", actionWord, targetEmail)
 	if len(details) > 0 {
-		suffix = " (" + strings.Join(details, " · ") + ")"
+		headline += " (" + strings.Join(details, " · ") + ")"
 	}
 
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s%s%s %s%s %s%s%s\n",
-		p.Green, rail, p.Reset,
-		p.Green, actionWord, targetEmail, p.Reset,
-		suffix,
-	)
+	var sub string
 	if handoffMode == "resume" || handoffMode == "relaunch" {
-		fmt.Fprintf(&b, "%s%s%s handoff=%s · relaunching (%.1fs)...\n",
-			p.Blue, rail, p.Reset,
-			handoffMode,
+		sub = fmt.Sprintf("handoff=%s · relaunching (%.1fs)...", handoffMode, elapsed.Seconds())
+	} else {
+		kb := float64(len(brief.Markdown)) / 1024.0
+		statusWord := "READY"
+		if brief.ActiveWork {
+			statusWord = "RESUME"
+		}
+		modeLabel := ""
+		if handoffMode == "clean+checkpoint" {
+			modeLabel = " (clean+checkpoint)"
+		}
+		sub = fmt.Sprintf("handoff %s%s · %d steps (%d active) · %d files · %.1f KB · %.1fs -> relaunching...",
+			statusWord,
+			modeLabel,
+			brief.StepCount,
+			brief.ActiveStepCount,
+			brief.EditedFileCount,
+			kb,
 			elapsed.Seconds(),
 		)
-		return b.String()
 	}
-
-	kb := float64(len(brief.Markdown)) / 1024.0
-	statusWord := "READY"
-	if brief.ActiveWork {
-		statusWord = "RESUME"
-	}
-	modeLabel := ""
-	if handoffMode == "clean+checkpoint" {
-		modeLabel = " (clean+checkpoint)"
-	}
-	fmt.Fprintf(&b, "%s%s%s handoff %s%s · %d steps (%d active) · %d files · %.1f KB · %.1fs -> relaunching...\n",
-		p.Blue, rail, p.Reset,
-		statusWord,
-		modeLabel,
-		brief.StepCount,
-		brief.ActiveStepCount,
-		brief.EditedFileCount,
-		kb,
-		elapsed.Seconds(),
-	)
-	return b.String()
+	return renderRunReceipt(p, runToneSuccess, headline, []string{sub}, width, ascii)
 }
 
 func renderResumeFallbackNotice(targetEmail, reason string, brief handoffBriefResult, color bool) string {
 	p := makePalette(color)
-	rail := operatorRailGlyph(color)
 	kb := float64(len(brief.Markdown)) / 1024.0
 	target := firstString(strings.TrimSpace(targetEmail), "current account")
 	why := firstString(strings.TrimSpace(reason), "early exit before first turn")
-	return fmt.Sprintf(
-		"%s%s%s %sagy-swap%s %s· clean fallback%s\n%s%s%s %sresumed session failed (%s)%s · retrying %s with 2-tier brief (%.1f KB) -> relaunching...\n",
-		p.Orange, rail, p.Reset,
-		p.Bold+p.White, p.Reset,
-		p.Gray, p.Reset,
-		p.Blue, rail, p.Reset,
-		p.Yellow, why, p.Reset,
-		target,
-		kb,
-	)
+	headline := fmt.Sprintf("clean fallback (%s)", why)
+	detail := fmt.Sprintf("retrying %s with 2-tier brief (%.1f KB) -> relaunching...", target, kb)
+	return renderRunReceipt(p, runToneAccent, headline, []string{detail}, 80, tuiUseASCII(os.Getenv))
 }
 
-func renderAutoSwapSkippedLine(status, reason string, color bool) string {
-	p := makePalette(color)
-	rail := operatorRailGlyph(color)
-	return fmt.Sprintf("%s%s%s %sagy-swap: auto-swap skipped (%s): %s%s\n",
-		p.Red, rail, p.Reset,
-		p.Red, status, reason, p.Reset,
-	)
+func renderAutoSwapSkippedReceipt(p palette, lang, status, reason string, width int, ascii bool) string {
+	innerW := maxInt(18, width-3)
+	labelW := minInt(12, maxInt(8, innerW/6))
+	title := runSkippedHeadline(lang, status)
+	rows := []string{
+		renderRunKVRow(p, tuiT(lang, "run_lbl_status"), p.Red+cleanText(status)+p.Reset, labelW, innerW),
+	}
+	if r := strings.TrimSpace(reason); r != "" {
+		rows = append(rows, renderRunKVWrappedRows(p, tuiT(lang, "run_lbl_reason"), r, p.secondary(), labelW, innerW)...)
+	}
+	if rem := runSkippedRemediation(status); rem != "" {
+		rows = append(rows, renderRunKVWrappedRows(p, tuiT(lang, "run_lbl_action"), rem, p.Yellow, labelW, innerW)...)
+	}
+	tone := runToneError
+	if status == "manual_switch_pause" {
+		tone = runToneWarn
+	}
+	lines := renderRunCard(p, runCardSpec{
+		Title: title,
+		Tone:  tone,
+		Rows:  rows,
+		Width: width,
+		Lang:  lang,
+	}, ascii)
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func formatAutoSwapCircuitOpenWarning(state AutoSwapState, color bool) string {
@@ -228,43 +309,75 @@ func formatAutoSwapCircuitOpenWarning(state AutoSwapState, color bool) string {
 		return ""
 	}
 	p := makePalette(color)
-	rail := operatorRailGlyph(color)
 	reason := firstString(state.CircuitReason, "safety halt")
-	return fmt.Sprintf("%s%s%s %s! Auto-swap paused (circuit breaker OPEN: %s)%s · run 'agy-swap auto-swap reset'\n",
-		p.Red, rail, p.Reset,
-		p.Red, reason, p.Reset,
-	)
+	rows := []string{
+		renderRunKVRow(p, "Status", p.Red+"! Auto-swap paused (circuit breaker OPEN)"+p.Reset, 8, 77),
+	}
+	rows = append(rows, renderRunKVWrappedRows(p, "Reason", reason, p.secondary(), 8, 77)...)
+	rows = append(rows, renderRunKVWrappedRows(p, "Action", "run 'agy-swap auto-swap reset'", p.Yellow, 8, 77)...)
+	lines := renderRunCard(p, runCardSpec{
+		Title: "circuit breaker OPEN",
+		Tone:  runToneError,
+		Rows:  rows,
+		Width: 80,
+		Lang:  "en",
+	}, tuiUseASCII(os.Getenv))
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func (u *autoSwapTransitionUI) Start(trigger, family string) {
 	if u == nil || u.w == nil {
 		return
 	}
-	u.ClearWait()
-	_, _ = io.WriteString(u.w, formatAutoSwapBanner(trigger, family, u.color))
+	u.lastTrigger = trigger
+	u.lastFamily = family
+	u.waitTotal = 0
+	u.waitMeta = waitCardMeta{}
+	u.waitActive = false
+	if u.reducedMotion {
+		u.ClearWait()
+		_, _ = io.WriteString(u.w, formatAutoSwapBanner(trigger, family, u.color))
+		return
+	}
+	u.live.Render(renderAutoSwapStartCard(trigger, family, u.p, u.uiWidth(), u.lang, u.ascii))
 }
 
 func (u *autoSwapTransitionUI) UpdateWait(remaining time.Duration, status string) {
+	u.UpdateWaitDetail(remaining, u.waitTotal, status, u.waitMeta)
+}
+
+func (u *autoSwapTransitionUI) UpdateWaitDetail(remaining, total time.Duration, status string, meta waitCardMeta) {
 	if u == nil || u.w == nil {
 		return
 	}
-	inline := !u.reducedMotion
-	text := renderAutoSwapWaitLine(remaining, status, u.color, inline)
-	if !inline {
+	if total > 0 {
+		u.waitTotal = total
+	} else if u.waitTotal == 0 && remaining > 0 {
+		u.waitTotal = remaining
+	}
+	if meta != (waitCardMeta{}) {
+		u.waitMeta = meta
+	}
+	if u.reducedMotion {
+		text := renderAutoSwapWaitLine(remaining, status, u.color, false)
 		if text == u.lastWaitText {
 			return
 		}
 		u.lastWaitText = text
+		_, _ = io.WriteString(u.w, text)
+		return
 	}
-	u.waitActive = inline
-	_, _ = io.WriteString(u.w, text)
+	u.waitActive = true
+	u.live.Render(renderAutoSwapWaitCard(u.p, u.lang, remaining, u.waitTotal, status, u.waitMeta, u.uiWidth(), u.ascii))
 }
 
 func (u *autoSwapTransitionUI) ClearWait() {
-	if u == nil || u.w == nil || !u.waitActive {
+	if u == nil || u.w == nil {
 		return
 	}
-	_, _ = io.WriteString(u.w, "\r\x1b[2K")
+	if u.live != nil {
+		u.live.Clear()
+	}
 	u.waitActive = false
 }
 
@@ -272,22 +385,79 @@ func (u *autoSwapTransitionUI) Switched(mode, targetEmail, tierLabel string, pct
 	if u == nil || u.w == nil {
 		return
 	}
-	u.ClearWait()
-	_, _ = io.WriteString(u.w, renderAutoSwapSwitchedLines(mode, targetEmail, tierLabel, pct, known, elapsed, brief, handoffMode, u.color))
+	u.waitActive = false
+	receipt := renderAutoSwapSwitchedReceipt(mode, targetEmail, tierLabel, pct, known, elapsed, brief, handoffMode, u.p, u.uiWidth(), u.ascii)
+	if u.live != nil {
+		u.live.Commit(receipt)
+		return
+	}
+	_, _ = io.WriteString(u.w, receipt)
 }
 
 func (u *autoSwapTransitionUI) ResumeFallback(targetEmail, reason string, brief handoffBriefResult) {
 	if u == nil || u.w == nil {
 		return
 	}
-	u.ClearWait()
-	_, _ = io.WriteString(u.w, renderResumeFallbackNotice(targetEmail, reason, brief, u.color))
+	u.waitActive = false
+	receipt := renderResumeFallbackNotice(targetEmail, reason, brief, u.color)
+	if u.live != nil {
+		u.live.Commit(receipt)
+		return
+	}
+	_, _ = io.WriteString(u.w, receipt)
 }
 
 func (u *autoSwapTransitionUI) Skipped(status, reason string) {
 	if u == nil || u.w == nil {
 		return
 	}
-	u.ClearWait()
-	_, _ = io.WriteString(u.w, renderAutoSwapSkippedLine(status, reason, u.color))
+	u.waitActive = false
+	card := renderAutoSwapSkippedReceipt(u.p, u.lang, status, reason, u.uiWidth(), u.ascii)
+	if u.live != nil {
+		u.live.Commit(card)
+		return
+	}
+	_, _ = io.WriteString(u.w, card)
+}
+
+func (u *autoSwapTransitionUI) Notice(tone runCardTone, title, detail string) {
+	if u == nil || u.w == nil {
+		return
+	}
+	u.waitActive = false
+	var details []string
+	if strings.TrimSpace(detail) != "" {
+		details = []string{detail}
+	}
+	receipt := renderRunReceipt(u.p, tone, title, details, u.uiWidth(), u.ascii)
+	if u.live != nil {
+		u.live.Commit(receipt)
+		return
+	}
+	_, _ = io.WriteString(u.w, receipt)
+}
+
+func (a *Application) emitRuntimeNotice(s *runNowSession, tone runCardTone, title, detail string) {
+	if s != nil && s.ui != nil {
+		if a == nil || a.Err == nil || s.ui.w == a.Err {
+			s.ui.Notice(tone, title, detail)
+			return
+		}
+		s.ui.ClearWait()
+	}
+	if a == nil || a.Err == nil {
+		return
+	}
+	var details []string
+	if strings.TrimSpace(detail) != "" {
+		details = []string{detail}
+	}
+	_, _ = fmt.Fprint(a.Err, renderRunReceipt(
+		makePalette(a.color),
+		tone,
+		title,
+		details,
+		resolveRunTUIWidth(a.Err),
+		tuiUseASCII(os.Getenv),
+	))
 }

@@ -415,11 +415,14 @@ func (a *Application) executeManualRecoverySwitch(
 			"session_email": sessionEmail,
 			"target_email":  child.ManualTargetEmail,
 		})
-		if s != nil && s.ui != nil {
-			s.ui.Skipped("manual_switch_failed", reason)
+		detail := reason
+		if stay := firstString(sessionEmail, "active account"); stay != "" && reason != "" {
+			detail = fmt.Sprintf("%s · staying on %s", reason, stay)
 		}
-		if a != nil && a.Err != nil && reason != "" {
-			fmt.Fprintf(a.Err, "agy-swap: manual switch skipped (%s); staying on %s\n", reason, firstString(sessionEmail, "active account"))
+		if s != nil && s.ui != nil {
+			s.ui.Skipped("manual_switch_failed", detail)
+		} else if a != nil && a.Err != nil && detail != "" {
+			a.emitRuntimeNotice(nil, runToneWarn, "manual switch skipped", detail)
 		}
 		return autoSwapOutcome{Status: "manual_switch_failed", Reason: reason}, false
 	}

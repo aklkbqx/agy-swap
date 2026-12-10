@@ -357,13 +357,17 @@ type keyHint struct {
 // the least useful things first: the labels and then the keys of the
 // lowest-priority hints, then the labels of the more important ones.
 func (a *Application) fitKeycaps(hints []keyHint, width int) string {
+	return fitKeycapsPalette(a.p, hints, width)
+}
+
+func fitKeycapsPalette(p palette, hints []keyHint, width int) string {
 	list := append([]keyHint(nil), hints...)
 	render := func() string {
 		pairs := make([]string, 0, len(list)*2)
 		for _, hint := range list {
 			pairs = append(pairs, hint.key, hint.label)
 		}
-		return strings.TrimRight(formatKeycaps(a.p, pairs...), " ")
+		return strings.TrimRight(formatKeycaps(p, pairs...), " ")
 	}
 	fits := func() bool { return visibleWidth(render()) <= width }
 	for level := 1; level <= 5 && !fits(); level++ {

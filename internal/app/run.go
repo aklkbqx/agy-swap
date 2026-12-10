@@ -158,7 +158,14 @@ func (a *Application) prepareRunAccountWithManual(ctx context.Context, target st
 	if !a.applyAccountWithModeManual(ctx, token, email, "", recordManual) {
 		return fmt.Errorf("failed to switch to %s", email)
 	}
-	fmt.Fprintf(a.Out, "✓ Switched to %s before running.\n", email)
+	fmt.Fprint(a.Out, renderRunReceipt(
+		makePalette(a.color),
+		runToneSuccess,
+		fmt.Sprintf("Switched to %s before running.", email),
+		nil,
+		resolveRunTUIWidth(a.Out),
+		tuiUseASCII(os.Getenv),
+	))
 	return nil
 }
 
@@ -357,7 +364,7 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 		autoSwapActive: opts.AutoSwap || settings.AutoSwap.Enabled,
 		interactiveTTY: a.stdinTTY && a.stdoutTTY,
 		isAgyTarget:    opts.Target == "" || opts.Target == "agy" || command == "agy" || command == "agy.exe",
-		ui:             newAutoSwapTransitionUI(a.Err, a.color),
+		ui:             newAutoSwapTransitionUIWithLang(a.Err, a.color, settings.UI.Language),
 	}
 
 	// For supervised agy runs, unwrap any agy-swap session-guard shell wrapper so
@@ -967,6 +974,50 @@ func resolveBinding(settings AppSettings, path string) Binding {
 }
 
 // Directory bindings are evaluated by run now. Merely listing or inspecting
+func renderBoundProfilePrompt(p palette, profileName, email string, acc Account, selectedIdx, width int, lang string, ascii bool, now time.Time) []string {
+	if width <= 0 {
+		width = 80
+	}
+	innerW := maxInt(18, width-3)
+	labelW := minInt(11, maxInt(7, innerW/7))
+
+	accVal := p.White + cleanText(email) + p.Reset
+	if tier := accountTierDisplayLabel(acc); tier != "" {
+		accVal += " " + p.muted() + "[" + cleanText(tier) + "]" + p.Reset
+	}
+	rows := []string{
+		renderRunKVRow(p, tuiT(lang, "run_lbl_profile"), p.White+p.Bold+cleanText(profileName)+p.Reset, labelW, innerW),
+		renderRunKVRow(p, tuiT(lang, "run_lbl_account"), accVal, labelW, innerW),
+	}
+	barW := minInt(10, maxInt(4, innerW/8))
+	for _, pool := range tuiOrderPoolsForBay(poolViews(acc, now)) {
+		rows = append(rows, renderRunKVRow(p, pool.label, renderRunQuotaMeter(p, pool.limiting.fraction*100, true, barW), labelW, innerW))
+	}
+	rows = append(rows, "", p.muted()+p.Bold+tuiT(lang, "run_sec_options")+p.Reset)
+	rows = append(rows,
+		renderRunOptionRow(p, "[y]", tuiT(lang, "run_act_switch"), email, "", selectedIdx == 0, false, innerW),
+		renderRunOptionRow(p, "[n]", tuiT(lang, "run_act_keep"), "", tuiT(lang, "run_default_tag"), selectedIdx == 1, false, innerW),
+	)
+	footer := []keyHint{
+		{"[↑↓]", tuiT(lang, "key_move"), 3},
+		{"[Enter]", tuiT(lang, "key_choose"), 5},
+		{"[y]", tuiT(lang, "run_act_switch"), 4},
+		{"[n]", tuiT(lang, "run_act_keep"), 4},
+	}
+	return renderRunCard(p, runCardSpec{
+		Title:  tuiT(lang, "run_title_profile"),
+		Tone:   runToneInfo,
+		Rows:   rows,
+		Footer: footer,
+		Width:  width,
+		Lang:   lang,
+	}, ascii)
+}
+
+// prepareBoundRun enforces a directory-bound profile or explicit --profile on
+// run now before the wrapped tool starts. By default it recommends or prompts
+// (without editing settings); automatic switching requires
+// policy.allow_apply=true and never forces a switch when the user cancels or
 // accounts never changes the session. An explicit --account takes precedence.
 func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings, profileName string) error {
 	path, err := os.Getwd()
@@ -1001,7 +1052,26 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 		return errors.New("bound profile has no eligible account with fresh quota")
 	}
 	email := choices[0].Email
-	fmt.Fprintf(a.Out, "Project profile %s recommends %s.\n", binding.Profile, email)
+	acc := accounts.ByEmail[email]
+	lang := normalizeTUILanguage(settings.UI.Language)
+	p := makePalette(a.color)
+	ascii := tuiUseASCII(os.Getenv)
+	width := resolveRunTUIWidth(a.Out)
+
+	if binding.Mode == "recommend" || binding.Mode == "auto" {
+		var details []string
+		if tier := accountTierDisplayLabel(acc); tier != "" {
+			details = append(details, tier)
+		}
+		fmt.Fprint(a.Out, renderRunReceipt(
+			p,
+			runToneInfo,
+			fmt.Sprintf("Project profile %s recommends %s.", binding.Profile, email),
+			details,
+			width,
+			ascii,
+		))
+	}
 	if binding.Mode == "recommend" {
 		return nil
 	}
@@ -1013,6 +1083,35 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 		if !a.stdinTTY {
 			return errors.New("binding needs confirmation; use --account explicitly or configure auto mode")
 		}
+		if !isAutoSwapReducedMotion() && readerIsTerminalFile(a.In) && writerTerminal(a.Out) {
+			now := time.Now().UTC()
+			res, promptErr := runInlinePrompt(ctx, inlinePromptConfig{
+				In:           a.In,
+				Out:          a.Out,
+				Interactive:  true,
+				DefaultIndex: 1,
+				Items: []inlinePromptItem{
+					{ID: "switch", Hotkey: "y"},
+					{ID: "keep", Hotkey: "n"},
+				},
+				Hotkeys: map[string]string{"y": "y", "n": "n"},
+				RenderFn: func(selected int, _ time.Duration, w int) []string {
+					return renderBoundProfilePrompt(p, binding.Profile, email, acc, selected, w, lang, ascii, now)
+				},
+			})
+			if promptErr == nil {
+				switchToTarget := (res.Kind == "item" && res.ItemID == "switch") || (res.Kind == "hotkey" && res.Hotkey == "y")
+				if !switchToTarget {
+					fmt.Fprint(a.Out, renderRunReceipt(p, runToneInfo, "Keeping current account.", nil, width, ascii))
+					return nil
+				}
+				return a.prepareRunAccountWithManual(ctx, email, settings, true)
+			}
+			if !errors.Is(promptErr, errInlinePromptNotTTY) {
+				return promptErr
+			}
+		}
+		fmt.Fprint(a.Out, strings.Join(renderBoundProfilePrompt(p, binding.Profile, email, acc, 1, width, lang, ascii, time.Now().UTC()), "\n")+"\n")
 		answer, readErr := a.readLine(ctx, "Switch to this account before running? [y/N]: ")
 		if readErr != nil {
 			return readErr

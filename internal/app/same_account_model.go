@@ -24,14 +24,18 @@ type sameAccountModelOption struct {
 }
 
 type sameAccountModelSummary struct {
-	AccountEmail  string
-	FailingFamily string
-	FailingModel  string
-	FailingPct    float64
-	FailingKnown  bool
-	Options       []sameAccountModelOption
-	BackupReady   bool
-	BackupHint    string
+	AccountEmail   string
+	AccountTier    string
+	FailingFamily  string
+	FailingModel   string
+	FailingPct     float64
+	FailingKnown   bool
+	FailingWindow  string
+	FailingResetIn time.Duration
+	Options        []sameAccountModelOption
+	BackupReady    bool
+	BackupHint     string
+	BackupReason   string
 }
 
 type sameAccountModelChoice struct {
@@ -284,16 +288,20 @@ func sameAccountActiveModelAffected(acc Account, need autoSwapNeed, failingFamil
 	return familiesOverlap(acc, failingFamily, active)
 }
 
-func (a *Application) peekBackupAccountSummary(settings AppSettings, accounts *Accounts, sessionEmail string, need autoSwapNeed, now time.Time) (bool, string) {
+func (a *Application) peekBackupAccountSummaryWithReason(settings AppSettings, accounts *Accounts, sessionEmail string, need autoSwapNeed, now time.Time) (bool, string, string) {
 	if accounts == nil {
-		return false, ""
+		return false, "", "no backup accounts"
 	}
 	state := a.loadAutoSwapState()
 	if state.CircuitOpen {
-		return false, ""
+		return false, "", "circuit breaker open"
 	}
-	if _, stopped, _ := autoSwapGateCheckWithOptions(settings.AutoSwap, accounts, state, sessionEmail, need.Family, true, false, now); stopped {
-		return false, ""
+	if gateOut, stopped, _ := autoSwapGateCheckWithOptions(settings.AutoSwap, accounts, state, sessionEmail, need.Family, true, false, now); stopped {
+		reason := runWaitStatusHeadline("en", gateOut.Status)
+		if gateOut.WaitSeconds > 0 {
+			reason = fmt.Sprintf("%s (%s)", reason, formatWaitCountdown(time.Duration(gateOut.WaitSeconds)*time.Second))
+		}
+		return false, "", reason
 	}
 	pool := a.collectAutoSwapCandidatesWithState(settings.AutoSwap, accounts, settings, &state, sessionEmail, "", "", need, now)
 	checkModel := need.checksModel(accounts)
@@ -310,17 +318,55 @@ func (a *Application) peekBackupAccountSummary(settings AppSettings, accounts *A
 			}
 		}
 		if !cand.hasSnap || cand.age > staleWindow {
-			return true, cand.email
+			return true, cand.email, ""
 		}
 		if cand.known && cand.pct >= float64(settings.AutoSwap.SwitchInPct) && accountHasDualFamilyHeadroom(acc, settings.AutoSwap, need, now) {
 			tier := accountTierDisplayLabel(acc)
 			if tier != "" {
-				return true, fmt.Sprintf("%s (%s · %.0f%%)", cand.email, tier, cand.pct)
+				return true, fmt.Sprintf("%s (%s · %.0f%%)", cand.email, tier, cand.pct), ""
 			}
-			return true, fmt.Sprintf("%s (%.0f%%)", cand.email, cand.pct)
+			return true, fmt.Sprintf("%s (%.0f%%)", cand.email, cand.pct), ""
 		}
 	}
-	return false, ""
+	if pool.shortestCooldown > 0 {
+		return false, "", fmt.Sprintf("cooldown · next reset in %s", formatDuration(pool.shortestCooldown.Seconds()))
+	}
+	if pool.modelSkipped > 0 && len(pool.candidates) == 0 {
+		return false, "", "no backup supports active model"
+	}
+	if len(pool.candidates) > 0 {
+		return false, "", "all backup pools below switch-in threshold"
+	}
+	return false, "", "no eligible backup accounts"
+}
+
+func sameAccountFailingWindowMeta(acc Account, failingFamily string, now time.Time) (string, time.Duration) {
+	if acc == nil || strings.TrimSpace(failingFamily) == "" {
+		return "", 0
+	}
+	var best effectivePoolState
+	found := false
+	for _, st := range effectivePoolResetStates(acc, now) {
+		if !poolInFamily(acc, st.ID, failingFamily) {
+			continue
+		}
+		if !found || st.Limiting.fraction < best.Limiting.fraction {
+			best = st
+			found = true
+		}
+	}
+	if !found {
+		return "", 0
+	}
+	win := best.LimitingWindow
+	if win == "weekly" {
+		win = "7d"
+	}
+	var resetIn time.Duration
+	if !best.Limiting.resetAt.IsZero() && best.Limiting.resetAt.After(now) {
+		resetIn = best.Limiting.resetAt.Sub(now)
+	}
+	return win, resetIn
 }
 
 func (a *Application) prepareSameAccountCrossPoolSummary(
@@ -388,16 +434,21 @@ func (a *Application) prepareSameAccountCrossPoolSummary(
 	}
 
 	failingPct, failingKnown := accountFamilyRemainingPctAt(effectiveAcc, failingFamily, now)
-	backupReady, backupHint := a.peekBackupAccountSummary(settings, accounts, sessionEmail, need, now)
+	failingWindow, failingResetIn := sameAccountFailingWindowMeta(effectiveAcc, failingFamily, now)
+	backupReady, backupHint, backupReason := a.peekBackupAccountSummaryWithReason(settings, accounts, sessionEmail, need, now)
 	return sameAccountModelSummary{
-		AccountEmail:  sessionEmail,
-		FailingFamily: failingFamily,
-		FailingModel:  firstString(need.Model, titleWord(failingFamily)),
-		FailingPct:    failingPct,
-		FailingKnown:  failingKnown,
-		Options:       opts,
-		BackupReady:   backupReady,
-		BackupHint:    backupHint,
+		AccountEmail:   sessionEmail,
+		AccountTier:    accountTierDisplayLabel(effectiveAcc),
+		FailingFamily:  failingFamily,
+		FailingModel:   firstString(need.Model, titleWord(failingFamily)),
+		FailingPct:     failingPct,
+		FailingKnown:   failingKnown,
+		FailingWindow:  failingWindow,
+		FailingResetIn: failingResetIn,
+		Options:        opts,
+		BackupReady:    backupReady,
+		BackupHint:     backupHint,
+		BackupReason:   backupReason,
 	}, true
 }
 
