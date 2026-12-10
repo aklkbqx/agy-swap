@@ -67,7 +67,7 @@ agy-swap run --auto-swap      # 任意: 監視付き自動切り替えで agy �
 ## v3.1 の主な更新
 
 - 統合 `agy-statusline` HUD と対話型 TUI Studio（`agy-swap statusline ui`）を本体に組み込み、署名付き OSC 8 `Cmd+Click` アカウント切替（`agy-swap://`）、OS ハンドラー管理（`click-handler`）、6 段階の秘匿診断 `click-debug` を追加しました（詳細は [docs/statusline.md](../statusline.md)）。
-- `Pro·trial` プラン識別とモデル別の利用可能判定（`gem·ltd` / `Not included in plan`）を CLI・TUI・HUD・`auto-swap` 全体で統一し、片方のプールのみ枯渇した際の同一アカウント内モデル切替（`auto_swap.same_account_model_policy`）に対応しました。
+- `Pro·trial` プラン識別とモデル別の利用可能判定（`gem·ltd` / `Not included in plan`）を CLI・TUI・HUD・`auto-swap` 全体で統一し、実行時にも同一コンソール配色・5 言語対応のインライン TUI カード（同一アカウント内モデル切替 `auto_swap.same_account_model_policy`・モデル互換性確認・ライブ待機カウントダウン・プロファイル確認・完了レシート）を追加しました。
 - 自動マスキング付きの診断ジャーナル `agy-swap logs` を追加し、v3.0 の 112 列 Obsidian コンソール・5 言語ライブ切替（`L`）・`turn-boundary` 引き継ぎのバナー誤検知とクールダウン制御を強化しました。
 
 ## 対話型ターミナルコンソールと自動切り替え
@@ -89,6 +89,10 @@ agy-swap run --auto-swap                # 明示的に監視付きセッショ�
 agy-swap auto-swap status               # 上限・ティア方針・クールダウン・ブレーカー状態を確認
 agy-swap auto-swap sessions             # 実行中の監視セッション一覧を表示
 ```
+
+`agy-swap run --auto-swap` の実行中はモデル選択・待機カウントダウン・切り替え完了レシートが同じコンソールのインライン TUI カードとして表示されます（`↑`/`↓`・`Enter`・`1`-`9`・`s`・`w`・`f`・`r`・`q`・`y`/`n`・`Ctrl+C`）。
+
+![監視付き auto-swap 実行時のインライン TUI カードと待機カウントダウン](../assets/runtime.gif)
 
 ## CLI・プロファイル・診断
 

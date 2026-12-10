@@ -67,7 +67,7 @@ agy-swap run --auto-swap      # 선택: 감독형 자동 계정 전환으로 agy
 ## v3.1 주요 변경 사항
 
 - 통합 `agy-statusline` HUD와 대화형 TUI Studio(`agy-swap statusline ui`)를 내장해 서명된 OSC 8 `Cmd+Click` 계정 전환(`agy-swap://`), OS 핸들러 관리(`click-handler`), 6단계 마스킹 진단(`click-debug`)을 지원합니다(자세히: [docs/statusline.md](../statusline.md)).
-- `Pro·trial` 플랜 구분 및 모델별 사용 가능 표시(`gem·ltd`, `Not included in plan`)를 CLI·TUI·HUD·`auto-swap` 전반에 일관 적용하고, 한쪽 풀만 소진되었을 때 동일 계정 내 모델 전환(`auto_swap.same_account_model_policy`)을 추가했습니다.
+- `Pro·trial` 플랜 구분 및 모델별 사용 가능 표시(`gem·ltd`, `Not included in plan`)를 CLI·TUI·HUD·`auto-swap` 전반에 일관 적용하고, 실행 중 동일 콘솔 테마·5개 언어 기반 인라인 TUI 카드(동일 계정 모델 전환 `auto_swap.same_account_model_policy`, 모델 호환성 확인, 실시간 대기 카운트다운, 프로필 확인, 전환 영수증)를 추가했습니다.
 - 자동 마스킹 진단 저널 `agy-swap logs`를 추가하고, v3.0의 112열 Obsidian 콘솔·5개 언어 실시간 전환(`L`)·턴 경계 인수인계 위에 배너 재출력 오탐 방지와 풀별 쿨다운 제어를 강화했습니다.
 
 ## 대화형 콘솔과 자동 전환
@@ -89,6 +89,10 @@ agy-swap run --auto-swap                # 감독형 세션 직접 실행
 agy-swap auto-swap status               # 전환 한도, 등급 정책, 쿨다운, 서킷 브레이커 확인
 agy-swap auto-swap sessions             # 실행 중인 감독형 터미널 세션 목록 확인
 ```
+
+`agy-swap run --auto-swap` 실행 중에는 모델 선택, 대기 카운트다운, 전환 영수증이 모두 동일한 콘솔 스타일의 인라인 TUI 카드로 표시됩니다(`↑`/`↓`, `Enter`, `1`-`9`, `s`, `w`, `f`, `r`, `q`, `y`/`n`, `Ctrl+C`).
+
+![감독형 auto-swap 실행 중 인라인 TUI 카드와 실시간 대기 카운트다운](../assets/runtime.gif)
 
 ## 자주 쓰는 CLI, 프로필, 진단
 

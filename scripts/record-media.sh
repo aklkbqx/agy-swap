@@ -67,6 +67,7 @@ poster_at() {
   case "$1" in
     switch) echo 1.0 ;;
     dashboard) echo 9.5 ;;
+    runtime) echo 6.4 ;;
     cli) echo "" ;;
     profiles) echo "" ;;
     doctor) echo "" ;;
@@ -85,9 +86,14 @@ encode_gif() {
   ffmpeg -v error -y -i "$src" -i "$palette" -lavfi "fps=20,scale=1200:-1:flags=lanczos[x];[x][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle" "$dst"
 }
 
+ONLY_TAPE="${1:-}"
+
 cd "$WORK_DIR"
 for tape in "$ROOT_DIR"/scripts/tapes/*.tape; do
   name="$(basename "$tape" .tape)"
+  if [ -n "$ONLY_TAPE" ] && [ "$name" != "$ONLY_TAPE" ]; then
+    continue
+  fi
   echo "==> Recording $name..."
   : >"$LOG"
   vhs "$tape"
@@ -116,7 +122,7 @@ for tape in "$ROOT_DIR"/scripts/tapes/*.tape; do
 done
 
 promo_tape="$ROOT_DIR/scripts/promo/showcase-16x9.tape"
-if [ -f "$promo_tape" ]; then
+if [ -z "$ONLY_TAPE" ] && [ -f "$promo_tape" ]; then
   echo "==> Recording promo showcase-16x9..."
   : >"$LOG"
   vhs "$promo_tape"
@@ -135,7 +141,7 @@ cp -f docs/assets/*.gif "$ROOT_DIR/docs/assets/"
 cp -f dist/media/*.mp4 "$ROOT_DIR/dist/media/"
 cp -f site/public/media/*.png site/public/media/*.mp4 "$ROOT_DIR/site/public/media/"
 # Local launch kit (ignored by Git) reuses the switch clip and 16:9 reel.
-if [ -d "$ROOT_DIR/promo" ]; then
+if [ -z "$ONLY_TAPE" ] && [ -d "$ROOT_DIR/promo" ]; then
   cp -f docs/assets/switch.gif "$ROOT_DIR/promo/agy-swap-demo.gif"
   cp -f dist/media/switch.mp4 "$ROOT_DIR/promo/agy-swap-demo.mp4"
   if [ -f "dist/media/showcase-16x9.mp4" ]; then

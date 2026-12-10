@@ -67,7 +67,7 @@ agy-swap run --auto-swap      # optional: run agy with supervised quota handoffs
 ## What is new in v3.1
 
 - Unified `agy-statusline` HUD and interactive TUI Studio (`agy-swap statusline ui`) are built directly into `agy-swap`, supporting signed OSC 8 `Cmd+Click` account chip switching (`agy-swap://`), OS click-handler management (`agy-swap click-handler`), and redacted 6-stage `agy-swap click-debug` diagnostics.
-- Per-pool model availability now surfaces positive-first model support (`Pro·trial`, `gem·ltd`, and `Not included in plan`), enforces unified model-catalog matching across auto-swap and manual switches, and offers interactive same-account model switching (`auto_swap.same_account_model_policy`) when only one quota pool runs out.
+- Per-pool model availability now surfaces positive-first model support (`Pro·trial`, `gem·ltd`, and `Not included in plan`), enforces unified model-catalog matching across auto-swap and manual switches, and offers interactive inline TUI cards for same-account model switching (`auto_swap.same_account_model_policy`), model compatibility checks, live cooldown countdowns, bound directory profiles, and compact switch receipts across all 5 languages during `agy-swap run --auto-swap`.
 - Supervised diagnostics add a rotating, secret-safe journal (`agy-swap logs`) alongside stricter startup banner replay, token verification, and single-pool cooldown guards, building on v3.0's 112-column Obsidian console, 5-language live switcher (`L`), and turn-boundary context handoffs in `~/.gemini/handoffs/`.
 
 See the full release notes in [CHANGELOG.md](CHANGELOG.md).
@@ -110,6 +110,10 @@ agy-swap auto-swap sessions             # list active supervised terminals and t
 ```
 
 Auto-swap respects tier policies (`same-tier-first`, `same-tier-only`, `highest-paid`), preserves your active `/model` across clean-summary relaunches, enforces per-account 429 cooldowns and hourly/daily swap caps, and stops immediately if any account hits a `VERIFY` or terms-of-service halt.
+
+Interactive prompts, live cooldown countdowns, project profiles, and safety notices during `agy-swap run` render inline using the same dark console card styling (`↑`/`↓`, `Enter`, `1`-`9`, `s`, `w`, `f`, `r`, `q`, `y`/`n`, `Ctrl+C`), clearing cleanly into a one-line receipt once settled.
+
+![Inline runtime TUI prompts, live waits, and receipts during supervised auto-swap](docs/assets/runtime.gif)
 
 ## CLI, profiles, limits, and diagnostics
 

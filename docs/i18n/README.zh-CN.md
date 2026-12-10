@@ -67,7 +67,7 @@ agy-swap run --auto-swap      # 可选：启用受监管的自动配额切换运
 ## v3.1 重点更新
 
 - 将统一 `agy-statusline` HUD 与交互式 TUI Studio（`agy-swap statusline ui`）内置进主程序，支持带签名的 OSC 8 `Cmd+Click` 账号芯片切换（`agy-swap://`）、系统处理器管理（`click-handler`）及 6 阶段脱敏诊断 `click-debug`（详见 [docs/statusline.md](../statusline.md)）。
-- 区分 `Pro·trial` 订阅与付费套餐，统一 CLI、TUI、HUD 与 `auto-swap` 的模型可用性显示（`gem·ltd` 与 `Not included in plan`），并在单池配额耗尽时支持同账号切换其他可用模型（`auto_swap.same_account_model_policy`）。
+- 区分 `Pro·trial` 订阅与付费套餐，统一 CLI、TUI、HUD 与 `auto-swap` 的模型可用性显示（`gem·ltd` 与 `Not included in plan`），并在 `agy-swap run` 运行期间提供同款控制台配色与 5 语种内联 TUI 卡片（同账号模型切换 `auto_swap.same_account_model_policy`、模型兼容确认、实时重置倒计时、目录配置卡片与紧凑切换回执）。
 - 新增自动脱敏的轮转诊断日志 `agy-swap logs`，并在 v3.0 的 112 列 Obsidian 控制台、5 语种切换（`L`）与回合边界交接基础上进一步加固启动横幅防重放与单池冷却控制。
 
 ## 交互控制台与自动切换
@@ -89,6 +89,10 @@ agy-swap run --auto-swap                # 显式以受监管模式运行 agy
 agy-swap auto-swap status               # 查看切换预算、套餐策略、冷却与熔断状态
 agy-swap auto-swap sessions             # 查看所有活跃的受监管终端会话
 ```
+
+在运行 `agy-swap run --auto-swap` 期间，所有模型选择、冷却倒计时与交接回执都以同一套内联 TUI 卡片呈现（快捷键：`↑`/`↓`、`Enter`、`1`-`9`、`s`、`w`、`f`、`r`、`q`、`y`/`n`、`Ctrl+C`）。
+
+![受监管 auto-swap 运行时的内联 TUI 卡片与实时等待倒计时](../assets/runtime.gif)
 
 ## 常用 CLI、配置与诊断
 
