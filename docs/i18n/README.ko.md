@@ -32,6 +32,7 @@ Gemini와 Claude/GPT의 5시간 및 주간 할당량을 확인한 뒤 `Enter`로
 | 프로젝트별·다중 터미널 운영 | `profile` / `bind`로 저장소별 정책을 묶고, `--sync-session`으로 백그라운드 갱신 덮어쓰기를 막으며, 다른 터미널의 전환도 자동으로 동기화합니다 |
 | 기본 계정 및 토큰 보호 | `account protect`로 주 계정을 자동 순환에서 제외하고 계정별 HTTP 전송과 로컬 ID를 분리하며, `VERIFY`나 약관 중단 시 서킷 브레이커로 즉시 멈춥니다 |
 | 스크립트 자동화 및 진단 | `next --family claude`, `recommend`, 클릭 전환 지원 `statusline` HUD / TUI Studio, `click-debug`, `logs`, `doctor`, AES-GCM 암호화 `backup`, `--json` 출력을 지원합니다 |
+| Google Colab GPU 슬롯 모니터링 | 분리된 Colab CLI 슬롯, 컴퓨트 유닛 잔량, 수동 `nvidia-smi` GPU 부하를 원격 VM 세션을 건드리지 않고 읽기 전용으로 확인합니다 (`agy-swap colab`, `--live`, `watch`, `doctor`, `statusline render --colab`) |
 
 ## 설치 방법
 
@@ -107,6 +108,8 @@ agy-swap limit set 1 6h --group claude # 수동 대기 시간 설정 또는 해�
 agy-swap statusline install            # Starship, tmux, zsh 프롬프트에 상태줄 추가
 agy-swap statusline ui                 # 대화형 TUI Studio 및 Cmd+Click 칩 설정 열기
 agy-swap logs                          # 마스킹된 최근 감독 로그 이벤트 조회
+agy-swap colab                         # Colab 슬롯, GPU 부하, 컴퓨트 유닛 읽기 전용 확인
+agy-swap colab --live                  # 읽기 전용 실시간 상태 확인 (whoami / sessions / usage)
 agy-swap doctor                        # 로컬 저장소, 래퍼, IDE 동기화 및 안전 상태 점검
 agy-swap verify dev@company.com        # VERIFY 상태 계정의 Google 인증 페이지 열기
 ```

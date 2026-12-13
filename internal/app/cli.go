@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/aklkbqx/agy-swap/v3/internal/colab"
 	"golang.org/x/term"
 )
 
@@ -43,6 +44,7 @@ type Application struct {
 	reconciledAccounts       *Accounts
 	modelMismatchPrompter    func(context.Context, modelMismatchSummary, time.Duration) (modelMismatchChoice, error)
 	sameAccountModelPrompter func(context.Context, sameAccountModelSummary, time.Duration) (sameAccountModelChoice, error)
+	colabRunner              colab.CommandRunner
 }
 
 const (
@@ -234,7 +236,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
                  doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
-                 history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,recover,watchdog,install-agy,donate} ...
+                 history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,recover,watchdog,install-agy,colab,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
 
@@ -273,6 +275,7 @@ extended commands:
   recover             Resume interrupted SysHold agy sessions with slot cap & crash breaker
   watchdog            Monitor macOS memory pressure and park idle sessions before OOM
   install-agy         Download, verify, and install the Antigravity CLI (agy)
+  colab               Inspect Google Colab CLI slots, rented GPUs, and local GPU load
   donate              Show GitHub Sponsors support link (--open)
   completion          Print bash, zsh, fish, or PowerShell completion
 

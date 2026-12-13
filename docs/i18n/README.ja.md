@@ -32,6 +32,7 @@ Gemini・Claude/GPT の 5 時間枠と週間クォータを確認し、`Enter` �
 | リポジトリ別・複数ターミナルで運用する | `profile` / `bind` でディレクトリ別にポリシーを紐付け、`--sync-session` でバックグラウンド更新の上書きを防ぎ、他ターミナルの切り替えも自動で取り込みます |
 | メインアカウントとトークンを保護する | `account protect` で自動ローテーションから保護し、アカウント単位の HTTP トランスポートとローカル ID を分離。`VERIFY` や規約停止時はサーキットブレーカーで即時停止します |
 | スクリプト連携と診断を行う | `next --family claude`、`recommend`、クリック切替対応 `statusline` HUD / TUI Studio、`click-debug`、`logs`、`doctor`、AES-GCM 暗号化 `backup`、`--json` 出力に対応します |
+| Google Colab GPU スロットを監視する | 分離された Colab CLI スロット・コンピュートユニット残高・受動的な `nvidia-smi` GPU 負荷を VM セッションを変更せず読み取り専用で確認します（`agy-swap colab`・`--live`・`watch`・`doctor`・`statusline render --colab`） |
 
 ## インストール
 
@@ -107,6 +108,8 @@ agy-swap limit set 1 6h --group claude # 手動クールダウンの設定・解
 agy-swap statusline install            # Starship / tmux / zsh 用ステータスラインを設定
 agy-swap statusline ui                 # 対話型 TUI Studio と Cmd+Click 設定を開く
 agy-swap logs                          # 秘匿済みの最新サーベイザー診断ログを表示
+agy-swap colab                         # Colab スロット・GPU 負荷・残高を読み取り専用で表示
+agy-swap colab --live                  # 読み取り専用のライブ確認を実行（whoami / sessions / usage）
 agy-swap doctor                        # ローカル設定・認証状態・安全設定を診断
 agy-swap verify dev@company.com        # VERIFY 状態のアカウントの Google 認証ページを開く
 ```

@@ -32,6 +32,7 @@
 | แยกโปรเจกต์หรือเปิดหลายเทอร์มินัล | ผูกโฟลเดอร์โปรเจกต์ด้วย `profile` / `bind` กันโทเคนจากหน้าต่างอื่นมาทับ (`--sync-session`) และซิงก์บัญชีที่สลับแล้วข้ามเทอร์มินัล |
 | ปกป้องบัญชีหลักและข้อมูลส่วนตัว | ล็อกบัญชีหลักไม่ให้ถูกหมุนอัตโนมัติด้วย `account protect` แยก HTTP transport และ ID ต่อบัญชี และหยุดอัตโนมัติเมื่อเจอ `VERIFY` หรือข้อจำกัดการใช้งาน |
 | สคริปต์และแสดงผลบนพรอมต์ | หมุนบัญชี (`next --family claude`), อธิบายบัญชีที่แนะนำ (`recommend`), ใช้ `statusline` HUD และ TUI Studio พร้อมคลิกสลับบัญชีด้วย `Cmd+Click`, ตรวจระบบ (`doctor`), ดูบันทึกระบบ (`logs`), สำรองข้อมูลเข้ารหัส AES-GCM และส่งออก `--json` |
+| ติดตามสล็อต GPU บน Google Colab | ตรวจสล็อต Colab CLI หลายบัญชี ยอด Compute Units และโหลด `nvidia-smi` จากไฟล์ในเครื่องแบบอ่านอย่างเดียว (`agy-swap colab`, `--live`, `watch`, `doctor` และ `statusline render --colab`) โดยไม่แตะต้องเซสชัน VM |
 
 ## การติดตั้ง
 
@@ -121,6 +122,8 @@ agy-swap next --family claude          # รีเฟรชและสลับ
 agy-swap statusline install            # แสดงโควตาบนพรอมต์ Starship, tmux หรือ zsh
 agy-swap statusline ui                 # เปิด TUI Studio และตั้งค่าชิป Cmd+Click
 agy-swap logs                          # ดูบันทึกเหตุการณ์ supervisor journal ล่าสุด
+agy-swap colab                         # ตรวจสล็อต Colab โหลด GPU และยอด Compute Units แบบอ่านอย่างเดียว
+agy-swap colab --live                  # ตรวจสถานะจริงแบบอ่านอย่างเดียว (whoami / sessions / usage)
 agy-swap sessions                      # ตรวจเซสชัน agy ในเครื่องและ session budget บน macOS
 ```
 

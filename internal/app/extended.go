@@ -35,6 +35,14 @@ type extendedOptions struct {
 	Mode            string
 	Handoff         string
 	AutoSwap        bool
+	Live            bool
+	Colab           bool
+	IntervalSet     bool
+	NoColor         bool
+	Verbose         bool
+	EventsOnly      bool
+	Slot            string
+	Width           int
 	RunArgs         []string
 	Interval        time.Duration
 	Limit           int
@@ -60,7 +68,7 @@ func isExtendedCommand(argv []string) bool {
 			continue
 		}
 		switch arg {
-		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "donate", "sponsor":
+		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "colab", "donate", "sponsor":
 			return true
 		default:
 			return false
@@ -94,6 +102,12 @@ func applyExtendedBoolFlag(arg string, opts *extendedOptions) bool {
 		"--auto-swap":        &opts.AutoSwap,
 		"--list":             &opts.List,
 		"--clear":            &opts.Clear,
+		"--live":             &opts.Live,
+		"--colab":            &opts.Colab,
+		"--no-color":         &opts.NoColor,
+		"-v":                 &opts.Verbose,
+		"--verbose":          &opts.Verbose,
+		"--events-only":      &opts.EventsOnly,
 	}
 	if ptr, ok := targets[arg]; ok {
 		*ptr = true
@@ -126,6 +140,13 @@ func applyExtendedValidatedFlag(arg string, value string, opts *extendedOptions)
 			return errors.New("interval must be between 1s and 24h")
 		}
 		opts.Interval = interval
+		opts.IntervalSet = true
+	case "--width":
+		width, parseErr := strconv.Atoi(value)
+		if parseErr != nil || width < 20 || width > 500 {
+			return errors.New("width must be between 20 and 500")
+		}
+		opts.Width = width
 	case "--limit":
 		limit, parseErr := strconv.Atoi(value)
 		if parseErr != nil || limit < 1 || limit > 10000 {
@@ -165,6 +186,7 @@ func applyExtendedValueFlag(arg string, take func() (string, error), opts *exten
 		"--mode":       {&opts.Mode, false},
 		"--policy":     {&opts.Policy, false},
 		"--stage":      {&opts.Stage, true},
+		"--slot":       {&opts.Slot, true},
 	}
 	if spec, ok := strFlags[arg]; ok {
 		value, err := take()
@@ -177,7 +199,7 @@ func applyExtendedValueFlag(arg string, take func() (string, error), opts *exten
 		*spec.dst = value
 		return true, nil
 	}
-	if !oneOf(arg, "--family", "--handoff", "--reserve", "--interval", "--limit", "--threshold", "--pid") {
+	if !oneOf(arg, "--family", "--handoff", "--reserve", "--interval", "--limit", "--threshold", "--pid", "--width") {
 		return false, nil
 	}
 	value, err := take()
@@ -256,7 +278,7 @@ func normalizeExtendedArgv(argv []string) []string {
 
 func extendedOptionTakesValue(arg string) bool {
 	switch arg {
-	case "--passphrase", "--output", "--dir", "-d", "--account", "--target", "--profile", "--family", "--tag", "--mode", "--handoff", "--interval", "--limit", "--threshold", "--policy", "--reserve", "--pid", "--stage":
+	case "--passphrase", "--output", "--dir", "-d", "--account", "--target", "--profile", "--family", "--tag", "--mode", "--handoff", "--interval", "--limit", "--threshold", "--policy", "--reserve", "--pid", "--stage", "--slot", "--width":
 		return true
 	default:
 		return false
@@ -304,11 +326,15 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		return a.extendedError(firstString(command, "command"), opts, err)
 	}
 	if opts.Help {
+		if command == "colab" {
+			a.printColabUsage(a.Out)
+			return 0
+		}
 		a.printUsage(a.Out)
 		return 0
 	}
 	switch command {
-	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions", "click-debug":
+	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions", "click-debug", "colab":
 	default:
 		a.reconcileActiveSession(ctx)
 	}
@@ -366,6 +392,8 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		code = a.cmdOpenURL(ctx, opts, positional)
 	case "install-agy", "install", "agy":
 		code = a.cmdInstallAgy(ctx, opts, positional)
+	case "colab":
+		code = a.cmdColab(ctx, opts, positional)
 	case "donate", "sponsor":
 		code = a.cmdDonate(ctx, opts, positional)
 	default:

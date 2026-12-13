@@ -9,7 +9,8 @@
 | `cmd/agy-swap` | Entry point. Sets `version` and `buildID`, then runs `internal/app`. |
 | `cmd/agy-swap-demo`, `cmd/agy-swap-demo-server`, `internal/demoserver` | Sample-account build of the TUI and the loopback WebSocket bridge used by `make live`. Not part of the public site. |
 | `cmd/releasetool` | Version bumps, checksums, and release asset and metadata checks. |
-| `internal/app` | CLI commands (`cli.go`, `extended.go`), TUI (`tui*.go`), account store (`store.go`, `model.go`), credentials and OS vaults (`credentials.go`, `vault*.go`, `keychain_darwin.go`, `credential_*.go`), OAuth (`oauth.go`), quota (`quota.go`, `display.go`), history and logs, backups, doctor, statusline, metrics, targets, and self-update (`updater.go`). |
+| `internal/app` | CLI commands (`cli.go`, `extended.go`, `colab.go`), TUI (`tui*.go`), account store (`store.go`, `model.go`), credentials and OS vaults (`credentials.go`, `vault*.go`, `keychain_darwin.go`, `credential_*.go`), OAuth (`oauth.go`), quota (`quota.go`, `display.go`), history and logs, backups, doctor, statusline, metrics, targets, and self-update (`updater.go`). |
+| `internal/colab` | Read-only Google Colab CLI slot discovery, optional ledger enrichment, passive GPU load tail-parsing, allowlisted `--live` probes (`whoami`, `sessions`, `usage`), responsive TUI/statusline rendering, and watch engine. |
 | `internal/store` | Private directories, atomic write-then-rename, and per-OS file locks (`flock` on Unix, `LockFileEx` on Windows). |
 | `internal/config` | Paths, the private directory mode, and semantic version comparison, shared by `internal/app` and `internal/store`. |
 | `internal/client` | Release tag normalization and checksum lookup used by the updater. |
@@ -21,6 +22,7 @@
 - Saved account tokens go to `vault.json` in the config directory (`0600`, not encrypted). `AGY_SWAP_VAULT=keychain` uses the OS credential store instead (macOS Keychain through Security.framework, Windows Credential Manager, Linux Secret Service through `secret-tool`); by default that store is read only for older tokens. `agy-swap doctor` reports the vault in use, accounts that still hold legacy plaintext tokens, and secrets it cannot read.
 - Switching snapshots the shared local Antigravity session files, writes the new ones, and restores the snapshot if a step fails.
 - History is local JSONL trimmed by size and age; backups are JSON, and `--include-secrets` exports are encrypted with a passphrase.
+- Colab slot monitoring (`internal/colab`) is strictly read-only and secret-zero: it inspects local Colab CLI slot directories via `os.Stat`, scrubs JWT/token fields when parsing `sessions.json` and `history/*.jsonl`, never reads `adc.json`, `.oauth_pending.json`, or `vault.json`, and isolates `--live` `sessions` probes in ephemeral temporary config directories.
 
 ## Network
 
