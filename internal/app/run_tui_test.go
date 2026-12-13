@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -647,4 +648,275 @@ func TestWaitTerminalSizeHelperSafeOnBuffer(t *testing.T) {
 			t.Fatalf("resolveRunTUIWidth(tempFile) = %d, want [44..96]", w2)
 		}
 	}
+}
+
+func TestResolveRunTUIWidthNeverExceedsTerminalCols(t *testing.T) {
+	if got := resolveRunTUIWidthForCols(0); got != 80 {
+		t.Fatalf("resolveRunTUIWidthForCols(0) = %d, want 80", got)
+	}
+	if got := resolveRunTUIWidthForCols(-5); got != 80 {
+		t.Fatalf("resolveRunTUIWidthForCols(-5) = %d, want 80", got)
+	}
+	for _, cols := range []int{12, 20, 32, 44, 46, 80, 120} {
+		w := resolveRunTUIWidthForCols(cols)
+		if w > cols || w <= 0 || w > 96 {
+			t.Fatalf("resolveRunTUIWidthForCols(%d) = %d, must be in (0, min(96, %d)]", cols, w, cols)
+		}
+		p := makePalette(true)
+		now := time.Now().UTC()
+		sameSummary := sameAccountModelSummary{
+			AccountEmail:  "active@example.invalid",
+			AccountTier:   "Google AI Pro",
+			FailingFamily: "gemini",
+			FailingPct:    0,
+			FailingKnown:  true,
+			FailingWindow: "5h",
+			BackupReady:   true,
+			BackupHint:    "backup@example.invalid",
+			Options: []sameAccountModelOption{
+				{ModelID: "claude-opus-5-5-high", Family: "claude", RemainingPct: 100, Known: true},
+			},
+		}
+		cards := [][]string{
+			renderAutoSwapStartCard("quota", "gemini", p, w, "en", false),
+			renderAutoSwapWaitCard(p, "en", 12*time.Minute, 20*time.Minute, "all_exhausted_wait", waitCardMeta{
+				AccountEmail: "next@example.invalid",
+				AccountTier:  "PRO",
+				ResumeAt:     now.Add(12 * time.Minute),
+			}, w, false),
+			renderSameAccountModelCard(sameSummary, 38*time.Second, 0, p, w, "en", false),
+			renderRunCard(p, runCardSpec{
+				Title:    "Long Header That Must Fit",
+				RightTag: "auto in 42s",
+				Tone:     runToneWarn,
+				Width:    w,
+				Lang:     "en",
+				Rows:     []string{renderRunKVRow(p, "Account", "very-long-account-email@example.invalid", 8, maxInt(8, w-3))},
+				Footer:   []keyHint{{"[Enter]", "Confirm", 1}, {"[q]", "Stop", 2}},
+			}, false),
+		}
+		for ci, lines := range cards {
+			for li, line := range lines {
+				vw := visibleWidth(line)
+				maxAllowed := maxInt(6, w)
+				if vw > maxAllowed {
+					t.Fatalf("cols=%d card=%d line=%d overflowed maxAllowed %d (got %d): %q", cols, ci, li, maxAllowed, vw, line)
+				}
+				if cols >= 6 && vw > cols {
+					t.Fatalf("cols=%d card=%d line=%d overflowed cols (got %d): %q", cols, ci, li, vw, line)
+				}
+			}
+		}
+	}
+}
+
+func TestInlineCardWriterHandlesShrinkWrapAndDECAWM(t *testing.T) {
+	var cols, rows atomic.Int64
+	cols.Store(80)
+	rows.Store(24)
+
+	var buf bytes.Buffer
+	w := newInlineCardWriter(&buf, true)
+	w.isTTY = true
+	w.termSizeFn = func() (int, int) {
+		return int(cols.Load()), int(rows.Load())
+	}
+
+	lineA := strings.Repeat("A", 72)
+	lineB := strings.Repeat("B", 72)
+	w.Render([]string{lineA, lineB})
+	out := buf.String()
+	if !strings.Contains(out, "\x1b[?2026h") || !strings.Contains(out, "\x1b[?7l") || !strings.Contains(out, "\x1b[?7h\x1b[?2026l") {
+		t.Fatalf("Render missing DECAWM / synchronized output markers: %q", out)
+	}
+	if !strings.Contains(out, lineA+"\r\n"+lineB+"\r\n") {
+		t.Fatalf("isTTY Render must emit CRLF even with rawMode=false: %q", out)
+	}
+	if strings.Contains(strings.ReplaceAll(out, "\r\n", ""), "\n") {
+		t.Fatalf("isTTY Render emitted bare LF: %q", out)
+	}
+
+	// Simulate shrinking from 80 cols down to 36 cols; each 72-col line wraps to 2 physical rows = 4 total.
+	cols.Store(36)
+	if up := w.clearUpRowsLocked(); up != 4 {
+		t.Fatalf("clearUpRowsLocked after shrink to 36 cols = %d, want 4", up)
+	}
+	buf.Reset()
+	w.Render([]string{"short"})
+	if !strings.Contains(buf.String(), "\r\x1b[4A\x1b[J") {
+		t.Fatalf("shrunk redraw expected cursor-up 4 physical rows, got %q", buf.String())
+	}
+
+	// Simulate very short terminal height (rows=5) where physical wrapped lines exceed rows-1.
+	cols.Store(36)
+	rows.Store(5)
+	w.Render([]string{strings.Repeat("C", 72), strings.Repeat("D", 72), strings.Repeat("E", 72)})
+	if up := w.clearUpRowsLocked(); up != 4 {
+		t.Fatalf("clearUpRowsLocked with rows=5 must cap at rows-1 (4), got %d", up)
+	}
+
+	buf.Reset()
+	w.Commit("first line\nsecond line")
+	committed := buf.String()
+	if !strings.Contains(committed, "first line\r\nsecond line\r\n") {
+		t.Fatalf("isTTY Commit must emit CRLF even with rawMode=false: %q", committed)
+	}
+	if strings.Contains(strings.ReplaceAll(committed, "\r\n", ""), "\n") {
+		t.Fatalf("isTTY Commit emitted bare LF: %q", committed)
+	}
+}
+
+func TestInlineCardWriterAltScreenMode(t *testing.T) {
+	var buf bytes.Buffer
+	w := newInlineCardWriter(&buf, true)
+	w.rawMode = true
+	w.altScreen = true
+
+	w.Render([]string{"row1", "row2", "row3"})
+	out := buf.String()
+	want := "\x1b[?2026h\x1b[H\x1b[2J\x1b[?7lrow1\r\nrow2\r\nrow3\x1b[?7h\x1b[?2026l"
+	if out != want {
+		t.Fatalf("altScreen Render = %q, want %q", out, want)
+	}
+	if strings.Contains(out, "A") && strings.Contains(out, "\x1b[") {
+		// Ensure no relative cursor-up CSI sequence (\x1b[<n>A).
+		for i := 1; i <= 9; i++ {
+			if strings.Contains(out, fmt.Sprintf("\x1b[%dA", i)) {
+				t.Fatalf("altScreen Render must not emit relative cursor-up: %q", out)
+			}
+		}
+	}
+
+	buf.Reset()
+	w.Clear()
+	if buf.Len() != 0 || w.renderedLines != 0 {
+		t.Fatalf("altScreen Clear() must not emit cursor-up or leave renderedLines=%d: %q", w.renderedLines, buf.String())
+	}
+}
+
+func TestRunInlinePromptAltScreenAndDebounce(t *testing.T) {
+	t.Run("alt screen enter and leave sequences emitted on exit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			key     string
+			timeout time.Duration
+		}{
+			{name: "enter", key: "enter", timeout: 2 * time.Second},
+			{name: "hotkey", key: "s", timeout: 2 * time.Second},
+			{name: "esc", key: "esc", timeout: 2 * time.Second},
+			{name: "ctrl-c", key: "ctrl-c", timeout: 2 * time.Second},
+			{name: "timeout", key: "", timeout: 80 * time.Millisecond},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var out bytes.Buffer
+				sent := false
+				stopKeys := make(chan struct{})
+				defer close(stopKeys)
+				cfg := inlinePromptConfig{
+					In:           strings.NewReader(""),
+					Out:          &out,
+					Interactive:  true,
+					AltScreen:    true,
+					Items:        []inlinePromptItem{{ID: "m1", Hotkey: "1"}},
+					DefaultIndex: 0,
+					Timeout:      tc.timeout,
+					Hotkeys:      map[string]string{"s": "s"},
+					TestKeyReader: func(io.Reader) (string, error) {
+						if tc.key == "" || sent {
+							<-stopKeys
+							return "", nil
+						}
+						sent = true
+						return tc.key, nil
+					},
+					RenderFn: func(selected int, _ time.Duration, width int) []string {
+						return []string{fmt.Sprintf("sel=%d w=%d", selected, width)}
+					},
+				}
+				_, _ = runInlinePrompt(context.Background(), cfg)
+				got := out.String()
+				if !strings.HasPrefix(got, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H") {
+					t.Fatalf("%s missing alt-screen enter sequence: %q", tc.name, got)
+				}
+				if !strings.HasSuffix(got, "\x1b[?7h\x1b[?1049l\x1b[?25h") {
+					t.Fatalf("%s missing alt-screen leave sequence: %q", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("rapid resizes debounce and render only settled width", func(t *testing.T) {
+		var width atomic.Int64
+		width.Store(96)
+
+		var mu sync.Mutex
+		var rendered []int
+		settledCh := make(chan struct{}, 1)
+
+		var out bytes.Buffer
+		cfg := inlinePromptConfig{
+			In:             strings.NewReader(""),
+			Out:            &out,
+			Interactive:    true,
+			AltScreen:      true,
+			ResizeDebounce: 120 * time.Millisecond,
+			WidthFn: func() int {
+				return int(width.Load())
+			},
+			Items:        []inlinePromptItem{{ID: "m1", Hotkey: "1"}},
+			DefaultIndex: 0,
+			Timeout:      5 * time.Second,
+			TestKeyReader: func(io.Reader) (string, error) {
+				select {
+				case <-settledCh:
+					return "esc", nil
+				case <-time.After(15 * time.Millisecond):
+					return "", nil
+				}
+			},
+			RenderFn: func(_ int, _ time.Duration, w int) []string {
+				mu.Lock()
+				rendered = append(rendered, w)
+				mu.Unlock()
+				if w == 64 {
+					select {
+					case settledCh <- struct{}{}:
+					default:
+					}
+				}
+				return []string{fmt.Sprintf("w=%d", w)}
+			},
+		}
+
+		stopFeed := make(chan struct{})
+		defer close(stopFeed)
+		go func() {
+			ticker := time.NewTicker(45 * time.Millisecond)
+			defer ticker.Stop()
+			for _, w := range []int{72, 54, 40, 64} {
+				select {
+				case <-stopFeed:
+					return
+				case <-ticker.C:
+					width.Store(int64(w))
+				}
+			}
+		}()
+
+		res, err := runInlinePrompt(context.Background(), cfg)
+		if err != nil || res.Kind != "cancel" {
+			t.Fatalf("got (%+v, %v), want cancel after resize settle", res, err)
+		}
+		mu.Lock()
+		got := append([]int(nil), rendered...)
+		mu.Unlock()
+		for _, w := range got {
+			if w == 72 || w == 54 || w == 40 {
+				t.Fatalf("intermediate rapid resize width %d should have been debounced (rendered=%v)", w, got)
+			}
+		}
+		if len(got) < 2 || got[0] != 96 || got[len(got)-1] != 64 {
+			t.Fatalf("expected initial 96 then settled 64, got rendered=%v", got)
+		}
+	})
 }

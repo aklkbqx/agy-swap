@@ -14,28 +14,71 @@ import (
 	"golang.org/x/term"
 )
 
+const defaultPromptResizeDebounce = 150 * time.Millisecond
+
 var errInlinePromptNotTTY = errors.New("inline prompt requires an interactive terminal")
 
 type inlineCardWriter struct {
-	mu            sync.Mutex
-	w             io.Writer
-	interactive   bool
-	rawMode       bool
-	renderedLines int
+	mu                 sync.Mutex
+	w                  io.Writer
+	interactive        bool
+	isTTY              bool
+	rawMode            bool
+	altScreen          bool
+	renderedLines      int
+	renderedLineWidths []int
+	termSizeFn         func() (int, int)
 }
 
 func newInlineCardWriter(w io.Writer, interactive bool) *inlineCardWriter {
+	isTTY := writerTerminal(w)
+	var sizeFn func() (int, int)
+	if isTTY {
+		sizeFn = func() (int, int) {
+			return resolveRunTUISize(w)
+		}
+	}
 	return &inlineCardWriter{
 		w:           w,
 		interactive: interactive,
+		isTTY:       isTTY,
+		termSizeFn:  sizeFn,
 	}
 }
 
 func (c *inlineCardWriter) newlineLocked() string {
-	if c.rawMode {
+	if c.rawMode || c.isTTY {
 		return "\r\n"
 	}
 	return "\n"
+}
+
+func (c *inlineCardWriter) clearUpRowsLocked() int {
+	if c.renderedLines <= 0 {
+		return 0
+	}
+	if c.termSizeFn == nil || len(c.renderedLineWidths) == 0 {
+		return c.renderedLines
+	}
+	curCols, curRows := c.termSizeFn()
+	if curCols <= 0 {
+		return c.renderedLines
+	}
+	phys := 0
+	for _, lw := range c.renderedLineWidths {
+		if lw <= 0 {
+			phys++
+			continue
+		}
+		phys += maxInt(1, (lw+curCols-1)/curCols)
+	}
+	if phys <= 0 {
+		phys = c.renderedLines
+	}
+	if curRows > 1 && phys > curRows-1 {
+		phys = curRows - 1
+	}
+	return phys
 }
 
 func (c *inlineCardWriter) Render(lines []string) {
@@ -44,32 +87,52 @@ func (c *inlineCardWriter) Render(lines []string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	nl := c.newlineLocked()
 	if !c.interactive {
-		_, _ = io.WriteString(c.w, strings.Join(lines, "\n")+"\n")
+		_, _ = io.WriteString(c.w, strings.Join(lines, nl)+nl)
 		return
 	}
 	var b strings.Builder
 	b.WriteString("\x1b[?2026h")
-	if c.renderedLines > 0 {
-		fmt.Fprintf(&b, "\r\x1b[%dA\x1b[J", c.renderedLines)
+	if c.altScreen {
+		b.WriteString("\x1b[H\x1b[2J\x1b[?7l")
+		for i, line := range lines {
+			if i > 0 {
+				b.WriteString(nl)
+			}
+			b.WriteString(line)
+		}
+		b.WriteString("\x1b[?7h\x1b[?2026l")
+	} else {
+		if up := c.clearUpRowsLocked(); up > 0 {
+			fmt.Fprintf(&b, "\r\x1b[%dA\x1b[J", up)
+		}
+		b.WriteString("\x1b[?7l")
+		for _, line := range lines {
+			b.WriteString(line)
+			b.WriteString(nl)
+		}
+		b.WriteString("\x1b[?7h\x1b[?2026l")
 	}
-	nl := c.newlineLocked()
-	for _, line := range lines {
-		b.WriteString(line)
-		b.WriteString(nl)
-	}
-	b.WriteString("\x1b[?2026l")
 	_, _ = io.WriteString(c.w, b.String())
 	c.renderedLines = len(lines)
+	c.renderedLineWidths = make([]int, len(lines))
+	for i, line := range lines {
+		c.renderedLineWidths[i] = visibleWidth(line)
+	}
 }
 
 func (c *inlineCardWriter) clearLocked() {
-	if !c.interactive || c.renderedLines <= 0 {
+	if c.altScreen || !c.interactive || c.renderedLines <= 0 {
 		c.renderedLines = 0
+		c.renderedLineWidths = nil
 		return
 	}
-	_, _ = fmt.Fprintf(c.w, "\r\x1b[%dA\x1b[J", c.renderedLines)
+	if up := c.clearUpRowsLocked(); up > 0 {
+		_, _ = fmt.Fprintf(c.w, "\r\x1b[%dA\x1b[J", up)
+	}
 	c.renderedLines = 0
+	c.renderedLineWidths = nil
 }
 
 func (c *inlineCardWriter) Clear() {
@@ -92,7 +155,7 @@ func (c *inlineCardWriter) Commit(receipt string) {
 		return
 	}
 	out := strings.ReplaceAll(receipt, "\r\n", "\n")
-	if c.rawMode {
+	if c.rawMode || c.isTTY {
 		out = strings.ReplaceAll(out, "\n", "\r\n")
 		if !strings.HasSuffix(out, "\r\n") {
 			out += "\r\n"
@@ -116,16 +179,19 @@ type inlinePromptResult struct {
 }
 
 type inlinePromptConfig struct {
-	In            io.Reader
-	Out           io.Writer
-	Interactive   bool
-	Items         []inlinePromptItem
-	DefaultIndex  int
-	Timeout       time.Duration
-	WakeCheck     func() bool
-	Hotkeys       map[string]string
-	RenderFn      func(selectedIdx int, remaining time.Duration, width int) []string
-	TestKeyReader func(io.Reader) (string, error)
+	In             io.Reader
+	Out            io.Writer
+	Interactive    bool
+	AltScreen      bool
+	Items          []inlinePromptItem
+	DefaultIndex   int
+	Timeout        time.Duration
+	ResizeDebounce time.Duration
+	WakeCheck      func() bool
+	Hotkeys        map[string]string
+	RenderFn       func(selectedIdx int, remaining time.Duration, width int) []string
+	WidthFn        func() int
+	TestKeyReader  func(io.Reader) (string, error)
 }
 
 func promptCountdownSeconds(rem time.Duration) int {
@@ -172,6 +238,85 @@ func firstEnabledPromptIndex(items []inlinePromptItem, preferred int) int {
 	return maxInt(0, minInt(len(items)-1, preferred))
 }
 
+type promptResizeDebouncer struct {
+	width        int
+	pending      int
+	hasPending   bool
+	pendingSince time.Time
+	debounce     time.Duration
+}
+
+func newPromptResizeDebouncer(initialWidth int, debounce time.Duration) *promptResizeDebouncer {
+	if debounce <= 0 {
+		debounce = defaultPromptResizeDebounce
+	}
+	return &promptResizeDebouncer{
+		width:    initialWidth,
+		debounce: debounce,
+	}
+}
+
+func (d *promptResizeDebouncer) observe(curW int, now time.Time) bool {
+	if curW == d.width {
+		d.hasPending = false
+		return false
+	}
+	if !d.hasPending || curW != d.pending {
+		d.pending = curW
+		d.hasPending = true
+		d.pendingSince = now
+		return false
+	}
+	if now.Sub(d.pendingSince) >= d.debounce {
+		d.width = d.pending
+		d.hasPending = false
+		return true
+	}
+	return false
+}
+
+func (d *promptResizeDebouncer) set(w int) {
+	d.width = w
+	d.hasPending = false
+}
+
+func openInlinePromptSurface(cfg inlinePromptConfig, useRealRawTTY bool) (*inlineCardWriter, func(), error) {
+	live := newInlineCardWriter(cfg.Out, cfg.Interactive)
+	switch {
+	case useRealRawTTY:
+		inFile := cfg.In.(*os.File)
+		fd := int(inFile.Fd())
+		oldState, err := term.MakeRaw(fd)
+		if err != nil {
+			return nil, nil, errInlinePromptNotTTY
+		}
+		enableTUIRawOutput(cfg.Out)
+		live.rawMode = true
+		live.altScreen = true
+		_, _ = io.WriteString(cfg.Out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+		cleanup := func() {
+			live.Clear()
+			_, _ = io.WriteString(cfg.Out, "\x1b[?7h\x1b[?1049l\x1b[?25h")
+			live.rawMode = false
+			live.altScreen = false
+			_ = term.Restore(fd, oldState)
+			ensureCookedTerminal(cfg.In, cfg.Out)
+		}
+		return live, cleanup, nil
+	case cfg.AltScreen:
+		live.rawMode = true
+		live.altScreen = true
+		_, _ = io.WriteString(cfg.Out, "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
+		cleanup := func() {
+			live.Clear()
+			_, _ = io.WriteString(cfg.Out, "\x1b[?7h\x1b[?1049l\x1b[?25h")
+		}
+		return live, cleanup, nil
+	default:
+		return live, live.Clear, nil
+	}
+}
+
 func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptResult, error) {
 	if err := ctx.Err(); err != nil {
 		return inlinePromptResult{}, err
@@ -185,24 +330,17 @@ func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptR
 		return inlinePromptResult{}, errInlinePromptNotTTY
 	}
 
-	live := newInlineCardWriter(cfg.Out, cfg.Interactive)
+	live, closeSurface, surfErr := openInlinePromptSurface(cfg, useRealRawTTY)
+	if surfErr != nil {
+		return inlinePromptResult{}, surfErr
+	}
+	defer closeSurface()
+
+	var resizeCh <-chan struct{}
 	if useRealRawTTY {
-		inFile := cfg.In.(*os.File)
-		fd := int(inFile.Fd())
-		oldState, err := term.MakeRaw(fd)
-		if err != nil {
-			return inlinePromptResult{}, errInlinePromptNotTTY
-		}
-		live.rawMode = true
-		_, _ = io.WriteString(cfg.Out, "\x1b[?25l")
-		defer func() {
-			live.Clear()
-			_, _ = io.WriteString(cfg.Out, "\x1b[?25h")
-			live.rawMode = false
-			_ = term.Restore(fd, oldState)
-		}()
-	} else {
-		defer live.Clear()
+		var stopResize func()
+		resizeCh, stopResize = watchTerminalResize()
+		defer stopResize()
 	}
 
 	selectedIdx := firstEnabledPromptIndex(cfg.Items, cfg.DefaultIndex)
@@ -227,63 +365,20 @@ func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptR
 		return 0
 	}
 
-	width := resolveRunTUIWidth(cfg.Out)
+	readWidth := cfg.WidthFn
+	if readWidth == nil {
+		readWidth = func() int {
+			return resolveRunTUIWidth(cfg.Out)
+		}
+	}
+	debouncer := newPromptResizeDebouncer(readWidth(), cfg.ResizeDebounce)
+
 	rem := remNow()
 	lastSec := promptCountdownSeconds(rem)
-	live.Render(cfg.RenderFn(selectedIdx, rem, width))
+	live.Render(cfg.RenderFn(selectedIdx, rem, debouncer.width))
 
-	var paused atomic.Bool
-	stopRead := make(chan struct{})
-	keyDone := make(chan struct{})
-	type keyEvent struct {
-		key string
-		err error
-	}
-	keyCh := make(chan keyEvent, 4)
-
-	keyFn := cfg.TestKeyReader
-	if keyFn == nil {
-		keyFn = func(r io.Reader) (string, error) {
-			return readTerminalKeyPausedErr(r, &paused)
-		}
-	}
-
-	go func() {
-		defer close(keyDone)
-		for {
-			if paused.Load() {
-				return
-			}
-			select {
-			case <-stopRead:
-				return
-			default:
-			}
-			k, err := keyFn(cfg.In)
-			if paused.Load() {
-				return
-			}
-			if errors.Is(err, errInputPaused) {
-				return
-			}
-			select {
-			case keyCh <- keyEvent{key: k, err: err}:
-			case <-stopRead:
-				return
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	defer func() {
-		paused.Store(true)
-		close(stopRead)
-		if cfg.TestKeyReader == nil {
-			<-keyDone
-		}
-	}()
+	keyCh, stopKeys := startInlinePromptKeyReader(cfg.In, cfg.TestKeyReader)
+	defer stopKeys()
 
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
@@ -310,17 +405,20 @@ func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptR
 			if cfg.WakeCheck != nil && cfg.WakeCheck() {
 				return inlinePromptResult{Kind: "wake"}, nil
 			}
+		case <-resizeCh:
+			if debouncer.observe(readWidth(), time.Now()) {
+				live.Render(cfg.RenderFn(selectedIdx, remNow(), debouncer.width))
+			}
 		case <-tick.C:
 			rem = remNow()
 			if hasTimeout && rem <= 0 {
 				return inlinePromptResult{Kind: "timeout"}, nil
 			}
 			curSec := promptCountdownSeconds(rem)
-			curW := resolveRunTUIWidth(cfg.Out)
-			if (hasTimeout && curSec != lastSec) || curW != width {
+			widthChanged := debouncer.observe(readWidth(), time.Now())
+			if (hasTimeout && curSec != lastSec) || widthChanged {
 				lastSec = curSec
-				width = curW
-				live.Render(cfg.RenderFn(selectedIdx, rem, width))
+				live.Render(cfg.RenderFn(selectedIdx, rem, debouncer.width))
 			}
 		case ev := <-keyCh:
 			if ev.err != nil {
@@ -340,13 +438,15 @@ func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptR
 				next := movePromptSelection(cfg.Items, selectedIdx, -1)
 				if next != selectedIdx {
 					selectedIdx = next
-					live.Render(cfg.RenderFn(selectedIdx, remNow(), resolveRunTUIWidth(cfg.Out)))
+					debouncer.set(readWidth())
+					live.Render(cfg.RenderFn(selectedIdx, remNow(), debouncer.width))
 				}
 			case "down", "j", "tab", "right":
 				next := movePromptSelection(cfg.Items, selectedIdx, 1)
 				if next != selectedIdx {
 					selectedIdx = next
-					live.Render(cfg.RenderFn(selectedIdx, remNow(), resolveRunTUIWidth(cfg.Out)))
+					debouncer.set(readWidth())
+					live.Render(cfg.RenderFn(selectedIdx, remNow(), debouncer.width))
 				}
 			case "enter":
 				if len(cfg.Items) > 0 && selectedIdx >= 0 && selectedIdx < len(cfg.Items) && !cfg.Items[selectedIdx].Disabled {
@@ -368,4 +468,58 @@ func runInlinePrompt(ctx context.Context, cfg inlinePromptConfig) (inlinePromptR
 			}
 		}
 	}
+}
+
+type inlinePromptKeyEvent struct {
+	key string
+	err error
+}
+
+func startInlinePromptKeyReader(in io.Reader, customReader func(io.Reader) (string, error)) (<-chan inlinePromptKeyEvent, func()) {
+	var paused atomic.Bool
+	stopRead := make(chan struct{})
+	keyDone := make(chan struct{})
+	keyCh := make(chan inlinePromptKeyEvent, 4)
+
+	keyFn := customReader
+	if keyFn == nil {
+		keyFn = func(r io.Reader) (string, error) {
+			return readTerminalKeyPausedErr(r, &paused)
+		}
+	}
+
+	go func() {
+		defer close(keyDone)
+		for {
+			if paused.Load() {
+				return
+			}
+			select {
+			case <-stopRead:
+				return
+			default:
+			}
+			k, err := keyFn(in)
+			if paused.Load() || errors.Is(err, errInputPaused) {
+				return
+			}
+			select {
+			case keyCh <- inlinePromptKeyEvent{key: k, err: err}:
+			case <-stopRead:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	stop := func() {
+		paused.Store(true)
+		close(stopRead)
+		if customReader == nil {
+			<-keyDone
+		}
+	}
+	return keyCh, stop
 }

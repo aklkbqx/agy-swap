@@ -490,6 +490,10 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 				}
 			},
 		})
+		ensureCookedTerminal(a.In, a.Err)
+		if a.Out != nil && a.Out != a.Err {
+			ensureCookedTerminal(nil, a.Out)
+		}
 		if bootLease != nil {
 			bootLease.Release()
 		}

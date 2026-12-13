@@ -35,18 +35,33 @@ type waitCardMeta struct {
 	Reason       string
 }
 
-func resolveRunTUIWidth(w io.Writer) int {
+func resolveRunTUISize(w io.Writer) (int, int) {
 	if f, ok := w.(*os.File); ok && writerTerminal(f) {
-		if cols, _, err := termGetSize(f); err == nil && cols > 0 {
-			return minInt(96, maxInt(44, cols-2))
+		if cols, rows, err := termGetSize(f); err == nil && cols > 0 {
+			return cols, rows
 		}
 	}
 	if writerTerminal(os.Stderr) {
-		if cols, _, err := termGetSize(os.Stderr); err == nil && cols > 0 {
-			return minInt(96, maxInt(44, cols-2))
+		if cols, rows, err := termGetSize(os.Stderr); err == nil && cols > 0 {
+			return cols, rows
 		}
 	}
-	return 80
+	return 0, 0
+}
+
+func resolveRunTUIWidthForCols(cols int) int {
+	if cols <= 0 {
+		return 80
+	}
+	if cols <= 2 {
+		return cols
+	}
+	return minInt(96, cols-2)
+}
+
+func resolveRunTUIWidth(w io.Writer) int {
+	cols, _ := resolveRunTUISize(w)
+	return resolveRunTUIWidthForCols(cols)
 }
 
 func runCardRailGlyph(p palette) string {
@@ -101,7 +116,7 @@ func renderRunCard(p palette, spec runCardSpec, ascii bool) []string {
 	if width <= 0 {
 		width = 80
 	}
-	width = maxInt(24, width)
+	width = maxInt(6, width)
 	innerW := maxInt(1, width-3)
 	accent := runToneColor(p, spec.Tone)
 	rail := runCardRailGlyph(p)

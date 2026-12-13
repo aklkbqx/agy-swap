@@ -7,10 +7,11 @@ import (
 	"io"
 	"os"
 
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
-const childTerminalResetSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?25h"
+const childTerminalResetSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h"
 
 type terminalSnapshot struct {
 	inFD   int
@@ -52,6 +53,40 @@ func (s *terminalSnapshot) Restore(resetChildModes bool) {
 
 func enableTUIRawOutput(io.Writer) {}
 
-func ensureCookedTerminal(io.Reader, io.Writer) {}
+func sanitizeUnixCookedTermios(t unix.Termios) unix.Termios {
+	t.Oflag |= unix.OPOST | unix.ONLCR
+	t.Iflag |= unix.ICRNL
+	t.Lflag |= unix.ICANON | unix.ECHO | unix.ISIG
+	return t
+}
+
+func ensureUnixFDNeedsCooked(fd int) {
+	if !term.IsTerminal(fd) {
+		return
+	}
+	cur, err := unix.IoctlGetTermios(fd, ioctlGetTermios)
+	if err != nil || cur == nil {
+		return
+	}
+	want := sanitizeUnixCookedTermios(*cur)
+	if want.Oflag != cur.Oflag || want.Iflag != cur.Iflag || want.Lflag != cur.Lflag {
+		_ = unix.IoctlSetTermios(fd, ioctlSetTermios, &want)
+	}
+}
+
+func ensureCookedTerminal(in io.Reader, out io.Writer) {
+	doneFD := -1
+	if inFile, ok := in.(*os.File); ok {
+		fd := int(inFile.Fd())
+		ensureUnixFDNeedsCooked(fd)
+		doneFD = fd
+	}
+	if outFile, ok := out.(*os.File); ok {
+		fd := int(outFile.Fd())
+		if fd != doneFD {
+			ensureUnixFDNeedsCooked(fd)
+		}
+	}
+}
 
 func resetPlatformInputState() {}

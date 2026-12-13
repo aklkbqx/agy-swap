@@ -325,6 +325,17 @@ func formatAutoSwapCircuitOpenWarning(state AutoSwapState, color bool) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func writeTerminalText(w io.Writer, text string) {
+	if w == nil || text == "" {
+		return
+	}
+	if writerTerminal(w) {
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = strings.ReplaceAll(text, "\n", "\r\n")
+	}
+	_, _ = io.WriteString(w, text)
+}
+
 func (u *autoSwapTransitionUI) Start(trigger, family string) {
 	if u == nil || u.w == nil {
 		return
@@ -336,7 +347,7 @@ func (u *autoSwapTransitionUI) Start(trigger, family string) {
 	u.waitActive = false
 	if u.reducedMotion {
 		u.ClearWait()
-		_, _ = io.WriteString(u.w, formatAutoSwapBanner(trigger, family, u.color))
+		writeTerminalText(u.w, formatAutoSwapBanner(trigger, family, u.color))
 		return
 	}
 	u.live.Render(renderAutoSwapStartCard(trigger, family, u.p, u.uiWidth(), u.lang, u.ascii))
@@ -364,7 +375,7 @@ func (u *autoSwapTransitionUI) UpdateWaitDetail(remaining, total time.Duration, 
 			return
 		}
 		u.lastWaitText = text
-		_, _ = io.WriteString(u.w, text)
+		writeTerminalText(u.w, text)
 		return
 	}
 	u.waitActive = true
@@ -391,7 +402,7 @@ func (u *autoSwapTransitionUI) Switched(mode, targetEmail, tierLabel string, pct
 		u.live.Commit(receipt)
 		return
 	}
-	_, _ = io.WriteString(u.w, receipt)
+	writeTerminalText(u.w, receipt)
 }
 
 func (u *autoSwapTransitionUI) ResumeFallback(targetEmail, reason string, brief handoffBriefResult) {
@@ -404,7 +415,7 @@ func (u *autoSwapTransitionUI) ResumeFallback(targetEmail, reason string, brief 
 		u.live.Commit(receipt)
 		return
 	}
-	_, _ = io.WriteString(u.w, receipt)
+	writeTerminalText(u.w, receipt)
 }
 
 func (u *autoSwapTransitionUI) Skipped(status, reason string) {
@@ -417,7 +428,7 @@ func (u *autoSwapTransitionUI) Skipped(status, reason string) {
 		u.live.Commit(card)
 		return
 	}
-	_, _ = io.WriteString(u.w, card)
+	writeTerminalText(u.w, card)
 }
 
 func (u *autoSwapTransitionUI) Notice(tone runCardTone, title, detail string) {
@@ -434,7 +445,7 @@ func (u *autoSwapTransitionUI) Notice(tone runCardTone, title, detail string) {
 		u.live.Commit(receipt)
 		return
 	}
-	_, _ = io.WriteString(u.w, receipt)
+	writeTerminalText(u.w, receipt)
 }
 
 func (a *Application) emitRuntimeNotice(s *runNowSession, tone runCardTone, title, detail string) {
@@ -452,7 +463,7 @@ func (a *Application) emitRuntimeNotice(s *runNowSession, tone runCardTone, titl
 	if strings.TrimSpace(detail) != "" {
 		details = []string{detail}
 	}
-	_, _ = fmt.Fprint(a.Err, renderRunReceipt(
+	writeTerminalText(a.Err, renderRunReceipt(
 		makePalette(a.color),
 		tone,
 		title,
