@@ -50,7 +50,7 @@ irm https://agy-swap.aklkbqx.com/install.ps1 | iex
 ```
 
 ```bash
-# 소스에서 설치 (Go 1.27.4+)
+# 소스에서 설치 (Go 1.27.5+)
 go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 ```
 

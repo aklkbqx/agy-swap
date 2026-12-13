@@ -6,7 +6,7 @@ Detailed build instructions, corporate network options, IDE switching internals,
 
 ### Build from source
 
-Requirements: Go 1.27.4 or later (with the default `GOTOOLCHAIN=auto`, an older `go` command downloads it first). macOS source builds require Xcode Command Line Tools and `CGO_ENABLED=1` for Keychain writes.
+Requirements: Go 1.27.5 or later (with the default `GOTOOLCHAIN=auto`, an older `go` command downloads it first). macOS source builds require Xcode Command Line Tools and `CGO_ENABLED=1` for Keychain writes.
 
 ```bash
 # Install directly from module source
