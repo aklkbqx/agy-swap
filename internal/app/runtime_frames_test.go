@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -89,12 +90,28 @@ func buildRuntimeFramesJSON(t *testing.T, application *Application, accounts *Ac
 }
 
 func TestSiteRuntimeFrames(t *testing.T) {
+	if os.Getenv("AGY_SWAP_RUNTIME_FRAMES_UTC") != "1" && os.Getenv("TZ") != "UTC" {
+		binary, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(binary, "-test.run=^TestSiteRuntimeFrames$", "-test.count=1")
+		for _, entry := range os.Environ() {
+			if key, _, _ := strings.Cut(entry, "="); key == "TZ" || key == "AGY_SWAP_RUNTIME_FRAMES_UTC" {
+				continue
+			}
+			cmd.Env = append(cmd.Env, entry)
+		}
+		cmd.Env = append(cmd.Env, "TZ=UTC", "AGY_SWAP_RUNTIME_FRAMES_UTC=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("runtime frames check in UTC failed: %v\n%s", err, output)
+		}
+		return
+	}
+
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("COLORTERM", "truecolor")
-	origLocal := time.Local
-	time.Local = time.UTC
-	t.Cleanup(func() { time.Local = origLocal })
 
 	siteDir := filepath.Join("..", "..", "site")
 	sitePresent := true
