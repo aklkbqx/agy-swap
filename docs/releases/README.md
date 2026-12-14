@@ -1,6 +1,6 @@
 # Release history
 
-All 91 observed Tool version tags are recorded: 90 published stable Releases and 1 tag-only versions. Latest stable: **v2.27.0**.
+All 95 observed Tool version tags are recorded: 93 published stable Releases and 2 tag-only versions. Latest stable: **v3.1.0**.
 
 The [JSON inventory](index.json) contains public Tool commits and actual asset metadata. Historical metadata is not retrospective installation/deployment verification. Missing Site tags mean no matching tag was observed, not that no deployment occurred.
 
@@ -8,6 +8,10 @@ Historical documentation covers all versions; security fixes support only latest
 
 | Version | GitHub record | Published UTC | Assets | Matching Site tag observed | Evidence |
 | --- | --- | --- | ---: | --- | --- |
+| v3.1.0 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.1.0) | 2026-12-13T14:26:54Z | 7 | Yes | [Delivery summary](v3.1.0.md) |
+| v3.0.2 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.0.2) | 2026-12-03T16:30:33Z | 7 | Yes | Recorded metadata |
+| v3.0.1 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.0.1) | 2026-12-03T14:38:17Z | 7 | Yes | Recorded metadata |
+| v3.0.0 | [Tag only](https://github.com/aklkbqx/agy-swap/tree/v3.0.0) | Unknown; not published | 0 | Yes | Recorded metadata |
 | v2.27.0 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v2.27.0) | 2026-11-28T09:22:53Z | 7 | Yes | [Delivery summary](v2.27.0.md) |
 | v2.26.0 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v2.26.0) | 2026-11-27T05:21:58Z | 7 | Yes | [Delivery summary](v2.26.0.md) |
 | v2.25.1 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v2.25.1) | 2026-11-26T17:05:20Z | 7 | Yes | Recorded metadata |
