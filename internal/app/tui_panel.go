@@ -56,6 +56,10 @@ func tuiResetText(limit poolLimit, now time.Time) string {
 // of: the limit that is tighter, or the one that is used up.
 func tuiLimitCaption(pool poolView) string {
 	window := map[string]string{"weekly": "weekly", "5h": "5-hour"}[pool.limitingWindow]
+	if window == "" {
+		// Unified plans report one "plan" limit instead of named windows.
+		window = "plan"
+	}
 	if pool.state == poolUsedUp {
 		return "% left · " + window + " limit used up"
 	}
@@ -133,6 +137,12 @@ func tuiPoolPanelScaled(p palette, pool poolView, now time.Time, width int, digi
 		blank(&lines, pad)
 	}
 	limit("5-hour", pool.fiveHour, pool.weekly)
+	if pool.other.present {
+		if pool.weekly.present || pool.fiveHour.present {
+			blank(&lines, pad)
+		}
+		limit("Plan", pool.other, pool.fiveHour)
+	}
 	switch {
 	case pool.state == poolUsedUp && pool.backIn > 0:
 		blank(&lines, pad)
@@ -178,6 +188,9 @@ func tuiPoolInlineLines(p palette, pool poolView, now time.Time, width int) []st
 		limit("5-hour", pool.fiveHour, pool.limitingWindow == "5h")
 	case pool.paused:
 		rowsRight = append(rowsRight, fmt.Sprintf("%-8s", "5-hour")+p.Gray+"paused"+p.Reset, strings.Repeat(" ", 8)+p.Gray+"until weekly resets"+p.Reset)
+	}
+	if pool.other.present {
+		limit("Plan", pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
 	}
 	for i := 0; i < 4; i++ {
 		left := strings.Repeat(" ", digitWidth)
@@ -267,6 +280,9 @@ func tuiPoolCompactLines(p palette, pool poolView, now time.Time, width int) []s
 			lines = append(lines, pad(p.secondary()+fmt.Sprintf("%-*s", labelWidth, "5-hour")+p.Reset+p.Gray+"paused"+p.Reset))
 			lines = append(lines, pad(strings.Repeat(" ", labelWidth)+p.Gray+"until weekly resets"+p.Reset))
 		}
+	}
+	if pool.other.present {
+		limit("Plan", pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
 	}
 	return lines
 }
@@ -416,6 +432,8 @@ func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, 
 	if isWeekly {
 		label = tuiT(lang, "win_wk")
 		winLabel = tuiT(lang, "win_wk_label")
+	} else if pool.limitingWindow == "" && !pool.fiveHour.present && !pool.weekly.present && pool.other.present {
+		label, winLabel = "plan", "plan"
 	}
 	if (isWeekly && pool.weeklyResetPassed) || (!isWeekly && pool.fiveHourResetPassed) {
 		note := firstFitting(maxInt(6, rightW-3), "reset · verify", "reset?")
@@ -430,7 +448,11 @@ func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, 
 	pct := fmt.Sprintf("%3d%%", int(math.Round(max(0, min(1, lim.fraction))*100)))
 	suffix := ""
 	if showSuffix {
-		suffix = bayRailSuffix(lang, lim, isWeekly, now)
+		if pool.limitingWindow == "" && !pool.fiveHour.present && !pool.weekly.present && pool.other.present {
+			suffix = " · plan"
+		} else {
+			suffix = bayRailSuffix(lang, lim, isWeekly, now)
+		}
 	}
 	line := muted + fitVisible(label, 3, p) + p.Reset + bar + " " + tone + pct + p.Reset + muted + suffix + p.Reset
 	info := ""
@@ -457,6 +479,9 @@ func bayRailLayout(lang string, pool poolView, rightW int, now time.Time) (railW
 	const minRail = 6
 	wkW := visibleWidth(bayRailSuffix(lang, pool.weekly, true, now))
 	fhW := visibleWidth(bayRailSuffix(lang, pool.fiveHour, false, now))
+	if !pool.weekly.present && !pool.fiveHour.present && pool.other.present {
+		fhW = visibleWidth(" · plan")
+	}
 	base := rightW - bayRailFixedW
 	if railW = base - maxInt(wkW, fhW); railW >= minRail {
 		return railW, true, true
@@ -519,6 +544,12 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 		rightRows[0] = r5h
 		if r5hInfo != "" {
 			rightRows[1] = "   " + r5hInfo
+		}
+	} else if pool.other.present {
+		ro, roInfo := formatHorizonBayRail(p, lang, pool, pool.other, false, show5h, railW, rightW, now)
+		rightRows[0] = ro
+		if roInfo != "" {
+			rightRows[1] = "   " + roInfo
 		}
 	}
 	var catalogNoteRow string

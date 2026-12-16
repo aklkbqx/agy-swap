@@ -105,6 +105,8 @@ func renderCompactBayPoolRows(p palette, lang string, pools []poolView, innerW, 
 			winTag := "wk"
 			if pool.limitingWindow == "5h" {
 				winTag = "5h"
+			} else if pool.limitingWindow == "" && !pool.weekly.present && !pool.fiveHour.present {
+				winTag = "pln"
 			}
 			shortName := compactPoolShortName(pool.id, winTag)
 			if poolLimitingResetPassed(pool) {
@@ -137,6 +139,9 @@ func renderCompactBayPoolRows(p palette, lang string, pools []poolView, innerW, 
 			case pool.paused:
 				rows = append(rows, renderCompactPoolPausedRow(p, lang, compactPoolShortName(pool.id, "5h"), innerW))
 			}
+		}
+		if len(rows) < maxRows && pool.other.present {
+			rows = append(rows, renderCompactPoolWindowRow(p, compactPoolShortName(pool.id, "pln"), pool.other, innerW, now))
 		}
 	}
 	return rows

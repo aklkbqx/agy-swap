@@ -64,6 +64,8 @@ type Paths struct {
 	OAuthCredentials     string
 	GoogleAccounts       string
 	JetskiToken          string
+	UnifiedOAuthToken    string
+	UnifiedSessionMarker string
 	BootGateLock         string
 	BootGateState        string
 	MCPOAuthTokens       string
@@ -106,6 +108,8 @@ func DefaultPaths() (Paths, error) {
 		OAuthCredentials:     filepath.Join(home, ".gemini", "oauth_creds.json"),
 		GoogleAccounts:       filepath.Join(home, ".gemini", "google_accounts.json"),
 		JetskiToken:          filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+		UnifiedOAuthToken:    filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+		UnifiedSessionMarker: filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"),
 		BootGateLock:         filepath.Join(config, ".boot-gate.lock"),
 		BootGateState:        filepath.Join(config, "boot-gate.json"),
 		MCPOAuthTokens:       filepath.Join(home, ".gemini", "antigravity-cli", "mcp_oauth_tokens.json"),

@@ -297,12 +297,62 @@ func (c *Credentials) Set(ctx context.Context, token string) bool {
 }
 func (c *Credentials) Delete(ctx context.Context) bool { return c.backend.Delete(ctx) }
 
+// unifiedSessionActive mirrors agy >= 1.5.31: the CLI only reads
+// antigravity-oauth-token-unified when the 0-byte
+// antigravity-oauth-token-unified-session marker exists (and file token storage
+// is forced). Without the marker agy keeps using the legacy token file.
+func (c *Credentials) unifiedSessionActive() bool {
+	if c == nil || strings.TrimSpace(c.paths.UnifiedSessionMarker) == "" {
+		return false
+	}
+	_, err := os.Stat(c.paths.UnifiedSessionMarker)
+	return err == nil
+}
+
+// unifiedTokenPath returns the agy >= 1.5.31 unified token file when that
+// session mode is active, or "" when the legacy files are authoritative.
+func (c *Credentials) unifiedTokenPath() string {
+	if c == nil || strings.TrimSpace(c.paths.UnifiedOAuthToken) == "" || !c.unifiedSessionActive() {
+		return ""
+	}
+	return c.paths.UnifiedOAuthToken
+}
+
+// unifiedPayload decorates the canonical token payload for the unified token
+// file, preserving the fields agy writes itself so switching accounts keeps the
+// file shape agy expects.
+func unifiedPayload(path string, decoded map[string]any, email string) map[string]any {
+	out := make(map[string]any, len(decoded)+2)
+	for k, v := range decoded {
+		out[k] = v
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		var prev map[string]any
+		if json.Unmarshal(raw, &prev) == nil {
+			for _, key := range []string{"unified", "id_token_email"} {
+				if v, ok := prev[key]; ok {
+					if _, exists := out[key]; !exists {
+						out[key] = v
+					}
+				}
+			}
+		}
+	}
+	if _, ok := out["unified"]; !ok {
+		out["unified"] = true
+	}
+	if email = strings.TrimSpace(email); email != "" {
+		out["id_token_email"] = email
+	}
+	return out
+}
+
 func (c *Credentials) oauthTokenPaths() []string {
 	if c == nil {
 		return nil
 	}
-	paths := make([]string, 0, 3)
-	for _, path := range []string{c.paths.OAuthToken, c.paths.IDEOAuthToken, c.paths.JetskiToken} {
+	paths := make([]string, 0, 4)
+	for _, path := range []string{c.paths.OAuthToken, c.paths.IDEOAuthToken, c.paths.JetskiToken, c.unifiedTokenPath()} {
 		if path != "" {
 			paths = append(paths, path)
 		}
@@ -500,8 +550,13 @@ func (c *Credentials) writeOAuthFiles(tokenData, email string) bool {
 	} else {
 		creds["expiry_date"] = 0
 	}
+	unifiedPath := c.unifiedTokenPath()
 	for _, tokenPath := range c.oauthTokenPaths() {
-		if err := atomicWriteJSON(tokenPath, decoded); err != nil {
+		var payload any = decoded
+		if unifiedPath != "" && tokenPath == unifiedPath {
+			payload = unifiedPayload(tokenPath, decoded, email)
+		}
+		if err := atomicWriteJSON(tokenPath, payload); err != nil {
 			_ = restoreFiles(snapshot)
 			return false
 		}

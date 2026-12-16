@@ -69,12 +69,13 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 	memo, ok := q.projects[email]
 	q.mu.Unlock()
 	if ok {
-		if age := now.Sub(memo.at); age >= 0 && age < ttl && memo.project != "" && memo.tier != nil && memo.tierSource != "" {
+		if age := now.Sub(memo.at); age >= 0 && age < ttl && (memo.project != "" || memo.unified) && memo.tier != nil && memo.tierSource != "" {
 			return memo, true
 		}
 	}
 	if cached := getMap(account["cloud_project_cache"]); cached != nil {
 		proj := strings.TrimSpace(getString(cached, "project_id"))
+		unified, _ := cached["unified"].(bool)
 		tier := getMap(cached["tier"])
 		tierSource := cleanText(getString(cached, "tier_source"))
 		tierPaid, hasPaid := cached["paid"].(bool)
@@ -85,8 +86,8 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 			tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current"
 		}
 		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil {
-			if age := now.Sub(cachedAt); age >= 0 && age < ttl && proj != "" && tier != nil && tierSource != "" {
-				m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, at: cachedAt}
+			if age := now.Sub(cachedAt); age >= 0 && age < ttl && (proj != "" || unified) && tier != nil && tierSource != "" {
+				m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, unified: unified, at: cachedAt}
 				q.mu.Lock()
 				if q.projects == nil {
 					q.projects = map[string]quotaProject{}
@@ -120,9 +121,10 @@ func (q *QuotaService) rememberProject(account Account, email string, memo quota
 	}
 	q.projects[email] = memo
 	q.mu.Unlock()
-	if account != nil && memo.project != "" && memo.tier != nil {
+	if account != nil && (memo.project != "" || memo.unified) && memo.tier != nil {
 		account["cloud_project_cache"] = map[string]any{
 			"project_id":  memo.project,
+			"unified":     memo.unified,
 			"tier":        deepCopyMap(memo.tier),
 			"tier_source": memo.tierSource,
 			"paid":        memo.tierPaid,
