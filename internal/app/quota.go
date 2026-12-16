@@ -65,7 +65,11 @@ type quotaProject struct {
 	tierSource string
 	tierPaid   bool
 	tierTrial  bool
-	at         time.Time
+	// unified marks an account on agy's unified plan (agy >= 1.5.31): Google
+	// returns no Code Assist project for it, and quotas come from the
+	// project-less retrieveUserQuotaSummary / fetchAvailableModels calls.
+	unified bool
+	at      time.Time
 }
 
 type quotaBackoffState struct {
@@ -166,7 +170,8 @@ func (q *QuotaService) ProbeForAdd(ctx context.Context, acc *Account) error {
 }
 
 func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard bool) (quotaProject, bool, error) {
-	if memo, ok := q.rememberedProject(account, email); ok {
+	unified := q.accountUsesUnifiedPlans(ctx, account)
+	if memo, ok := q.rememberedProject(account, email); ok && memo.unified == unified {
 		return memo, true, nil
 	}
 	info, loadErr := q.http.cloudPostFor(ctx, access, authMethod, "loadCodeAssist", map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}})
@@ -180,6 +185,12 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 		return quotaProject{}, false, ineligible
 	}
 	project := extractCloudProject(info["cloudaicompanionProject"])
+	if project == "" && unified {
+		// agy 1.5.31 unified plans sign in without provisioning a legacy Code
+		// Assist project; onboardUser cannot create one either. The tier is
+		// whatever loadCodeAssist offers instead.
+		return unifiedQuotaProject(info, q.clock()), false, nil
+	}
 	var onboardedTier map[string]any
 	if project == "" && allowOnboard {
 		var onboardErr error
@@ -357,6 +368,11 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		tierName += " · Trial"
 	}
 	groups, notes := quotaGroupsFromSummaryAt(summary, now)
+	if memo.unified {
+		// Unified plans return one bucket per model (only remainingFraction),
+		// not the code-assist per-pool windows; fold them into pool groups.
+		groups, notes = unifiedQuotaGroupsFromSummary(summary)
+	}
 	groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
 	groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
 	if q.diagnostics != nil && len(notes) > 0 {
