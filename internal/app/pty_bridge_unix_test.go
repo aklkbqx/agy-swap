@@ -234,3 +234,57 @@ func TestPTYBridgePreservesPgidProcessGroupDrain(t *testing.T) {
 		return err != nil
 	})
 }
+
+type blockingPTYWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingPTYWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return len(p), nil
+}
+
+func TestStdinRelayClearTargetDoesNotDeadlockOnBlockedTarget(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+	defer func() { _ = w.Close() }()
+
+	bw := &blockingPTYWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	input := newPTYInput(bw)
+	relay := startStdinRelay(int(r.Fd()), input)
+	defer func() {
+		select {
+		case <-bw.release:
+		default:
+			close(bw.release)
+		}
+		relay.close()
+	}()
+
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-bw.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for forwardUser to block in dst.Write")
+	}
+
+	cleared := make(chan struct{})
+	go func() {
+		relay.clearTarget(input)
+		close(cleared)
+	}()
+
+	select {
+	case <-cleared:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("relay.clearTarget deadlocked while forwardUser blocked in dst.Write")
+	}
+}

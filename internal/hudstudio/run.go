@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -21,6 +23,16 @@ func Run(opts Options) error {
 	}
 	if opts.Out == nil {
 		opts.Out = os.Stdout
+	}
+	if opts.InFD == 0 {
+		if f, ok := opts.In.(*os.File); ok {
+			opts.InFD = f.Fd()
+		}
+	}
+	if opts.OutFD == 0 {
+		if f, ok := opts.Out.(*os.File); ok {
+			opts.OutFD = f.Fd()
+		}
 	}
 
 	rawState, err := EnterRawMode(opts.InFD, opts.OutFD)
@@ -56,7 +68,11 @@ func Run(opts Options) error {
 	})
 	defer stopResize()
 
-	return runLoop(opts, cols, rows, resizeCh)
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	return runLoop(opts, cols, rows, resizeCh, sigCh)
 }
 
 func restoreScreen(out io.Writer, mouseEnabled bool) {
@@ -69,7 +85,7 @@ func restoreScreen(out io.Writer, mouseEnabled bool) {
 	_, _ = io.WriteString(out, exitAltScreen)
 }
 
-func runLoop(opts Options, initCols, initRows int, resizeCh <-chan struct{}) error {
+func runLoop(opts Options, initCols, initRows int, resizeCh <-chan struct{}, sigCh <-chan os.Signal) error {
 	m := NewModel(opts, initCols, initRows)
 	ir := StartInputReader(opts.In)
 	defer ir.Stop()
@@ -83,6 +99,9 @@ func runLoop(opts Options, initCols, initRows int, resizeCh <-chan struct{}) err
 
 	for {
 		select {
+		case <-sigCh:
+			return nil
+
 		case ev, ok := <-ir.Events():
 			if !ok {
 				return nil

@@ -694,7 +694,7 @@ func newDirectDoHHTTPClient(baseTLS *tls.Config) *http.Client {
 	if baseTLS != nil {
 		tr.TLSClientConfig = baseTLS.Clone()
 	}
-	return &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	return &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: disallowHTTPRedirects}
 }
 
 func resolveHostViaDoH(ctx context.Context, dohHTTP *http.Client, host string) ([]string, error) {
@@ -801,7 +801,7 @@ func (a *Application) tryGoToolchainFallback(ctx context.Context, latest, curren
 		// The running .exe cannot be replaced in place; skip the build.
 		return false
 	}
-	if os.Getenv("AGY_SWAP_GO_FALLBACK") != "1" && !isTLSVerifyError(dlErr) {
+	if os.Getenv("AGY_SWAP_GO_FALLBACK") != "1" {
 		return false
 	}
 	goBin, err := exec.LookPath("go")

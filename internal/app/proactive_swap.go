@@ -59,10 +59,21 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 	if _, stopped, _ := autoSwapGateCheck(cfg, accounts, state, activeEmail, need.Family, true, now); stopped {
 		return false
 	}
-	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, "", profileName, need, now)
 	checkModel := need.checksModel(accounts)
 	requireConfirmed := checkModel && cfg.ModelPolicy != "allow-fallback"
 	allowFallbackPrompt := checkModel && cfg.ModelPolicy == "allow-fallback"
+	if a.credentials != nil && activeEmail != "" {
+		diskToken := a.credentials.Current(context.Background())
+		diskActive := localActiveEmail(accounts, diskToken)
+		storedActive := a.credentials.StoredActiveEmail()
+		if diskActive != "" && !strings.EqualFold(diskActive, activeEmail) && !isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, storedActive, now) {
+			if a.isAdoptableAccountForSessionWithOptions(context.Background(), settings, accounts, &state, diskActive, activeEmail, profileName, need, false, adoptFloorLowWater, false, now) ||
+				(allowFallbackPrompt && a.isAdoptableAccountForSessionWithOptions(context.Background(), settings, accounts, &state, diskActive, activeEmail, profileName, need, true, adoptFloorLowWater, false, now)) {
+				return true
+			}
+		}
+	}
+	pool := a.collectAutoSwapCandidates(cfg, accounts, settings, activeEmail, "", profileName, need, now)
 	staleWindow := candidateStaleWindow(settings)
 	for _, cand := range pool.candidates {
 		acc := accounts.ByEmail[cand.email]
@@ -138,10 +149,21 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 	if _, stopped, _ := autoSwapGateCheck(cfg, accounts, state, activeEmail, need.Family, true, now); stopped {
 		return false
 	}
-	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, "", profileName, need, now)
 	checkModel := need.checksModel(accounts)
 	requireConfirmed := checkModel && cfg.ModelPolicy != "allow-fallback"
 	allowFallbackPrompt := checkModel && cfg.ModelPolicy == "allow-fallback"
+	if a.credentials != nil && activeEmail != "" {
+		diskToken := a.credentials.Current(ctx)
+		diskActive := localActiveEmail(accounts, diskToken)
+		storedActive := a.credentials.StoredActiveEmail()
+		if diskActive != "" && !strings.EqualFold(diskActive, activeEmail) && !isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, storedActive, now) {
+			if a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, activeEmail, profileName, need, false, adoptFloorLowWater, true, now) ||
+				(allowFallbackPrompt && a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, activeEmail, profileName, need, true, adoptFloorLowWater, true, now)) {
+				return true
+			}
+		}
+	}
+	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, "", profileName, need, now)
 	if len(pool.candidates) == 0 && (!allowFallbackPrompt || len(pool.fallbacks) == 0) {
 		return false
 	}

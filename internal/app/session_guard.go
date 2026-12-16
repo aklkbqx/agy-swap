@@ -349,6 +349,9 @@ func (a *Application) reconcileActiveSessionLoaded(ctx context.Context) *Account
 					prevRef := getString(ownerAcc, "secret_ref")
 					prevTokenStatus := getString(ownerAcc, "token_status")
 					oldRef, stored := a.saveAccountSecret(ctx, ownerAcc, diskToken)
+					if a.vault != nil && !stored {
+						continue
+					}
 					clearAccountReauthRequiredOnAccount(ownerAcc)
 					accounts.Set(ownerEmail, ownerAcc)
 					if saveErr := a.store.Save(accounts); saveErr != nil {

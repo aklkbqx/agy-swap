@@ -1020,3 +1020,29 @@ func TestReactiveGuardAdoptionRespectsTierPolicyAndProfile(t *testing.T) {
 		}
 	})
 }
+
+func TestReactiveGuardCacheConcurrentAccess(t *testing.T) {
+	cache := newReactiveGuardCache()
+	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				key := reactiveGuardKey{
+					class:  agyErrClassQuota,
+					family: fmt.Sprintf("fam-%d", (id+i)%4),
+					model:  fmt.Sprintf("model-%d", i%3),
+				}
+				ts := now.Add(time.Duration(i) * 100 * time.Millisecond)
+				cache.block(key, ts)
+				_ = cache.isBlocked(key, ts.Add(time.Duration(i%20)*time.Second))
+				if i%5 == 0 {
+					cache.clear(key)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

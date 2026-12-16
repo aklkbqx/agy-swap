@@ -26,10 +26,16 @@ var (
 	reUsageAssigns    = regexp.MustCompile(`(?i)active\s+assignments\s*:\s*([0-9]+)`)
 	reSessionLineHead = regexp.MustCompile(`^\[([^\]]+)\]\s+(\S+)\s*$`)
 	reBearerToken     = regexp.MustCompile(`(?i)\b(bearer\s+)\S+`)
+	reBasicAuth       = regexp.MustCompile(`(?i)\b(basic\s+)[A-Za-z0-9+/=]{8,}`)
 	reInlineJWT       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]{2,})?\b`)
 	reGoogleOAuth     = regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]+\b`)
 	reGoogleRefresh   = regexp.MustCompile(`1//[A-Za-z0-9._-]+`)
+	reGoogleAPIKey    = regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`)
+	reOAuthClientSec  = regexp.MustCompile(`\bGOCSPX-[0-9A-Za-z_-]{10,}\b`)
 	reProxyCreds      = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*)://[^\s/@]+@`)
+	reCookieHeader    = regexp.MustCompile(`(?i)\b((?:set-)?cookie\s*:\s*|x-colab-runtime-proxy-token\s*[:=]\s*)[^\r\n]+`)
+	reGoogleCookieVal = regexp.MustCompile(`(?i)\b((?:__Secure-[13]PSID(?:TS|CC)?|SAPISID|APISID|HSID|SSID|SID)=)[^;\s"']+`)
+	reQuerySecret     = regexp.MustCompile(`(?i)([?&](?:access_token|key|token|authuser_secret)=)[^&\s"']+`)
 )
 
 // RunColabCommand executes a single read-only Colab CLI subcommand (`whoami`, `sessions`, or `usage`) with proxy sanitization and optional fallback retry.
@@ -213,7 +219,8 @@ func ProbeLive(ctx context.Context, snap Snapshot, cfg Config, runner CommandRun
 			}
 			entry := cache.Slots[slot.Slot]
 			sameEmail := res.hasEmail && entry.Email != "" && strings.EqualFold(entry.Email, slot.Email)
-			rotated := entry.Fingerprint != "" && entry.Fingerprint != fp && !sameEmail
+			emailChanged := res.hasEmail && entry.Email != "" && !strings.EqualFold(entry.Email, slot.Email)
+			rotated := emailChanged || (entry.Fingerprint != "" && entry.Fingerprint != fp && !sameEmail)
 			if rotated {
 				entry = cachedSlotMeta{}
 			}
@@ -351,7 +358,9 @@ func ParseSessionsOutput(output string) ([]GPURental, bool) {
 			case "status":
 				if strings.HasPrefix(strings.ToUpper(val), "BUSY") {
 					rental.Running = val
-				} else if !strings.EqualFold(val, "IDLE") {
+				} else if strings.EqualFold(val, "IDLE") {
+					rental.Load.Status = "idle"
+				} else {
 					rental.Running = val
 				}
 			}
@@ -516,9 +525,15 @@ func formatProbeErr(subcommand string, stdout string, stderr string, exitCode in
 
 func scrubInlineSecrets(s string) string {
 	cleaned := reBearerToken.ReplaceAllString(s, `${1}[REDACTED]`)
+	cleaned = reBasicAuth.ReplaceAllString(cleaned, `${1}[REDACTED]`)
 	cleaned = reInlineJWT.ReplaceAllString(cleaned, "[REDACTED_JWT]")
 	cleaned = reGoogleOAuth.ReplaceAllString(cleaned, "[REDACTED_TOKEN]")
 	cleaned = reGoogleRefresh.ReplaceAllString(cleaned, "[REDACTED_TOKEN]")
+	cleaned = reGoogleAPIKey.ReplaceAllString(cleaned, "[REDACTED_KEY]")
+	cleaned = reOAuthClientSec.ReplaceAllString(cleaned, "[REDACTED_SECRET]")
+	cleaned = reCookieHeader.ReplaceAllString(cleaned, `${1}[REDACTED]`)
+	cleaned = reGoogleCookieVal.ReplaceAllString(cleaned, `${1}[REDACTED]`)
+	cleaned = reQuerySecret.ReplaceAllString(cleaned, `${1}[REDACTED]`)
 	cleaned = reProxyCreds.ReplaceAllString(cleaned, "${1}://[REDACTED]@")
 	return cleaned
 }
@@ -586,6 +601,8 @@ func mergeLiveSessions(slot *SlotInfo, cloudRentals []GPURental, resolved Config
 			}
 			if c.Running != "" {
 				localMatch.Running = c.Running
+			} else if strings.EqualFold(c.Load.Status, "idle") {
+				localMatch.Running = ""
 			}
 			if localMatch.EndpointID == "" {
 				localMatch.EndpointID = c.EndpointID
@@ -638,7 +655,54 @@ func mergeLiveSessions(slot *SlotInfo, cloudRentals []GPURental, resolved Config
 		}
 	}
 
-	merged = append(merged, ledgerOnly...)
+	for _, lo := range ledgerOnly {
+		matchedIdx := -1
+		for mi := range merged {
+			m := merged[mi]
+			if (lo.EndpointID != "" && m.EndpointID == lo.EndpointID) ||
+				(lo.SessionName != "" && lo.SessionName != "?" && m.SessionName == lo.SessionName) {
+				matchedIdx = mi
+				break
+			}
+		}
+		if matchedIdx < 0 {
+			merged = append(merged, lo)
+			continue
+		}
+		m := &merged[matchedIdx]
+		if m.SessionName == "" || m.SessionName == "?" {
+			m.SessionName = lo.SessionName
+		}
+		if m.Project == "" {
+			m.Project = lo.Project
+		}
+		if m.Purpose == "" {
+			m.Purpose = lo.Purpose
+		}
+		if m.OwnerAgent == "" {
+			m.OwnerAgent = lo.OwnerAgent
+		}
+		if m.OwnerConversationID == "" {
+			m.OwnerConversationID = lo.OwnerConversationID
+		}
+		if m.CreatedAtUTC == "" {
+			m.CreatedAtUTC = lo.CreatedAtUTC
+		}
+		if m.LedgerStatus == "" {
+			m.LedgerStatus = lo.LedgerStatus
+		}
+		if m.SharingPolicy == "" {
+			m.SharingPolicy = lo.SharingPolicy
+		}
+		if m.KeepaliveLog == "" {
+			m.KeepaliveLog = lo.KeepaliveLog
+		}
+		if m.Source == "cloud" {
+			m.Source = "both"
+			m.IsForeign = false
+		}
+		m.Load = CollectGPULoad(*m, resolved.HistoryDir, now, resolved.StaleAfter)
+	}
 	return merged, alerts
 }
 

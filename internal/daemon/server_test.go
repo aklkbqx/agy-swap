@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -450,5 +451,232 @@ func TestWSHubRejectsServeAfterClose(t *testing.T) {
 	}
 	if hub.ClientCount() != 0 {
 		t.Fatalf("expected 0 clients after Close, got %d", hub.ClientCount())
+	}
+}
+
+type blockingSnapshotProvider struct {
+	id      string
+	entered chan struct{}
+	once    sync.Once
+	ctxDone chan struct{}
+}
+
+func (p *blockingSnapshotProvider) ID() string { return p.id }
+func (p *blockingSnapshotProvider) Snapshot(ctx context.Context) (providers.ProviderSnapshot, error) {
+	p.once.Do(func() { close(p.entered) })
+	<-ctx.Done()
+	select {
+	case <-p.ctxDone:
+	default:
+		close(p.ctxDone)
+	}
+	return providers.ProviderSnapshot{ID: p.id, Available: true}, ctx.Err()
+}
+func (p *blockingSnapshotProvider) Refresh(ctx context.Context) (providers.ProviderSnapshot, error) {
+	return p.Snapshot(ctx)
+}
+func (p *blockingSnapshotProvider) Swap(context.Context, providers.SwapRequest) (providers.SwapResult, error) {
+	return providers.SwapResult{Provider: p.id}, nil
+}
+func (p *blockingSnapshotProvider) BuildIsolatedLaunch(string, []string) ([]string, map[string]string, error) {
+	return nil, nil, nil
+}
+func (p *blockingSnapshotProvider) Doctor(context.Context) []providers.DoctorCheck { return nil }
+
+func TestCollectSnapshotRespectsServerLifecycleOnShutdown(t *testing.T) {
+	bp := &blockingSnapshotProvider{
+		id:      "agy",
+		entered: make(chan struct{}),
+		ctxDone: make(chan struct{}),
+	}
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".gemini", "agy-swap")
+	srv, err := NewServer(ServerConfig{
+		Host:         "127.0.0.1",
+		Port:         0,
+		HomeDir:      home,
+		ConfigDir:    cfgDir,
+		PollInterval: time.Hour,
+		Registry:     providers.NewRegistry(bp),
+		HC:           &mockHC{},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	reqCtx, reqCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer reqCancel()
+	go func() { _, _ = srv.collectSnapshotWithTerms(reqCtx) }()
+
+	select {
+	case <-bp.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking provider never entered Snapshot")
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	select {
+	case <-bp.ctxDone:
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown did not cancel in-flight collectSnapshotWithTerms context (WithoutCancel leak)")
+	}
+}
+
+func TestServerSingleInstanceLockAndPIDCheckedCleanup(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".gemini", "agy-swap")
+	reg := providers.NewRegistry(&mockProvider{id: "agy", snap: providers.ProviderSnapshot{ID: "agy", Available: true}})
+
+	s1, err := NewServer(ServerConfig{Host: "127.0.0.1", Port: 0, HomeDir: home, ConfigDir: cfgDir, PollInterval: time.Hour, Registry: reg, HC: &mockHC{}})
+	if err != nil {
+		t.Fatalf("NewServer 1: %v", err)
+	}
+	info1, err := s1.Start(context.Background())
+	if err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	defer func() { _ = s1.Shutdown(context.Background()) }()
+
+	s2, err := NewServer(ServerConfig{Host: "127.0.0.1", Port: 0, HomeDir: home, ConfigDir: cfgDir, PollInterval: time.Hour, Registry: reg, HC: &mockHC{}})
+	if err != nil {
+		t.Fatalf("NewServer 2: %v", err)
+	}
+	if _, err := s2.Start(context.Background()); err == nil {
+		_ = s2.Shutdown(context.Background())
+		t.Fatal("expected second daemon Start on same ConfigDir to fail single-instance lock")
+	}
+
+	// Simulate swapd.json belonging to another PID; cleanupDiscoveryFiles must not unlink it.
+	foreign, _ := json.Marshal(DiscoveryInfo{Version: DiscoveryVersion, PID: os.Getpid() + 99999, Host: "127.0.0.1", Port: info1.Port, TokenFile: info1.TokenFile})
+	if err := os.WriteFile(s1.discPath, foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s1.cleanupDiscoveryFiles()
+	if _, err := os.Stat(s1.discPath); err != nil {
+		t.Fatalf("cleanupDiscoveryFiles deleted another PID's swapd.json: %v", err)
+	}
+}
+
+func TestHandleHandoffHonorsForceFlag(t *testing.T) {
+	agy := &mockProvider{id: "agy", snap: providers.ProviderSnapshot{
+		ID: "agy", Available: true, ActiveAccount: "a@example.test",
+		Accounts: []providers.AccountSnapshot{{Provider: "agy", ID: "b@example.test", Eligible: true}},
+	}}
+	hc := &mockHC{avail: true, terms: []HCTerminal{{Address: "t-1", Labels: map[string]string{"agent.kind": "agy"}}}}
+	srv, _, _ := startTestServer(t, hc, agy, &mockProvider{id: "claude", snap: providers.ProviderSnapshot{ID: "claude"}})
+	srv.Governor().TripProvider("agy", "test open")
+
+	raw, _ := json.Marshal(HandoffRequest{TargetProvider: "agy", TargetAccount: "b@example.test", Force: true, DryRun: true})
+	req := httptest.NewRequest(http.MethodPost, "/v1/handoff", bytes.NewReader(raw))
+	req.Header.Set("X-Swap-Token", srv.Token())
+	rec := httptest.NewRecorder()
+	srv.routes().ServeHTTP(rec, req)
+	if rec.Code == http.StatusConflict {
+		t.Fatalf("POST /v1/handoff with force=true blocked by provider breaker (409): %s", rec.Body.String())
+	}
+}
+
+func TestGenerateLaunchAgentPlistEscapesXML(t *testing.T) {
+	plist := GenerateLaunchAgentPlist("/opt/a&b/<bin>", "/Users/x<y>&z", 37919)
+	if strings.Contains(plist, "<bin>") || strings.Contains(plist, "x<y>&z") {
+		t.Fatalf("plist contains unescaped XML characters:\n%s", plist)
+	}
+	if !strings.Contains(plist, "/opt/a&amp;b/&lt;bin&gt;") || !strings.Contains(plist, "/Users/x&lt;y&gt;&amp;z") {
+		t.Fatalf("expected XML-escaped paths in plist:\n%s", plist)
+	}
+}
+
+func TestWSHubBoundsPendingAndMonotonicSeq(t *testing.T) {
+	hub := NewWSHub("tok", 80*time.Millisecond)
+	defer hub.Close()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.ServeWS(w, r, nil)
+	}))
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	// Fill pending unauthenticated handshake slots (>8 should be rejected with 503 before upgrade).
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var conns []*websocket.Conn
+	for i := 0; i < maxWSPendingAuth; i++ {
+		c, resp, err := websocket.Dial(ctx, wsURL, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			t.Fatalf("pending slot %d failed: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			_ = c.CloseNow()
+		}
+	}()
+	_, respOver, errOver := websocket.Dial(ctx, wsURL, nil)
+	if respOver != nil && respOver.Body != nil {
+		_ = respOver.Body.Close()
+	}
+	if errOver == nil || respOver == nil || respOver.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when pending WS auth slots saturated, got resp=%v err=%v", respOver, errOver)
+	}
+
+	// Verify monotonic Seq when delta is queued before immediate alert.
+	authed, respA, errA := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Swap-Token": {"tok"}},
+	})
+	if respA != nil && respA.Body != nil {
+		_ = respA.Body.Close()
+	}
+	if errA != nil {
+		t.Fatalf("authed dial: %v", errA)
+	}
+	defer func() { _ = authed.CloseNow() }()
+
+	hub.Publish(Event{Type: "delta", Data: map[string]int{"v": 1}})
+	hub.Publish(Event{Type: "alert", Data: map[string]string{"msg": "urgent"}})
+
+	var seqs []uint64
+	for i := 0; i < 2; i++ {
+		_, raw, err := authed.Read(ctx)
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		seqs = append(seqs, ev.Seq)
+	}
+	if !(seqs[0] < seqs[1]) {
+		t.Fatalf("WS broadcast Seq out of order across coalesced delta + immediate alert: %v", seqs)
+	}
+}
+
+func TestGovernorSyncProviderBreakerPreservesExplicitTripHost(t *testing.T) {
+	gov := NewGovernor(t.TempDir())
+	gov.TripHost("agy: explicit manual trip")
+	gov.SyncProviderBreaker("agy", false, "")
+	if st := gov.State(); !st.HostOpen {
+		t.Fatalf("SyncProviderBreaker(agy, false) cleared explicit TripHost: %+v", st)
+	}
+
+	// Also when two providers both have ToS/VERIFY open, clearing one keeps HostOpen.
+	gov2 := NewGovernor(t.TempDir())
+	gov2.SyncProviderBreaker("agy", true, "tos violation")
+	gov2.SyncProviderBreaker("claude", true, "suspended")
+	gov2.SyncProviderBreaker("agy", false, "")
+	if st := gov2.State(); !st.HostOpen {
+		t.Fatalf("clearing one provider cleared HostOpen while second provider was still suspended: %+v", st)
 	}
 }

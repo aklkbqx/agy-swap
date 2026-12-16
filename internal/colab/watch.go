@@ -407,6 +407,9 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 				return nil
 			}
 			if curr.LiveProbed {
+				if lastLiveSnap != nil && snapshotHasProbeErrors(curr) {
+					curr = overlayLastLiveSnapshot(curr, *lastLiveSnap)
+				}
 				snapCopy := curr
 				lastLiveSnap = &snapCopy
 			} else if opts.Live && lastLiveSnap != nil {
@@ -456,6 +459,15 @@ func RunWatch(ctx context.Context, opts WatchOptions) error {
 	}
 }
 
+func snapshotHasProbeErrors(s Snapshot) bool {
+	for _, slot := range s.Slots {
+		if slot.AuthStatus == "ready" && slot.ProbeError != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func overlayLastLiveSnapshot(passive Snapshot, lastLive Snapshot) Snapshot {
 	liveBySlot := make(map[string]SlotInfo, len(lastLive.Slots))
 	for _, s := range lastLive.Slots {
@@ -478,7 +490,21 @@ func overlayLastLiveSnapshot(passive Snapshot, lastLive Snapshot) Snapshot {
 		if !ok || slot.AuthStatus != "ready" {
 			continue
 		}
-		if slot.Email == "" && liveSlot.Email != "" {
+		hasErrFor := func(kind string) bool {
+			if !passive.LiveProbed {
+				return true
+			}
+			if slot.ProbeError == "" {
+				return false
+			}
+			if strings.Contains(slot.ProbeError, kind+":") {
+				return true
+			}
+			return !strings.Contains(slot.ProbeError, "whoami:") &&
+				!strings.Contains(slot.ProbeError, "usage:") &&
+				!strings.Contains(slot.ProbeError, "sessions:")
+		}
+		if hasErrFor("whoami") && slot.Email == "" && liveSlot.Email != "" {
 			slot.Email = liveSlot.Email
 			slot.EmailSource = liveSlot.EmailSource
 			if slot.Account == nil && liveSlot.Account != nil {
@@ -486,11 +512,14 @@ func overlayLastLiveSnapshot(passive Snapshot, lastLive Snapshot) Snapshot {
 				slot.Account = &accCopy
 			}
 		}
-		if slot.Usage.BalanceUnits == nil && liveSlot.Usage.BalanceUnits != nil {
+		if hasErrFor("usage") && slot.Usage.BalanceUnits == nil && liveSlot.Usage.BalanceUnits != nil {
 			slot.Usage = liveSlot.Usage
 		}
-		if slot.ProbeError == "" && liveSlot.ProbeError != "" {
+		if !passive.LiveProbed && slot.ProbeError == "" && liveSlot.ProbeError != "" {
 			slot.ProbeError = liveSlot.ProbeError
+		}
+		if !hasErrFor("sessions") {
+			continue
 		}
 
 		gpus := make([]GPURental, len(slot.GPUs))
@@ -559,6 +588,7 @@ func overlayLastLiveSnapshot(passive Snapshot, lastLive Snapshot) Snapshot {
 		}
 	}
 	out.Alerts = alerts
+	rebindAccountsOnSnapshot(&out)
 	out.Summary = out.ComputeSummary()
 	return out
 }

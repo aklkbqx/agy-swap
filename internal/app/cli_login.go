@@ -609,6 +609,10 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 		if !vaultWritten {
 			oldRef, savedVault = a.saveAccountSecret(ctx, account, token)
 			if !savedVault {
+				if a.vault != nil {
+					fmt.Fprintln(a.Err, a.p.Red+"Error: failed to store account credential in vault."+a.p.Reset)
+					return 1, "", ""
+				}
 				fmt.Fprintln(a.Err, "Vault unavailable; token stored in the private accounts file.")
 			}
 			secretFields = captureSecretFields(account)

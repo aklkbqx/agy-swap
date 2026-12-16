@@ -245,7 +245,12 @@ func mergeQuotaCacheEntry(existing QuotaCacheEntry, email string, upd QuotaCache
 		entry.CloudProjectCache = mergeCloudProjectCache(entry.CloudProjectCache, upd.CloudProjectCache)
 	}
 	if upd.GeminiAbsentInModels != nil {
-		entry.GeminiAbsentInModels = mergeTimestampMonotonic(entry.GeminiAbsentInModels, strings.TrimSpace(*upd.GeminiAbsentInModels))
+		trimmed := strings.TrimSpace(*upd.GeminiAbsentInModels)
+		if trimmed == "" {
+			entry.GeminiAbsentInModels = ""
+		} else {
+			entry.GeminiAbsentInModels = mergeTimestampMonotonic(entry.GeminiAbsentInModels, trimmed)
+		}
 	}
 	if upd.GeminiFromModels != nil {
 		entry.GeminiFromModels = *upd.GeminiFromModels
@@ -351,9 +356,13 @@ func (s *Store) hydrateQuotaCache(accounts *Accounts) bool {
 		return false
 	}
 	clearedLogLimits := false
-	hydrated := make(map[string]string, accounts.Len())
+	hydrated := make(map[string]hydratedHotFields, accounts.Len())
 	for _, email := range accounts.Order {
-		entry, ok := cache.Accounts[email]
+		norm := normalizeEmail(email)
+		entry, ok := cache.Accounts[norm]
+		if !ok {
+			entry, ok = cache.Accounts[email]
+		}
 		if !ok {
 			continue
 		}
@@ -361,33 +370,40 @@ func (s *Store) hydrateQuotaCache(accounts *Accounts) bool {
 		if acc == nil {
 			continue
 		}
+		var h hydratedHotFields
 		if entry.QuotaSnapshot != nil {
 			if merged := mergeQuotaSnapshot(getMap(acc["quota_snapshot"]), entry.QuotaSnapshot, email); merged != nil {
 				acc["quota_snapshot"] = merged
-				hydrated[email] = getString(merged, "observed_at")
+				h.obs = getString(merged, "observed_at")
 				if reconcileSnapshotLogLimits(acc) {
 					clearedLogLimits = true
 				}
 			}
 		}
 		if entry.CloudProjectCache != nil {
+			h.hasProjectCache = true
+			h.projectCacheAt = getString(entry.CloudProjectCache, "cached_at")
 			if merged := mergeCloudProjectCache(getMap(acc["cloud_project_cache"]), entry.CloudProjectCache); merged != nil {
 				acc["cloud_project_cache"] = merged
 			}
 		}
 		if entry.GeminiAbsentInModels != "" {
+			h.geminiAbsent = entry.GeminiAbsentInModels
 			acc["gemini_absent_in_models"] = mergeTimestampMonotonic(getString(acc, "gemini_absent_in_models"), entry.GeminiAbsentInModels)
 		}
 		if entry.GeminiFromModels {
+			h.geminiFromModels = true
 			acc["gemini_from_models"] = true
 		}
 		if entry.BackoffUntil != "" {
+			h.backoffUntil = entry.BackoffUntil
 			acc["backoff_until"] = mergeTimestampMonotonic(getString(acc, "backoff_until"), entry.BackoffUntil)
 		}
+		if norm != "" {
+			hydrated[norm] = h
+		}
 	}
-	s.cacheMu.Lock()
-	s.hydratedObs = hydrated
-	s.cacheMu.Unlock()
+	accounts.hydratedHot = hydrated
 	return clearedLogLimits
 }
 
@@ -406,10 +422,17 @@ func pruneOrphanQuotaCacheEntries(cache *QuotaCache, keep map[string]struct{}) [
 // and prunes entries for removed accounts so deleted accounts never resurrect stale
 // snapshots or backoffs if re-added later.
 func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
-	updates := extractQuotaCacheUpdates(accounts)
+	rawUpdates := extractQuotaCacheUpdates(accounts)
+	updatesByNorm := make(map[string]QuotaCacheUpdate, len(rawUpdates))
+	for rawEmail, upd := range rawUpdates {
+		if norm := normalizeEmail(rawEmail); norm != "" {
+			updatesByNorm[norm] = upd
+		}
+	}
+	hasHydratedHot := accounts != nil && len(accounts.hydratedHot) > 0
 	cachePath := s.QuotaCachePath()
 	lockPath := s.quotaCacheLockPath()
-	if len(updates) == 0 {
+	if len(updatesByNorm) == 0 && !hasHydratedHot {
 		if cachePath == "" {
 			return nil
 		}
@@ -421,17 +444,13 @@ func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
 		return errors.New("quota cache path is unavailable")
 	}
 	keep := make(map[string]struct{}, accounts.Len())
+	accByNorm := make(map[string]Account, accounts.Len())
 	for _, rawEmail := range accounts.Order {
 		if email := normalizeEmail(rawEmail); email != "" {
 			keep[email] = struct{}{}
+			accByNorm[email] = accounts.ByEmail[rawEmail]
 		}
 	}
-	s.cacheMu.Lock()
-	loadedObs := make(map[string]string, len(s.hydratedObs))
-	for k, v := range s.hydratedObs {
-		loadedObs[k] = v
-	}
-	s.cacheMu.Unlock()
 
 	lock, err := acquireFileLock(lockPath)
 	if err != nil {
@@ -441,23 +460,61 @@ func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
 
 	cache := readQuotaCacheUnlocked(cachePath)
 	pruned := pruneOrphanQuotaCacheEntries(cache, keep)
-	if len(updates) == 0 && len(pruned) == 0 {
+	resolved := make(map[string]QuotaCacheUpdate, len(updatesByNorm))
+	for email, acc := range accByNorm {
+		upd := updatesByNorm[email]
+		_, hasUpd := updatesByNorm[email]
+		existing := cache.Accounts[email]
+		if h, hadH := accounts.hydratedHot[email]; hadH && acc != nil {
+			if getMap(acc["cloud_project_cache"]) == nil && h.hasProjectCache &&
+				existing.CloudProjectCache != nil && getString(existing.CloudProjectCache, "cached_at") == h.projectCacheAt {
+				upd.ClearProjectCache = true
+				hasUpd = true
+			}
+			if strings.TrimSpace(getString(acc, "gemini_absent_in_models")) == "" && h.geminiAbsent != "" &&
+				existing.GeminiAbsentInModels == h.geminiAbsent {
+				empty := ""
+				upd.GeminiAbsentInModels = &empty
+				hasUpd = true
+			}
+			if _, present := acc["gemini_from_models"]; !present && h.geminiFromModels && existing.GeminiFromModels {
+				f := false
+				upd.GeminiFromModels = &f
+				hasUpd = true
+			}
+			if strings.TrimSpace(getString(acc, "backoff_until")) == "" && h.backoffUntil != "" &&
+				existing.BackoffUntil == h.backoffUntil {
+				zero := time.Time{}
+				upd.BackoffUntil = &zero
+				hasUpd = true
+			}
+		}
+		if hasUpd {
+			resolved[email] = upd
+		}
+	}
+	if len(resolved) == 0 && len(pruned) == 0 {
 		return nil
 	}
 	now := time.Now().UTC()
-	nextObs := make(map[string]string, len(updates))
-	for rawEmail, upd := range updates {
-		email := normalizeEmail(rawEmail)
-		if email == "" {
-			continue
+	nextHydrated := make(map[string]hydratedHotFields, len(accByNorm))
+	if accounts.hydratedHot != nil {
+		for k, v := range accounts.hydratedHot {
+			if _, alive := keep[k]; alive {
+				nextHydrated[k] = v
+			}
 		}
+	}
+	for email, upd := range resolved {
 		existing := cache.Accounts[email]
 		if upd.HasSnapshot && upd.Snapshot != nil {
 			if normIn, normErr := normalizeQuotaSnapshot(upd.Snapshot, email); normErr == nil {
 				inObs := getString(normIn, "observed_at")
 				diskObs := getString(existing.QuotaSnapshot, "observed_at")
-				prevObs := loadedObs[email]
-				if prevObs != "" && diskObs == prevObs && inObs != prevObs {
+				prevObs := nextHydrated[email].obs
+				inTs, inErr := parseUTC(inObs)
+				exTs, exErr := parseUTC(diskObs)
+				if prevObs != "" && diskObs == prevObs && inObs != prevObs && inErr == nil && exErr == nil && inTs.Before(exTs) {
 					existing.QuotaSnapshot = deepCopyMap(normIn)
 					upd.HasSnapshot = false
 				}
@@ -465,8 +522,13 @@ func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
 		}
 		merged := mergeQuotaCacheEntry(existing, email, upd, now)
 		cache.Accounts[email] = merged
-		if obs := getString(merged.QuotaSnapshot, "observed_at"); obs != "" {
-			nextObs[email] = obs
+		nextHydrated[email] = hydratedHotFields{
+			obs:              getString(merged.QuotaSnapshot, "observed_at"),
+			hasProjectCache:  merged.CloudProjectCache != nil,
+			projectCacheAt:   getString(merged.CloudProjectCache, "cached_at"),
+			geminiAbsent:     merged.GeminiAbsentInModels,
+			geminiFromModels: merged.GeminiFromModels,
+			backoffUntil:     merged.BackoffUntil,
 		}
 	}
 	data, err := json.MarshalIndent(cache, "", "  ")
@@ -477,17 +539,7 @@ func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
 	if err := atomicWriteFileSyncOnly(cachePath, data, 0o600); err != nil {
 		return err
 	}
-	s.cacheMu.Lock()
-	if s.hydratedObs == nil {
-		s.hydratedObs = make(map[string]string, len(nextObs))
-	}
-	for _, email := range pruned {
-		delete(s.hydratedObs, email)
-	}
-	for email, obs := range nextObs {
-		s.hydratedObs[email] = obs
-	}
-	s.cacheMu.Unlock()
+	accounts.hydratedHot = nextHydrated
 	return nil
 }
 

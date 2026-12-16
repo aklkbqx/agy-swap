@@ -30,6 +30,7 @@ type Governor struct {
 	lastRefresh    map[string]time.Time
 	lastBootAt     time.Time
 	breaker        BreakerState
+	hostSource     string
 }
 
 func NewGovernor(homeDir string) *Governor {
@@ -53,6 +54,7 @@ func (g *Governor) TripHost(reason string) {
 	g.breaker.HostOpen = true
 	g.breaker.HostReason = strings.TrimSpace(reason)
 	g.breaker.TrippedAt = g.now().UTC().Format(time.RFC3339)
+	g.hostSource = "manual"
 }
 
 // TripProvider opens a single provider's circuit breaker while allowing
@@ -72,6 +74,11 @@ func (g *Governor) TripProvider(provider, reason string) {
 		Reason:    strings.TrimSpace(reason),
 		TrippedAt: g.now().UTC().Format(time.RFC3339),
 	}
+}
+
+func isHostSevereBreakerReason(reason string) bool {
+	low := strings.ToLower(reason)
+	return strings.Contains(low, "tos") || strings.Contains(low, "verify") || strings.Contains(low, "suspended")
 }
 
 // SyncProviderBreaker mirrors external provider breaker state (e.g. agy-swap's
@@ -94,11 +101,12 @@ func (g *Governor) SyncProviderBreaker(provider string, open bool, reason string
 		existing.Open = true
 		existing.Reason = strings.TrimSpace(reason)
 		g.breaker.ByProvider[provider] = existing
-		// Fail-closed: ToS or VERIFY signals also trip the host-wide breaker.
-		low := strings.ToLower(reason)
-		if strings.Contains(low, "tos") || strings.Contains(low, "verify") || strings.Contains(low, "suspended") {
+		// Fail-closed: ToS or VERIFY signals also trip the host-wide breaker
+		// without overwriting an explicit manual TripHost source.
+		if isHostSevereBreakerReason(reason) && (!g.breaker.HostOpen || g.hostSource == "sync:"+provider) {
 			g.breaker.HostOpen = true
 			g.breaker.HostReason = provider + ": " + strings.TrimSpace(reason)
+			g.hostSource = "sync:" + provider
 			if g.breaker.TrippedAt == "" {
 				g.breaker.TrippedAt = g.now().UTC().Format(time.RFC3339)
 			}
@@ -106,11 +114,24 @@ func (g *Governor) SyncProviderBreaker(provider string, open bool, reason string
 		return
 	}
 	delete(g.breaker.ByProvider, provider)
-	if g.breaker.HostOpen && strings.HasPrefix(strings.ToLower(g.breaker.HostReason), provider+":") {
-		g.breaker.HostOpen = false
-		g.breaker.HostReason = ""
-		g.breaker.TrippedAt = ""
+	if g.breaker.HostOpen && g.hostSource == "sync:"+provider {
+		g.reconcileSyncedHostBreakerLocked()
 	}
+}
+
+func (g *Governor) reconcileSyncedHostBreakerLocked() {
+	for prov, pb := range g.breaker.ByProvider {
+		if pb.Open && isHostSevereBreakerReason(pb.Reason) {
+			g.breaker.HostOpen = true
+			g.breaker.HostReason = prov + ": " + strings.TrimSpace(pb.Reason)
+			g.hostSource = "sync:" + prov
+			return
+		}
+	}
+	g.breaker.HostOpen = false
+	g.breaker.HostReason = ""
+	g.breaker.TrippedAt = ""
+	g.hostSource = ""
 }
 
 // Reset clears either one provider breaker or (when provider == "") all
@@ -123,14 +144,13 @@ func (g *Governor) Reset(provider string) {
 		g.breaker.HostOpen = false
 		g.breaker.HostReason = ""
 		g.breaker.TrippedAt = ""
+		g.hostSource = ""
 		g.breaker.ByProvider = map[string]ProviderBreaker{}
 		return
 	}
 	delete(g.breaker.ByProvider, provider)
-	if g.breaker.HostOpen && strings.HasPrefix(strings.ToLower(g.breaker.HostReason), provider+":") {
-		g.breaker.HostOpen = false
-		g.breaker.HostReason = ""
-		g.breaker.TrippedAt = ""
+	if g.breaker.HostOpen && (g.hostSource == "sync:"+provider || strings.HasPrefix(strings.ToLower(g.breaker.HostReason), provider+":")) {
+		g.reconcileSyncedHostBreakerLocked()
 	}
 }
 

@@ -254,16 +254,34 @@ func (s *screenTracker) handleCSILocked(final byte) (ptyModeChangeEvent, bool) {
 		s.setCursorPosLocked(s.curRow+n, 1)
 	case 'K':
 		mode := parseFirstCSIParam(raw, 0)
-		if mode == 2 || mode == 0 {
+		switch mode {
+		case 2:
 			s.rowBuf = s.rowBuf[:0]
 			s.rowLines[s.curRow] = ""
+			s.rowAtLineStart = true
+		case 0:
+			if s.rowAtLineStart && len(s.rowBuf) == 0 {
+				s.rowLines[s.curRow] = ""
+			} else {
+				s.flushRowBufLocked()
+			}
 		}
 	case 'J':
 		mode := parseFirstCSIParam(raw, 0)
-		if mode == 2 || mode == 3 {
+		switch mode {
+		case 2, 3:
 			s.rowBuf = s.rowBuf[:0]
 			s.rowLines = nil
 			s.rowAtLineStart = true
+		case 0:
+			for r := range s.rowLines {
+				if r > s.curRow {
+					delete(s.rowLines, r)
+				}
+			}
+			if s.rowAtLineStart && len(s.rowBuf) == 0 {
+				delete(s.rowLines, s.curRow)
+			}
 		}
 	}
 	return ptyModeChangeEvent{}, false
@@ -602,6 +620,9 @@ type ptyMatchDiag struct {
 }
 
 func (f *ptyClickFilter) handleSGRMouseEvent(btn, col, row int, press bool) bool {
+	if btn == 32 && f.armed != nil {
+		return true
+	}
 	if btn != 0 {
 		f.armed = nil
 		if btn >= 0 && btn < 64 && (btn&32) == 0 {

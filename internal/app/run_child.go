@@ -2,7 +2,9 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os/exec"
 	"strings"
@@ -28,12 +30,13 @@ func (p *ptySessionActivity) hasTurnStarted() bool {
 }
 
 type blockedTrigger struct {
-	info   agyErrorInfo
-	label  string
-	family string
-	status string
-	reason string
-	at     time.Time
+	info    agyErrorInfo
+	label   string
+	family  string
+	status  string
+	reason  string
+	firstAt time.Time
+	at      time.Time
 }
 
 // childTrigger records the first error that should end a managed child. Later
@@ -311,13 +314,18 @@ func (t *childTrigger) setBlockedTrigger(info agyErrorInfo, label, family, statu
 		t.outcome.BlockedStatus = status
 		t.outcome.BlockedReason = reason
 	}
+	firstAt := at
+	if t.blocked != nil && t.blocked.info.Class == info.Class && strings.EqualFold(t.blocked.family, family) && !t.blocked.firstAt.IsZero() {
+		firstAt = t.blocked.firstAt
+	}
 	t.blocked = &blockedTrigger{
-		info:   info,
-		label:  label,
-		family: family,
-		status: status,
-		reason: reason,
-		at:     at,
+		info:    info,
+		label:   label,
+		family:  family,
+		status:  status,
+		reason:  reason,
+		firstAt: firstAt,
+		at:      at,
 	}
 }
 
@@ -402,6 +410,10 @@ func (a *Application) wireChildStdio(cmd *exec.Cmd, watchQuota, interactiveTTY b
 		outPipe, err = cmd.StdoutPipe()
 		if err == nil {
 			errPipe, err = cmd.StderrPipe()
+			if err != nil {
+				_ = outPipe.Close()
+				outPipe = nil
+			}
 		}
 		if err == nil {
 			return outPipe, errPipe
@@ -430,68 +442,132 @@ func isStructuredFatalOutputLine(line string) bool {
 	return containsAny(strings.ToLower(trimmed), agyExecutorMarkers)
 }
 
+const maxChildStreamInspectBytes = 4 * 1024 * 1024
+
+type childStreamLineState struct {
+	sawTurnError bool
+	turnActive   bool
+	sawStreamGen bool
+	shuttingDown bool
+}
+
+func inspectChildStreamLine(line string, retried *retriedErrorGate, trig *childTrigger, allowPlainFatal bool, st *childStreamLineState) {
+	if ideTurnSendRE.MatchString(line) {
+		st.sawTurnError = false
+		st.turnActive = true
+		st.sawStreamGen = false
+	}
+	if st.turnActive && isAgyStreamGenerateLine(line) {
+		st.sawStreamGen = true
+	}
+	if isShutdownLogLine(line) {
+		st.shuttingDown = true
+	}
+	if allowPlainFatal || isStructuredFatalOutputLine(line) {
+		if fatalInfo, isFatal := supervisorFatalHaltForOutput(line); isFatal {
+			st.sawTurnError = true
+			if trig.setFatal(fatalInfo, "", fatalInfo.Family, line, false) {
+				trig.notifyFatal(fatalInfo, line)
+			}
+			return
+		}
+	}
+	if trig.resumeFallbackArmed() && isPostResumeFatalLine(line) {
+		st.sawTurnError = true
+		trimmed := strings.TrimSpace(line)
+		if trig.setPostResumeFallback(trimmed) {
+			trig.notifyResumeFallback(trimmed)
+		}
+		return
+	}
+	if trig.resumeFallbackArmed() && isResumeFirstTurnCompletedLine(line) && !st.sawTurnError && !st.shuttingDown && st.turnActive && st.sawStreamGen {
+		trig.markFirstTurnCompleted()
+		return
+	}
+	if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || (info.Class == agyErrClassRateLimit && retried.admitRateLimit(time.Now())) || (info.Class != agyErrClassRateLimit && retried.admit(time.Now()))) {
+		if info.Class == agyErrClassRateLimit {
+			info.Class = agyErrClassQuota
+			info.Action = agyErrorActions[agyErrClassQuota]
+		}
+		st.sawTurnError = true
+		if trig.set(info, "", info.Family) {
+			trig.notifyTrigger()
+		}
+		return
+	}
+	if isRealAgyTurnErrorOutput(line) {
+		st.sawTurnError = true
+	}
+	if dur := parseResetsInDuration(line); dur > 0 {
+		trig.setResetIn(dur)
+	}
+}
+
 // teeScanChildStream copies each line of r to dst. When allowPlainFatal is
 // false (child stdout), fail-closed ToS/Verify halts only fire on structured
 // glog or executor error lines so model prose quoting "terms of service" or
 // "policy violation" cannot trip the persistent circuit breaker.
+// Oversized lines (>4 MiB) stream straight to dst without blocking the child pipe.
 func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retried *retriedErrorGate, trig *childTrigger, allowPlainFatal bool) {
 	defer wg.Done()
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	sawTurnError := false
-	turnActive := false
-	sawStreamGen := false
-	shuttingDown := false
-	for scanner.Scan() {
-		line := scanner.Text()
-		if ideTurnSendRE.MatchString(line) {
-			sawTurnError = false
-			turnActive = true
-			sawStreamGen = false
+	br := bufio.NewReaderSize(r, 64*1024)
+	var lineBuf bytes.Buffer
+	var st childStreamLineState
+	overflow := false
+
+	for {
+		frag, err := br.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if overflow {
+				_, _ = dst.Write(frag)
+			} else if lineBuf.Len()+len(frag) > maxChildStreamInspectBytes {
+				if lineBuf.Len() > 0 {
+					_, _ = dst.Write(lineBuf.Bytes())
+					lineBuf.Reset()
+				}
+				_, _ = dst.Write(frag)
+				overflow = true
+			} else {
+				_, _ = lineBuf.Write(frag)
+			}
+			continue
 		}
-		if turnActive && isAgyStreamGenerateLine(line) {
-			sawStreamGen = true
+
+		if overflow {
+			if len(frag) > 0 {
+				_, _ = dst.Write(frag)
+			}
+			overflow = false
+			if err != nil {
+				return
+			}
+			continue
 		}
-		if isShutdownLogLine(line) {
-			shuttingDown = true
+
+		if len(frag) > 0 || lineBuf.Len() > 0 {
+			var raw []byte
+			if lineBuf.Len() == 0 {
+				raw = frag
+			} else {
+				lineBuf.Write(frag)
+				raw = lineBuf.Bytes()
+			}
+			hasNL := len(raw) > 0 && raw[len(raw)-1] == '\n'
+			trimmed := raw
+			if hasNL {
+				trimmed = trimmed[:len(trimmed)-1]
+			}
+			if len(trimmed) > 0 && trimmed[len(trimmed)-1] == '\r' {
+				trimmed = trimmed[:len(trimmed)-1]
+			}
+			line := string(trimmed)
+			lineBuf.Reset()
+			inspectChildStreamLine(line, retried, trig, allowPlainFatal, &st)
+			_, _ = io.WriteString(dst, line+"\n")
 		}
-		if (allowPlainFatal || isStructuredFatalOutputLine(line)) && func() bool {
-			fatalInfo, isFatal := supervisorFatalHaltForOutput(line)
-			if !isFatal {
-				return false
-			}
-			sawTurnError = true
-			if trig.setFatal(fatalInfo, "", fatalInfo.Family, line, false) {
-				trig.notifyFatal(fatalInfo, line)
-			}
-			return true
-		}() {
-		} else if trig.resumeFallbackArmed() && isPostResumeFatalLine(line) {
-			sawTurnError = true
-			trimmed := strings.TrimSpace(line)
-			if trig.setPostResumeFallback(trimmed) {
-				trig.notifyResumeFallback(trimmed)
-			}
-		} else if trig.resumeFallbackArmed() && isResumeFirstTurnCompletedLine(line) && !sawTurnError && !shuttingDown && turnActive && sawStreamGen {
-			trig.markFirstTurnCompleted()
-		} else if info, ended := supervisorTriggerForOutput(line); info.Class != agyErrClassNone && (ended || (info.Class == agyErrClassRateLimit && retried.admitRateLimit(time.Now())) || (info.Class != agyErrClassRateLimit && retried.admit(time.Now()))) {
-			if info.Class == agyErrClassRateLimit {
-				info.Class = agyErrClassQuota
-				info.Action = agyErrorActions[agyErrClassQuota]
-			}
-			sawTurnError = true
-			if trig.set(info, "", info.Family) {
-				trig.notifyTrigger()
-			}
-		} else {
-			if isRealAgyTurnErrorOutput(line) {
-				sawTurnError = true
-			}
-			if dur := parseResetsInDuration(line); dur > 0 {
-				trig.setResetIn(dur)
-			}
+		if err != nil {
+			return
 		}
-		_, _ = io.WriteString(dst, line+"\n")
 	}
 }
 

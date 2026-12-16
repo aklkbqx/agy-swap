@@ -694,3 +694,65 @@ func TestMaybeTriggerPTYQuotaBannerActiveModelFamilyAndGuards(t *testing.T) {
 		t.Fatalf("trigger outcome = %+v, want quota/claude ActiveModelFamily=gemini", snap)
 	}
 }
+
+func TestScreenTrackerANSIStringBoundedAndAborted(t *testing.T) {
+	t.Run("unterminated OSC over 4096 bytes exits ansiString", func(t *testing.T) {
+		s := &screenTracker{}
+		_, _ = s.Write([]byte("\x1b]0;" + strings.Repeat("a", 5000)))
+		_, _ = s.Write([]byte("\x1b[1;1H⬢ ready \x1b[7m \x1b[0m"))
+		if !s.promptReady() {
+			t.Fatal("screenTracker stayed wedged in ansiString after oversized unterminated OSC")
+		}
+	})
+
+	t.Run("CAN byte aborts ansiString", func(t *testing.T) {
+		s := &screenTracker{}
+		_, _ = s.Write([]byte("\x1b]0;unterminated\x18⬢ ready \x1b[7m \x1b[0m"))
+		if !s.promptReady() {
+			t.Fatal("CAN (0x18) did not abort ansiString")
+		}
+	})
+}
+
+func TestPTYInputTrailingEscapeDoesNotSwallowLaterEnter(t *testing.T) {
+	var dst bytes.Buffer
+	in := newPTYInput(&dst)
+	now := time.Unix(1_700_000_000, 0)
+	in.nowFn = func() time.Time { return now }
+
+	_ = in.forwardUser([]byte("a\x1b"))
+	if !in.hasDraft() {
+		t.Fatal("expected draft after typing a")
+	}
+	now = now.Add(100 * time.Millisecond)
+	_ = in.forwardUser([]byte("\r"))
+	if in.hasDraft() {
+		t.Fatal("stale trailing Escape swallowed later Enter and kept draft active")
+	}
+}
+
+func TestPTYBridgeTypeAndSubmitDoesNotHoldInputMuAcrossTurnStateIO(t *testing.T) {
+	s := &screenTracker{now: func() time.Time { return time.Now() }}
+	term := &echoTerm{screen: s}
+	_, _ = s.Write([]byte("⬢ ready"))
+	in := newPTYInput(term)
+	b := &ptyBridge{screen: s, input: in}
+
+	var muLockedDuringTurnState atomic.Bool
+	b.setTurnState(func() ptyTurnState {
+		if !in.mu.TryLock() {
+			muLockedDuringTurnState.Store(true)
+		} else {
+			in.mu.Unlock()
+		}
+		return ptyTurnIdle
+	})
+
+	timing := injectTiming{Idle: 0, Deadline: time.Second, Echo: time.Second, Poll: 5 * time.Millisecond}
+	if err := b.typeAndSubmit(context.Background(), "/compact", timing, time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("typeAndSubmit: %v", err)
+	}
+	if muLockedDuringTurnState.Load() {
+		t.Fatal("typeAndSubmit held input.mu across turnState disk I/O callback")
+	}
+}

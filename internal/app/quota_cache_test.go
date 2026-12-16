@@ -556,3 +556,121 @@ func TestStoreSavePrunesDeletedAccountsFromQuotaCache(t *testing.T) {
 		t.Fatalf("expected empty quota-cache.json after deleting all accounts, got %+v", emptyCache.Accounts)
 	}
 }
+
+func TestStoreSaveForwardModelLessSnapshotPreservesCachedModels(t *testing.T) {
+	s := NewStore(testPaths(t))
+	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Minute)
+	snap1 := makeTestQuotaSnapshot(t1, 0.80, map[string]any{
+		"observed_at": isoTime(t1),
+		"available":   []any{"gemini-4-neon"},
+	})
+	accs := NewAccounts()
+	accs.Set("m@example.com", Account{"email": "m@example.com", "quota_snapshot": snap1})
+	if err := s.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.ByEmail["m@example.com"]["quota_snapshot"] = makeTestQuotaSnapshot(t2, 0.65, nil)
+	if err := s.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap2 := getMap(reloaded.ByEmail["m@example.com"]["quota_snapshot"])
+	if getMap(snap2["models"]) == nil {
+		t.Fatalf("forward model-less Store.Save wiped cached models catalog: %#v", snap2)
+	}
+	if getString(snap2, "observed_at") != isoTime(t2) {
+		t.Fatalf("observed_at = %q, want %q", getString(snap2, "observed_at"), isoTime(t2))
+	}
+}
+
+func TestStoreSaveWithInterleavedLoadDoesNotClobberNewerPeerSnapshot(t *testing.T) {
+	s := NewStore(testPaths(t))
+	t1 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(10 * time.Minute)
+	accs := NewAccounts()
+	accs.Set("peer@example.com", Account{"email": "peer@example.com", "name": "Old", "quota_snapshot": makeTestQuotaSnapshot(t1, 0.80, nil)})
+	if err := s.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	callerA, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
+		"peer@example.com": {
+			Snapshot:    makeTestQuotaSnapshot(t2, 0.30, nil),
+			HasSnapshot: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Interleaved load by Caller B must NOT trick Caller A's Save into rewinding t2 -> t1.
+	if _, err := s.Load(false); err != nil {
+		t.Fatal(err)
+	}
+	callerA.ByEmail["peer@example.com"]["name"] = "Renamed"
+	if err := s.Save(callerA); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := s.LoadQuotaCache()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := getString(cache.Accounts["peer@example.com"].QuotaSnapshot, "observed_at"); got != isoTime(t2) {
+		t.Fatalf("interleaved load caused stale Save to overwrite peer observed_at: got %q, want %q", got, isoTime(t2))
+	}
+}
+
+func TestStoreSavePropagatesDeletedHotFieldsWithoutClobberingPeer(t *testing.T) {
+	s := NewStore(testPaths(t))
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	accs := NewAccounts()
+	accs.Set("del@example.com", Account{"email": "del@example.com", "name": "Del"})
+	if err := s.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	absentAt := isoTime(now)
+	fromModels := true
+	boAt := now.Add(time.Hour)
+	if err := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
+		"del@example.com": {
+			CloudProjectCache:    map[string]any{"project_id": "p1", "cached_at": absentAt, "tier": map[string]any{"id": "g1-pro-tier"}, "tier_source": "paid"},
+			HasProjectCache:      true,
+			GeminiAbsentInModels: &absentAt,
+			GeminiFromModels:     &fromModels,
+			BackoffUntil:         &boAt,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc := loaded.ByEmail["del@example.com"]
+	delete(acc, "cloud_project_cache")
+	delete(acc, "gemini_absent_in_models")
+	delete(acc, "gemini_from_models")
+	delete(acc, "backoff_until")
+	if err := s.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAcc := reloaded.ByEmail["del@example.com"]
+	for _, k := range []string{"cloud_project_cache", "gemini_absent_in_models", "gemini_from_models", "backoff_until"} {
+		if _, exists := rAcc[k]; exists {
+			t.Fatalf("deleted hot field %q resurrected on Load: %#v", k, rAcc)
+		}
+	}
+}

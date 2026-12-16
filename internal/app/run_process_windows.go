@@ -81,6 +81,12 @@ func (h *managedChildHandle) forceKill(cmd *exec.Cmd) {
 	}
 }
 
+func (h *managedChildHandle) snapshotDescendants(_ *exec.Cmd) {}
+
+func (h *managedChildHandle) sweepDescendants(_ time.Duration) {}
+
+// drainManagedChild gracefully terminates cmd and waits up to grace before
+// force-killing its process/job tree.
 func drainManagedChild(cmd *exec.Cmd, handle *managedChildHandle, waitCh <-chan error, grace time.Duration) error {
 	if grace <= 0 {
 		grace = 5 * time.Second

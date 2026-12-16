@@ -68,8 +68,10 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 	q.mu.Lock()
 	memo, ok := q.projects[email]
 	q.mu.Unlock()
-	if ok && now.Sub(memo.at) < ttl && memo.project != "" && memo.tier != nil && memo.tierSource != "" {
-		return memo, true
+	if ok {
+		if age := now.Sub(memo.at); age >= 0 && age < ttl && memo.project != "" && memo.tier != nil && memo.tierSource != "" {
+			return memo, true
+		}
 	}
 	if cached := getMap(account["cloud_project_cache"]); cached != nil {
 		proj := strings.TrimSpace(getString(cached, "project_id"))
@@ -82,15 +84,17 @@ func (q *QuotaService) rememberedProject(account Account, email string) (quotaPr
 		} else if !hasPaid && tier != nil {
 			tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current"
 		}
-		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil && now.Sub(cachedAt) < ttl && proj != "" && tier != nil && tierSource != "" {
-			m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, at: cachedAt}
-			q.mu.Lock()
-			if q.projects == nil {
-				q.projects = map[string]quotaProject{}
+		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil {
+			if age := now.Sub(cachedAt); age >= 0 && age < ttl && proj != "" && tier != nil && tierSource != "" {
+				m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, at: cachedAt}
+				q.mu.Lock()
+				if q.projects == nil {
+					q.projects = map[string]quotaProject{}
+				}
+				q.projects[email] = m
+				q.mu.Unlock()
+				return m, true
 			}
-			q.projects[email] = m
-			q.mu.Unlock()
-			return m, true
 		}
 	}
 	return quotaProject{}, false
@@ -201,7 +205,9 @@ func (q *QuotaService) noteRead(email string, err error) (time.Time, bool) {
 	state.until = state.backoff.failWithRetryAfter(q.clock(), ra, rand.Float64)
 	until := state.until
 	if q.persistedBackoffs != nil && norm != "" {
-		q.persistedBackoffs[norm] = until
+		if until.After(q.persistedBackoffs[norm]) {
+			q.persistedBackoffs[norm] = until
+		}
 	}
 	var paths Paths
 	if q.store != nil {
@@ -326,7 +332,7 @@ func (q *QuotaService) reloadedFreshSnapshot(account Account, email string) (map
 	if err != nil {
 		return nil, false
 	}
-	if q.clock().UTC().Sub(obs) >= quotaCache {
+	if age := q.clock().UTC().Sub(obs); age < 0 || age >= quotaCache {
 		return nil, false
 	}
 	if entry.CloudProjectCache != nil {
@@ -370,8 +376,11 @@ func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Accou
 			}
 		} else {
 			defer func() { _ = rl.Close() }()
-			if waited && !forceModels {
+			if waited && !forceModels && !allowOnboard && q.diagnostics == nil {
 				if snap, ok := q.reloadedFreshSnapshot(account, email); ok {
+					if accountBackoffUntil(account).IsZero() {
+						q.noteRead(email, nil)
+					}
 					return snap, false, true, nil
 				}
 				if bo := q.persistedBackoffUntil(email); bo.After(q.clock()) {

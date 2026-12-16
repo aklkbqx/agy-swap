@@ -551,7 +551,7 @@ func (a *Application) cmdSetLimit(_ context.Context, args cliArgs) int {
 	if err := a.store.Save(accounts); err != nil {
 		return a.storeError(err)
 	}
-	fmt.Fprintf(a.Out, "%s✓ Set %s rate limit cooldown for '%s' (%s).%s\n", a.p.Green, titleWord(args.group), email, now.Add(duration).Format("15:04:05 UTC"), a.p.Reset)
+	fmt.Fprintf(a.Out, "%s✓ Set %s rate limit cooldown for '%s' (%s).%s\n", a.p.Green, name, email, now.Add(duration).Format("15:04:05 UTC"), a.p.Reset)
 	return 0
 }
 

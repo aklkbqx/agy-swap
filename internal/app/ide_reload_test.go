@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,6 +166,57 @@ func TestCallLocalHubRPCReusesKeepAliveConnection(t *testing.T) {
 	for i := 1; i < len(remoteAddrs); i++ {
 		if remoteAddrs[i] != remoteAddrs[0] {
 			t.Fatalf("expected keep-alive socket reuse across local hub RPCs, got remoteAddrs=%v", remoteAddrs)
+		}
+	}
+}
+
+func TestIsIDEHubProcessRejectsNonHubAndSQLiteUsesStdin(t *testing.T) {
+	if isIDEHubProcess(os.Getpid()) {
+		t.Fatal("test runner process must not match IDE hub identity")
+	}
+	if runtime.GOOS != "windows" {
+		if !isIDEHubCommandLine("/Applications/Antigravity/libexec/agy --hub --port 1234") {
+			t.Fatal("expected agy --hub cmdline to match")
+		}
+		if isIDEHubCommandLine("/bin/sleep 60") {
+			t.Fatal("unrelated process cmdline must not match IDE hub")
+		}
+
+		// Stub sqlite3 to record argv and stdin; verify UPDATE SQL is passed on stdin, never argv.
+		binDir := t.TempDir()
+		argvLog := filepath.Join(binDir, "argv.log")
+		stdinLog := filepath.Join(binDir, "stdin.log")
+		stub := filepath.Join(binDir, "sqlite3")
+		script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argvLog + "'\ncat > '" + stdinLog + "'\nprintf '%s\\n' '{\"antigravity-storage\":{\"agy.onboarding.lastLoginUsername\":\"old@example.invalid\",\"agy.onboarding.lastLoginIsGcpTos\":false}}'\n"
+		if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		home := t.TempDir()
+		for _, sub := range []string{
+			filepath.Join("Library", "Application Support", "Antigravity IDE", "User", "globalStorage"),
+			filepath.Join(".config", "Antigravity IDE", "User", "globalStorage"),
+		} {
+			dir := filepath.Join(home, sub)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "state.vscdb"), []byte("sqlite"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		origCheck := ideRunningCheck
+		ideRunningCheck = func() bool { return false }
+		defer func() { ideRunningCheck = origCheck }()
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		syncIDEOnboardingStateOffline(home, "new@example.invalid", true)
+		argvBytes, _ := os.ReadFile(argvLog)
+		stdinBytes, _ := os.ReadFile(stdinLog)
+		if strings.Contains(string(argvBytes), "UPDATE ItemTable") || strings.Contains(string(argvBytes), "SELECT value") {
+			t.Fatalf("SQL passed on sqlite3 argv instead of stdin:\n%s", argvBytes)
+		}
+		if !strings.Contains(string(stdinBytes), "UPDATE ItemTable SET value = CAST(X'") {
+			t.Fatalf("expected UPDATE SQL on sqlite3 stdin, got:\n%s", stdinBytes)
 		}
 	}
 }

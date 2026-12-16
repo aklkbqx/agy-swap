@@ -68,6 +68,7 @@ class AgySwap < Formula
   def install
     binary = Dir["agy-swap_v#{version}_*"].first
     bin.install binary => "agy-swap"
+    bin.install_symlink "agy-swap" => "agy-statusline"
   end
 
   test do

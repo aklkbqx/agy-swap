@@ -29,7 +29,7 @@ wait
 repo_state() { # NAME DIR
   name=$1
   dir=$2
-  if [ ! -d "$dir/.git" ]; then
+  if [ ! -e "$dir/.git" ]; then
     printf '%-9s missing checkout\n' "$name"
     flag "$name: checkout missing"
     return
@@ -80,8 +80,8 @@ else
   [ "$installed" = "$release" ] || flag "installed ${installed:-none}, latest release $release"
 fi
 
-tool_open=$(grep -c . "$tmp/tool-issues")
-site_open=$(grep -c . "$tmp/site-issues")
+tool_open=$(grep -c . "$tmp/tool-issues" || true)
+site_open=$(grep -c . "$tmp/site-issues" || true)
 printf '\nopen work (tool %s · site %s)\n' "$tool_open" "$site_open"
 sed 's/^/  tool /' "$tmp/tool-issues"
 sed 's/^/  site /' "$tmp/site-issues"

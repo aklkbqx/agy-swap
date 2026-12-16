@@ -298,7 +298,7 @@ func (a *AgyAdapter) loadDiskMetadata() agyDiskMetadata {
 	return meta
 }
 
-func buildAgyAccountSnapshot(key string, slot int, rawAcc map[string]any, meta agyDiskMetadata) AccountSnapshot {
+func buildAgyAccountSnapshot(key string, slot int, rawAcc map[string]any, meta agyDiskMetadata, now time.Time) AccountSnapshot {
 	email := strings.ToLower(strings.TrimSpace(asString(rawAcc["email"])))
 	if email == "" {
 		email = strings.ToLower(strings.TrimSpace(key))
@@ -317,11 +317,24 @@ func buildAgyAccountSnapshot(key string, slot int, rawAcc map[string]any, meta a
 		Health:    HealthUnknown,
 	}
 	var qSnap map[string]any
-	if rawSnap, ok := rawAcc["quota_snapshot"].(map[string]any); ok {
+	var snapObs time.Time
+	var hasSnapObs bool
+	if rawSnap, ok := rawAcc["quota_snapshot"].(map[string]any); ok && rawSnap != nil {
 		qSnap = rawSnap
+		if ts, err := parseISOTime(asString(rawSnap["observed_at"])); err == nil {
+			snapObs = ts
+			hasSnapObs = true
+		}
 	}
 	if hot, ok := meta.quotaCache[email]; ok && hot != nil {
-		qSnap = hot
+		hotTS, hotErr := parseISOTime(asString(hot["observed_at"]))
+		if qSnap == nil || !hasSnapObs || (hotErr == nil && !hotTS.Before(snapObs)) {
+			qSnap = hot
+			if hotErr == nil {
+				snapObs = hotTS
+				hasSnapObs = true
+			}
+		}
 	}
 	if qSnap != nil {
 		acct.ObservedAt = asString(qSnap["observed_at"])
@@ -331,7 +344,11 @@ func buildAgyAccountSnapshot(key string, slot int, rawAcc map[string]any, meta a
 				acct.Tier = asString(tierMap["id"])
 			}
 		}
-		acct.Pools = extractAgyPools(qSnap["groups"])
+		acct.Pools = extractAgyPoolsAt(qSnap["groups"], rawAcc["quota_limits"], snapObs, now)
+		acct.RemainingPct, acct.EarliestResetAt = FinalizePools(acct.Pools)
+		acct.Health = HealthFromRemaining(acct.RemainingPct)
+	} else if limits := extractAgyPoolsAt(nil, rawAcc["quota_limits"], time.Time{}, now); len(limits) > 0 {
+		acct.Pools = limits
 		acct.RemainingPct, acct.EarliestResetAt = FinalizePools(acct.Pools)
 		acct.Health = HealthFromRemaining(acct.RemainingPct)
 	}
@@ -400,7 +417,7 @@ func (a *AgyAdapter) snapshotFromFiles() (ProviderSnapshot, error) {
 	}
 	sort.Strings(keys)
 	for i, key := range keys {
-		acct := buildAgyAccountSnapshot(key, i+1, rawAccounts[key], meta)
+		acct := buildAgyAccountSnapshot(key, i+1, rawAccounts[key], meta, now)
 		if acct.Active {
 			snap.ActiveAccount = acct.ID
 			snap.ActiveLabel = acct.Label
@@ -421,49 +438,169 @@ func (a *AgyAdapter) snapshotFromFiles() (ProviderSnapshot, error) {
 }
 
 func extractAgyPools(rawGroups any) []PoolSnapshot {
-	groups, ok := rawGroups.([]any)
-	if !ok {
-		return nil
+	return extractAgyPoolsAt(rawGroups, nil, time.Time{}, time.Time{})
+}
+
+func agyPoolResetPassed(resetAt, now time.Time) bool {
+	return !now.IsZero() && !resetAt.IsZero() && now.After(resetAt.Add(15*time.Second))
+}
+
+func agyLimitAppliesToPool(family, poolID string) bool {
+	fam := strings.ToLower(strings.TrimSpace(family))
+	pid := strings.ToLower(strings.TrimSpace(poolID))
+	if fam == "" || pid == "" {
+		return fam == pid
 	}
-	out := make([]PoolSnapshot, 0, len(groups)*2)
-	for _, rg := range groups {
-		g, ok := rg.(map[string]any)
-		if !ok {
-			continue
-		}
-		gid := asString(g["id"])
-		gname := asString(g["name"])
-		buckets, ok := g["buckets"].([]any)
-		if !ok {
-			continue
-		}
-		for _, rb := range buckets {
-			b, ok := rb.(map[string]any)
+	if fam == pid || strings.Contains(pid, fam) || strings.Contains(fam, pid) {
+		return true
+	}
+	isThird := fam == "claude" || fam == "gpt" || fam == "third_party" || strings.Contains(fam, "opus") || strings.Contains(fam, "sonnet") || strings.Contains(fam, "gpt")
+	if isThird && (pid == "third_party" || strings.HasPrefix(pid, "3p-")) {
+		return true
+	}
+	if strings.Contains(fam, "gemini") && (pid == "gemini" || strings.HasPrefix(pid, "g-")) {
+		return true
+	}
+	if strings.Contains(fam, "argon") && strings.Contains(pid, "argon") {
+		return true
+	}
+	return false
+}
+
+func extractAgyPoolsAt(rawGroups any, rawLimits any, snapObs, now time.Time) []PoolSnapshot {
+	type bucketInfo struct {
+		present bool
+		frac    float64
+		resetAt time.Time
+		win     string
+		id      string
+		label   string
+	}
+	var out []PoolSnapshot
+	if groups, ok := rawGroups.([]any); ok {
+		out = make([]PoolSnapshot, 0, len(groups)*2)
+		for _, rg := range groups {
+			g, ok := rg.(map[string]any)
 			if !ok {
 				continue
 			}
-			frac, hasFrac := asFloat(b["remaining_fraction"])
-			if !hasFrac {
+			gid := asString(g["id"])
+			gname := asString(g["name"])
+			buckets, ok := g["buckets"].([]any)
+			if !ok {
 				continue
 			}
-			rem, used := RemainingFromFraction(frac)
-			win := asString(b["window"])
-			id := asString(b["id"])
-			if id == "" {
-				id = gid + "-" + win
+			var weekly, fiveHour, other bucketInfo
+			for _, rb := range buckets {
+				b, ok := rb.(map[string]any)
+				if !ok {
+					continue
+				}
+				frac, hasFrac := asFloat(b["remaining_fraction"])
+				if !hasFrac {
+					continue
+				}
+				win := asString(b["window"])
+				id := asString(b["id"])
+				if id == "" {
+					id = gid + "-" + win
+				}
+				label := gname
+				if bname := asString(b["name"]); bname != "" {
+					label = strings.TrimSpace(gname + " " + bname)
+				}
+				resetTS, _ := parseISOTime(asString(b["reset_at"]))
+				cand := bucketInfo{present: true, frac: frac, resetAt: resetTS, win: win, id: id, label: label}
+				switch strings.ToLower(strings.TrimSpace(win)) {
+				case "weekly":
+					weekly = cand
+				case "5h":
+					fiveHour = cand
+				default:
+					if !other.present || cand.frac < other.frac {
+						other = cand
+					}
+				}
 			}
-			label := gname
-			if bname := asString(b["name"]); bname != "" {
-				label = strings.TrimSpace(gname + " " + bname)
+			emitBucket := func(bk bucketInfo) {
+				if !bk.present {
+					return
+				}
+				var remPtr, usedPtr *float64
+				if !(bk.frac <= 0.0001 && agyPoolResetPassed(bk.resetAt, now)) {
+					rem, used := RemainingFromFraction(bk.frac)
+					remPtr, usedPtr = FloatPtr(rem), FloatPtr(used)
+				}
+				resetStr := ""
+				if !bk.resetAt.IsZero() {
+					resetStr = bk.resetAt.UTC().Format(time.RFC3339)
+				}
+				out = append(out, PoolSnapshot{
+					ID:           bk.id,
+					Label:        bk.label,
+					Window:       bk.win,
+					RemainingPct: remPtr,
+					UsedPct:      usedPtr,
+					ResetAt:      resetStr,
+				})
 			}
-			out = append(out, PoolSnapshot{
-				ID:           id,
-				Label:        label,
-				Window:       win,
-				RemainingPct: FloatPtr(rem),
-				UsedPct:      FloatPtr(used),
-				ResetAt:      asString(b["reset_at"]),
-			})
+			if !now.IsZero() && fiveHour.present && fiveHour.frac <= 0.0001 && agyPoolResetPassed(fiveHour.resetAt, now) &&
+				weekly.present && weekly.frac > 0.0001 && !agyPoolResetPassed(weekly.resetAt, now) {
+				emitBucket(weekly)
+				emitBucket(other)
+				continue
+			}
+			emitBucket(fiveHour)
+			emitBucket(weekly)
+			emitBucket(other)
+		}
+	}
+	if !now.IsZero() {
+		if limits, ok := rawLimits.(map[string]any); ok {
+			for _, raw := range limits {
+				lim, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				resetAt, err := parseISOTime(asString(lim["reset_at"]))
+				if err != nil || !resetAt.After(now) {
+					continue
+				}
+				obsAt, obsErr := parseISOTime(asString(lim["observed_at"]))
+				src := strings.ToLower(strings.TrimSpace(asString(lim["source"])))
+				if !snapObs.IsZero() && src != "auto_429" && (obsErr != nil || obsAt.Before(snapObs)) {
+					continue
+				}
+				fam := asString(lim["family"])
+				if fam == "" {
+					fam = asString(lim["model"])
+				}
+				covered := false
+				for i := range out {
+					if agyLimitAppliesToPool(fam, out[i].ID) {
+						if out[i].RemainingPct == nil || *out[i].RemainingPct > 0 {
+							out[i].RemainingPct = FloatPtr(0)
+							out[i].UsedPct = FloatPtr(100)
+							out[i].ResetAt = resetAt.UTC().Format(time.RFC3339)
+						}
+						covered = true
+					}
+				}
+				if !covered {
+					id := fam
+					if id == "" {
+						id = "cooldown"
+					}
+					out = append(out, PoolSnapshot{
+						ID:           id,
+						Label:        id,
+						Window:       "cooldown",
+						RemainingPct: FloatPtr(0),
+						UsedPct:      FloatPtr(100),
+						ResetAt:      resetAt.UTC().Format(time.RFC3339),
+					})
+				}
+			}
 		}
 	}
 	return out

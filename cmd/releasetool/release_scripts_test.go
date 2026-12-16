@@ -688,3 +688,48 @@ func TestReleaseBuildStagesBeforeReplacingPreviousAssets(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyMetadataHandlesCRLF(t *testing.T) {
+	root := t.TempDir()
+	ver := "3.1.0"
+	for _, sub := range []string{"cmd/agy-swap", "site"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		"install.sh":             "VERSION=\"${AGY_SWAP_VERSION:-" + ver + "}\"\r\n",
+		"install.ps1":            "$Version = '" + ver + "'\r\n",
+		"Makefile":               "VERSION ?= " + ver + "\r\n",
+		"cmd/agy-swap/main.go":   "package main\r\nvar version = \"" + ver + "\"\r\n",
+		"site/index.html":        `{"softwareVersion": "v` + ver + `"}` + "\r\n",
+		"CHANGELOG.md":           "# Changelog\r\n## " + ver + "\r\n",
+		"site/package.json":      `{"version": "` + ver + `"}`,
+		"site/package-lock.json": `{"version": "` + ver + `", "packages": {"": {"version": "` + ver + `"}}}`,
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := verifyMetadata(ver, root); err != nil {
+		t.Fatalf("verifyMetadata failed on CRLF inputs: %v", err)
+	}
+}
+
+func TestProjectStatusAcceptsWorktreeGitFileAndReleaseEvidenceUsesLiteralGrep(t *testing.T) {
+	statusSrc, err := os.ReadFile("../../scripts/project-status.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(statusSrc), `[ ! -e "$dir/.git" ]`) {
+		t.Fatalf("project-status.sh must accept .git files (worktrees) via -e")
+	}
+	evSrc, err := os.ReadFile("../../scripts/release-evidence.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(evSrc), "grep -Fqx") {
+		t.Fatalf("release-evidence.sh must match checksum filenames literally with grep -Fqx")
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1514,4 +1515,94 @@ func TestProactiveCompactorSwarmDrainInjectNoEchoDoesNotSwap(t *testing.T) {
 	if _, ok := p3.eligible(sess); ok {
 		t.Fatal("non-swarm session with standalone ActiveSubagents at 10% and <150k tokens must NOT bypass min context tokens")
 	}
+}
+
+func TestProactiveCompactorMarkAttemptedForNextAttemptUpdateConfigAndSwarm429(t *testing.T) {
+	t.Run("markAttemptedForNextAttempt suppresses compact on SetAttempt(attempt+1)", func(t *testing.T) {
+		p := newTestCompactor(t.TempDir(), "conv-next", 5, true)
+		p.SetAttempt(0)
+		p.markAttemptedForNextAttempt(compactTestEmail)
+		if p.wasAttempted(compactTestEmail) {
+			t.Fatal("attempt 0 must remain unmarked when marking next attempt")
+		}
+		p.SetAttempt(1)
+		if !p.wasAttempted(compactTestEmail) {
+			t.Fatal("attempt 1 must be marked attempted after markAttemptedForNextAttempt")
+		}
+	})
+
+	t.Run("UpdateConfig is race-safe with concurrent eligible ticks", func(t *testing.T) {
+		home, convID := t.TempDir(), "conv-cfg-race"
+		writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{bigContextTurn, oldCheckpoint})
+		p := newTestCompactor(home, convID, 8, true)
+		b, _ := newTestBridge(true)
+		var swaps atomic.Int32
+		sess := compactTestSession(b, &swaps)
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				cfg := AutoSwapConfig{Mode: "turn-boundary", PreCompactPct: 12 + (i % 5), SwitchOutPct: 5, PreCompactMinContextTokens: 50000}
+				p.UpdateConfig(cfg)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_, _ = p.eligible(sess)
+				_ = p.manualCompactCooldownDuration()
+			}
+		}()
+		wg.Wait()
+	})
+
+	t.Run("awaitCheckpointWithLog ignores suppressed swarm worker 429 and aborts on coordinator 429", func(t *testing.T) {
+		home, convID := t.TempDir(), "conv-swarm-429"
+		writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{oldCheckpoint})
+		logPath := filepath.Join(t.TempDir(), "cli.log")
+		if err := os.WriteFile(logPath, []byte(
+			"I1203 19:00:01.000000 201 quota_pause.go:49] native swarm: worker-a ran out of quota; it sits out until the swarm moves past #4\n"+
+				"E1203 19:00:01.005000 201 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 1h30m.\n",
+		), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := newTestCompactor(home, convID, 8, true)
+		p.poll = 5 * time.Millisecond
+		p.checkpointDeadline = 250 * time.Millisecond
+		p.swarmProbe = newSwarmActivityProbe(home, newSwarmWorkerQuotaTracker())
+		now := time.Now().UTC()
+		p.now = func() time.Time { return now }
+
+		stop := make(chan struct{})
+		done := make(chan compactWaitStatus, 1)
+		go func() {
+			_, st := p.awaitCheckpointWithLog(context.Background(), stop, convID, 1, now.Add(-time.Second), logPath, 0)
+			done <- st
+		}()
+		time.Sleep(25 * time.Millisecond)
+		writeTranscriptFixture(t, home, convID, "transcript_full.jsonl", []string{
+			oldCheckpoint,
+			`{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":2,"created_at":"` + isoTime(now) + `","content":"done"}`,
+		})
+		if st := <-done; st != compactWaitFound {
+			t.Fatalf("suppressed worker 429 status = %v, want compactWaitFound", st)
+		}
+
+		// Coordinator 429 (unassociated GID) still returns compactWaitQuotaError.
+		logPath2 := filepath.Join(t.TempDir(), "cli-coord.log")
+		if err := os.WriteFile(logPath2, []byte(
+			"E1203 19:00:02.005000 999 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 1h30m.\n",
+		), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p2 := newTestCompactor(home, convID+"2", 8, true)
+		p2.poll = 5 * time.Millisecond
+		p2.checkpointDeadline = 200 * time.Millisecond
+		_, st2 := p2.awaitCheckpointWithLog(context.Background(), stop, convID+"2", 1, now.Add(-time.Second), logPath2, 0)
+		if st2 != compactWaitQuotaError {
+			t.Fatalf("coordinator 429 status = %v, want compactWaitQuotaError", st2)
+		}
+	})
 }

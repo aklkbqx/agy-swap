@@ -455,7 +455,7 @@ func accountStatus(account Account, p palette, now time.Time) string {
 	if len(groups) > 0 {
 		limited := groups[0]
 		for _, group := range groups[1:] {
-			if !limited.resetAt.IsZero() && !group.resetAt.IsZero() && group.resetAt.Before(limited.resetAt) {
+			if !group.resetAt.IsZero() && (limited.resetAt.IsZero() || group.resetAt.Before(limited.resetAt)) {
 				limited = group
 			}
 		}
@@ -624,8 +624,10 @@ func avatar(name, email string, color bool) string {
 			r = r[:2]
 		}
 		initials = strings.ToUpper(string(r))
-	case len(email) >= 2:
-		initials = strings.ToUpper(email[:2])
+	default:
+		if r := []rune(cleanText(email)); len(r) >= 2 {
+			initials = strings.ToUpper(string(r[:2]))
+		}
 	}
 	label := "[" + initials + "]"
 	if !color || os.Getenv("NO_COLOR") != "" {

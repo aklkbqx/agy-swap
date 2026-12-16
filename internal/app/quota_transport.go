@@ -50,8 +50,8 @@ func newAccountTransport(base *http.Transport, timeout time.Duration, enableSess
 	return &accountTransport{
 		base:      base,
 		timeout:   timeout,
-		client:    &http.Client{Transport: tr, Timeout: timeout},
-		dohClient: &http.Client{Transport: dohTr, Timeout: timeout},
+		client:    &http.Client{Transport: tr, Timeout: timeout, CheckRedirect: disallowHTTPRedirects},
+		dohClient: &http.Client{Transport: dohTr, Timeout: timeout, CheckRedirect: disallowHTTPRedirects},
 	}
 }
 
@@ -81,7 +81,7 @@ func (a *accountTransport) insecureClient() *http.Client {
 		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 	tr.TLSClientConfig.InsecureSkipVerify = true // explicit user opt-in only
-	a.insecure = &http.Client{Transport: tr, Timeout: a.timeout}
+	a.insecure = &http.Client{Transport: tr, Timeout: a.timeout, CheckRedirect: disallowHTTPRedirects}
 	return a.insecure
 }
 

@@ -202,7 +202,7 @@ func TestIntegrationV3CrossAccountSwarmForcedCleanSummaryAndPrefixDowngrade(t *t
 		ui:          newAutoSwapTransitionUI(&bytes.Buffer{}, false),
 	}
 
-	briefCh := a.startRecoveryHandoffBrief(s, accs, recoverySwitch, convID, "a@example.invalid", "")
+	briefCh := a.startRecoveryHandoffBrief(context.Background(), s, accs, recoverySwitch, convID, "a@example.invalid", "")
 	rec := a.finishRecoveryRelaunch(context.Background(), s, accs, recoveryRelaunchSpec{
 		class:         agyErrClassQuota,
 		step:          recoverySwitch,

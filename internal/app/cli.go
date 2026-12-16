@@ -119,7 +119,13 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 	}
 	if isExtendedCommand(argv) {
 		a.syncQuotaSettings()
-		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		var cmdCtx context.Context
+		var stopSignals context.CancelFunc
+		if extendedCommandExcludesInterrupt(argv) {
+			cmdCtx, stopSignals = signal.NotifyContext(ctx, syscall.SIGTERM)
+		} else {
+			cmdCtx, stopSignals = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		}
 		defer stopSignals()
 		return a.runExtended(cmdCtx, argv)
 	}
@@ -169,7 +175,7 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 	}
 	a.reconciledAccounts = a.reconcileActiveSessionLoaded(ctx)
 	a.syncQuotaSettings()
-	if (command == "switch" || command == "remove") && args.account == "" && a.stdinTTY && a.stdoutTTY {
+	if (command == "switch" || command == "remove") && args.account == "" && !args.jsonOut && a.stdinTTY && a.stdoutTTY {
 		if command == "switch" {
 			return a.cmdSwitch(ctx, args)
 		}
@@ -235,7 +241,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--switch] [--remove ACCOUNT] [--status] [--logout]
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
-                 doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,watch,
+                 doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,click-handler,click-debug,watch,
                  history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,recover,watchdog,install-agy,colab,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
@@ -283,6 +289,31 @@ Most extended commands support --json. Secret backup passphrases can be read
 from stdin with --passphrase-stdin.`)
 }
 
+var cliBoolFlags = map[string]bool{
+	"-h": true, "--help": true,
+	"-v": true, "--version": true,
+	"--verbose": true, "--refresh": true, "--force": true, "--json": true,
+	"--restart-ide": true, "--no-restart-ide": true,
+	"--add": true, "--list": true, "--next": true, "--auto-rotate": true,
+	"--switch": true, "--status": true, "--logout": true,
+	"--once": true, "--apply": true, "--merge": true, "--open": true,
+	"--include-secrets": true, "--passphrase-stdin": true,
+	"--auto-swap": true, "--clear": true, "--live": true,
+	"--colab": true, "--legacy": true, "--plain": true,
+	"--no-color": true, "--events-only": true,
+}
+
+func parseCLIInlineBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func expandFlagEquals(argv []string) []string {
 	out := make([]string, 0, len(argv))
 	for i, arg := range argv {
@@ -292,6 +323,10 @@ func expandFlagEquals(argv []string) []string {
 		}
 		if strings.HasPrefix(arg, "--") {
 			if name, val, ok := strings.Cut(arg, "="); ok && name != "--" {
+				if cliBoolFlags[name] {
+					out = append(out, arg)
+					continue
+				}
 				out = append(out, name, val)
 				continue
 			}
@@ -332,6 +367,46 @@ func parseCLI(argv []string) (cliArgs, error) {
 				return "", fmt.Errorf("argument %s requires a value", arg)
 			}
 			return argv[i], nil
+		}
+		if name, rawVal, hasEq := strings.Cut(arg, "="); hasEq && cliBoolFlags[name] {
+			val, valid := parseCLIInlineBool(rawVal)
+			if !valid {
+				return result, fmt.Errorf("invalid boolean value %q for %s", rawVal, name)
+			}
+			switch name {
+			case "-h", "--help":
+				result.help = val
+			case "-v", "--version":
+				result.version = val
+			case "--verbose":
+				result.verbose = val
+			case "--refresh":
+				result.refresh = val
+			case "--force":
+				result.force = val
+			case "--json":
+				result.jsonOut = val
+			case "--restart-ide":
+				result.restartIDE = val
+			case "--no-restart-ide":
+				result.noRestartIDE = val
+			case "--add":
+				result.legacyAdd = val
+			case "--list":
+				result.legacyList = val
+			case "--next", "--auto-rotate":
+				result.legacyNext = val
+			case "--switch":
+				result.legacySwitch = val
+			case "--status":
+				result.legacyStatus = val
+			case "--logout":
+				result.legacyLogout = val
+			default:
+				return result, fmt.Errorf("unrecognized argument: %s", arg)
+			}
+			i++
+			continue
 		}
 		switch arg {
 		case "-h", "--help":

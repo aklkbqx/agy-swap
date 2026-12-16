@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestEvaluateLocalSessionBudgetThresholds(t *testing.T) {
@@ -438,5 +440,74 @@ func TestCmdRunNowHardBlocksWithExit75UnlessForced(t *testing.T) {
 	f.errOut.Reset()
 	if code := f.a.Run(context.Background(), []string{"run", "--force", "--target", "agy", "--", "--version"}); code != 0 {
 		t.Fatalf("expected --force to bypass hard block (exit 0), got %d (stderr=%q)", code, f.errOut.String())
+	}
+}
+
+func TestRemoveSessionStateFileSerializesWithUpdateSessionStateFields(t *testing.T) {
+	paths := testPaths(t)
+	pid := 54321
+	if err := WriteSessionStateFile(paths, SessionStateRecord{PID: pid, State: "active"}); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = UpdateSessionStateFields(paths, pid, func(rec *SessionStateRecord) {
+			close(entered)
+			<-release
+			rec.Account = "updated@example.invalid"
+		})
+	}()
+	<-entered
+	removed := make(chan error, 1)
+	go func() {
+		removed <- RemoveSessionStateFile(paths, pid)
+	}()
+	select {
+	case <-removed:
+		t.Fatal("RemoveSessionStateFile returned while UpdateSessionStateFields still held lock")
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	wg.Wait()
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readSessionStateRecordForPID(paths, pid); ok {
+		t.Fatal("session state file was recreated after RemoveSessionStateFile")
+	}
+}
+
+func TestSessionStateLockMapReclaimsIdleEntries(t *testing.T) {
+	paths := testPaths(t)
+	for pid := 60000; pid < 60020; pid++ {
+		if err := WriteSessionStateFile(paths, SessionStateRecord{PID: pid, State: "active"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := UpdateSessionStateFields(paths, pid, func(rec *SessionStateRecord) { rec.State = "idle" }); err != nil {
+			t.Fatal(err)
+		}
+		if err := RemoveSessionStateFile(paths, pid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessionStateLocksMu.Lock()
+	remaining := len(sessionStateLocks)
+	sessionStateLocksMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected 0 leaked lock entries after idle release, got %d", remaining)
+	}
+}
+
+func TestEvaluateLocalSessionBudgetWithMemoryHonorsUnsupported(t *testing.T) {
+	b := evaluateLocalSessionBudgetWithMemory(10, 5, HostMemorySnapshot{Supported: false, CompressorMB: 9999}, 6, 3072)
+	if b.Supported {
+		t.Fatalf("expected Supported=false when mem.Supported=false, got %+v", b)
+	}
+	if b.OverBudget {
+		t.Fatalf("expected OverBudget=false when host memory is unsupported, got %+v", b)
 	}
 }

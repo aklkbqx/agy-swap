@@ -170,8 +170,16 @@ func InstallSettingsWithOptions(settingsPath, binPath string, stackWithDefault, 
 	}
 
 	cmd := cleanBin
+	isSwap := strings.Contains(strings.ToLower(filepath.Base(cleanBin)), "agy-swap")
 	if !rawCommand {
 		cmd = BuildStatusLineCommand(cleanBin, goos)
+	} else if isSwap {
+		if goos == "windows" {
+			cmd = fmt.Sprintf("%q statusline render", cleanBin)
+		} else {
+			sq := "'" + strings.ReplaceAll(cleanBin, "'", `'\''`) + "'"
+			cmd = sq + " statusline render"
+		}
 	}
 
 	enabled := true

@@ -215,3 +215,21 @@ func TestWarmVaultCacheWithSeedSkipsAlreadyProbedRefs(t *testing.T) {
 		t.Fatalf("ref-2 queried %d times, want 1", vault.calls["ref-2"])
 	}
 }
+
+func TestSetAccountsWithVaultCachePreservesOnNilArgs(t *testing.T) {
+	accs := NewAccounts()
+	accs.Set("a@example.com", Account{"email": "a@example.com"})
+	state := newTUIState(accs, "")
+	state.setAccountsWithVaultCache(nil, map[string]bool{"ref-1": true})
+	if !state.vaultCache["ref-1"] {
+		t.Fatalf("expected initial vaultCache set, got %+v", state.vaultCache)
+	}
+	state.setAccountsWithVaultCache(nil, nil)
+	if !state.vaultCache["ref-1"] {
+		t.Fatalf("expected nil/nil update to preserve existing vaultCache, got %+v", state.vaultCache)
+	}
+	state.setAccountsWithVaultCache(accs, nil)
+	if state.vaultCache != nil {
+		t.Fatalf("expected new accounts with nil vaultCache to reset cache, got %+v", state.vaultCache)
+	}
+}

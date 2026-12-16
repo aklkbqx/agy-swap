@@ -529,7 +529,7 @@ func TestAutoSwapReauthRequiredExcludedAndRapid429NoSilentBypass(t *testing.T) {
 	t.Run("unsaved sessionEmail matching LastSwapEmail does not bypass rapidPostSwap429Window on skipDwell or drift", func(t *testing.T) {
 		a, _, _ := newPhaseTestApp(t)
 		accs := NewAccounts()
-		accs.Set("acct-a@example.invalid", seedFamilyQuotaAccount("acct-a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 10, 10, now))
+		accs.Set("acct-a@example.invalid", seedFamilyQuotaAccount("acct-a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 4, 4, now))
 		accs.Set("acct-c@example.invalid", seedFamilyQuotaAccount("acct-c@example.invalid", "g1-ultra-tier", "Google AI Ultra", 90, 90, now))
 		if err := a.store.Save(accs); err != nil {
 			t.Fatal(err)

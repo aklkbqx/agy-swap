@@ -122,6 +122,21 @@ func ensureCookedTerminal(in io.Reader, out io.Writer) {
 	}
 }
 
+func resetChildTerminalModes(out io.Writer) {
+	outFile, ok := out.(*os.File)
+	if !ok {
+		return
+	}
+	h := windows.Handle(outFile.Fd())
+	var mode uint32
+	if windows.GetConsoleMode(h, &mode) != nil {
+		return
+	}
+	_ = windows.SetConsoleMode(h, sanitizeWindowsCookedOutputMode(mode)|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+	_, _ = fmt.Fprint(out, childTerminalResetSeq)
+	_ = windows.SetConsoleMode(h, sanitizeWindowsCookedOutputMode(mode))
+}
+
 func resetPlatformInputState() {
 	windowsInputDecoderMu.Lock()
 	windowsSharedInputDecoder.reset()

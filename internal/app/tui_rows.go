@@ -686,15 +686,22 @@ func (a *Application) tuiHorizonAllTabularRows(state *tuiState, rowW int, lang s
 // tuiHorizonTabularRowsHits renders Horizon v7's single-line tabular account ledger
 // (`▎`, glyph, name, email, tier, Gemini rail, C/G rail, reset duration, localized state).
 func (a *Application) tuiHorizonTabularRowsHits(state *tuiState, width, maxRows int, commit bool) (rows, hits []string) {
+	rows, hits, _ = a.tuiHorizonTabularRowsHitsWidth(state, width, maxRows, commit)
+	return rows, hits
+}
+
+func (a *Application) tuiHorizonTabularRowsHitsWidth(state *tuiState, width, maxRows int, commit bool) (rows, hits []string, rowW int) {
 	width = maxInt(1, width)
+	rowW = width
 	if maxRows <= 0 || state == nil || len(state.visibleEmails()) == 0 {
-		return nil, nil
+		return nil, nil, rowW
 	}
 	lang := tuiStateLang(state)
 	now := a.renderTime()
-	rows, hits = a.tuiHorizonAllTabularRows(state, width, lang, now)
+	rows, hits = a.tuiHorizonAllTabularRows(state, rowW, lang, now)
 	if len(rows) > maxRows && width > 12 {
-		rows, hits = a.tuiHorizonAllTabularRows(state, width-2, lang, now)
+		rowW = width - 2
+		rows, hits = a.tuiHorizonAllTabularRows(state, rowW, lang, now)
 	}
 	selIdx := -1
 	for i, email := range hits {
@@ -706,13 +713,13 @@ func (a *Application) tuiHorizonTabularRowsHits(state *tuiState, width, maxRows 
 	focusTop := tuiScrollFocusTop(hits, selIdx, maxRows)
 	offset := state.scrollTo("list", state.selectedEmail, focusTop, selIdx+1, len(rows), maxRows, commit)
 	if len(rows) <= maxRows {
-		return rows, hits
+		return rows, hits, rowW
 	}
 	hits = hits[offset:minInt(len(hits), offset+maxRows)]
 	if width > 12 {
-		return a.tuiScrollWindow(rows, offset, maxRows, width), hits
+		return a.tuiScrollWindow(rows, offset, maxRows, width), hits, rowW
 	}
-	return rows[offset:minInt(len(rows), offset+maxRows)], hits
+	return rows[offset:minInt(len(rows), offset+maxRows)], hits, rowW
 }
 
 func (a *Application) tuiHorizonCompactRow(state *tuiState, email, lang string, rowW int, now time.Time) string {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -233,5 +234,98 @@ func TestRecoverAuthMismatchRespectsUnusableManualSwitchOnDisk(t *testing.T) {
 	}
 	if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "manual@example.invalid") {
 		t.Fatalf("manual switch on disk was overwritten: got %q, want manual@example.invalid", got)
+	}
+}
+
+func TestReconcileBootGateTargetDriftStripsUnauthorizedResume(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	a, _, _ := newPhaseTestApp(t)
+	accs := NewAccounts()
+	accA := seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+	accB := seedFamilyQuotaAccount("b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+	accs.Set("a@example.invalid", accA)
+	accs.Set("b@example.invalid", accB)
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	a.recordConversationOwner("conv-owned-a", "a@example.invalid", now)
+	a.recordConversationOwner("conv-owned-b", "b@example.invalid", now)
+
+	settings := defaultSettings()
+	settings.AutoSwap.HandoffMode = "resume"
+	settings.AutoSwap.AllowCrossAccountResume = false
+	s := &runNowSession{settings: settings, handoffMode: "resume"}
+
+	args := []string{"--resume", "conv-owned-a", "-r=conv-2", "--conversation", "conv-3", "--model", "gemini-4-neon", "-i", "keep-me"}
+	gotArgs, driftFrom := a.reconcileBootGateTargetDrift(s, args, "a@example.invalid", "b@example.invalid", now)
+	if driftFrom != "a@example.invalid" {
+		t.Fatalf("driftFrom = %q, want a@example.invalid", driftFrom)
+	}
+	if slices.Contains(gotArgs, "--resume") || slices.Contains(gotArgs, "conv-owned-a") ||
+		slices.Contains(gotArgs, "-r=conv-2") || slices.Contains(gotArgs, "--conversation") {
+		t.Fatalf("expected unauthorized resume/conversation flags stripped, got %v", gotArgs)
+	}
+	if !slices.Contains(gotArgs, "-i") || !slices.Contains(gotArgs, "keep-me") {
+		t.Fatalf("expected non-resume flags preserved, got %v", gotArgs)
+	}
+
+	ownArgs := []string{"--resume", "conv-owned-b", "-i", "keep-me"}
+	keptArgs, _ := a.reconcileBootGateTargetDrift(s, ownArgs, "a@example.invalid", "b@example.invalid", now)
+	if !slices.Contains(keptArgs, "--resume") || !slices.Contains(keptArgs, "conv-owned-b") {
+		t.Fatalf("expected owned conversation resume preserved on drift, got %v", keptArgs)
+	}
+}
+
+func TestApplyRecovery429CooldownAnchorsToChildExitedAt(t *testing.T) {
+	origNow := autoSwapNow
+	exitedAt := time.Now().UTC().Truncate(time.Second)
+	now := exitedAt.Add(5 * time.Minute)
+	autoSwapNow = func() time.Time { return now }
+	t.Cleanup(func() { autoSwapNow = origNow })
+
+	a, _, _ := newPhaseTestApp(t)
+	accs := NewAccounts()
+	accs.Set("a@example.invalid", seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 50, 90, exitedAt))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := a.loadSettings()
+	s := &runNowSession{settings: settings}
+	child := runChildOutcome{
+		Class:             agyErrClassQuota,
+		Family:            "gemini",
+		ActiveModelFamily: "gemini",
+		Label:             "Gemini 4 Neon",
+		ResetIn:           time.Hour,
+		ExitedAt:          exitedAt,
+	}
+	a.applyRecovery429Cooldown(s, child, "a@example.invalid")
+
+	reloaded, err := a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitAtExit, ok := accountCooldown(reloaded.ByEmail["a@example.invalid"], exitedAt, "gemini")
+	if !ok || waitAtExit < 59*time.Minute || waitAtExit > 61*time.Minute {
+		t.Fatalf("cooldown relative to ExitedAt = %v (ok=%v), want ~1h", waitAtExit, ok)
+	}
+}
+
+func TestStartHandoffBriefWithSetCancelledContextReturnsEarly(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	s := &runNowSession{
+		settings: defaultSettings(),
+		cwd:      t.TempDir(),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	briefCh := a.startHandoffBriefWithSet(ctx, s, "conv-cancel", "", HandoffRedactionSet{}, false)
+	select {
+	case msg := <-briefCh:
+		if !errors.Is(msg.err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got err=%v", msg.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("startHandoffBriefWithSet with cancelled ctx hung")
 	}
 }

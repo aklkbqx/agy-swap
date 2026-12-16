@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.1
+
+### Fixes
+
+- Stop premature auto-swaps when disk credentials already hold a healthy active account: adopt the active on-disk account during quota resolution instead of treating it as an untracked mismatch, and keep manual switches past the 15-minute lock window from triggering false session-hijack resets.
+- Harden supervised auto-swap recovery, proactive compaction, session budgets, boot-gate locking, PTY handoffs, and pre-OOM watchdog handling across interactive, non-interactive, and multi-terminal sessions.
+- Tighten local security and storage durability: use atomic file writes and restricted permissions across vault, backups, OAuth tokens, logs, history, and HUD IPC directories, tighten signed `agy-swap://` click validation and update checks, and harden daemon provider adapters and WebSocket supervision.
+- Improve CLI, TUI, statusline HUD, TUI Studio, and read-only Colab fleet monitoring reliability across flag parsing, terminal state restoration, quota cache refreshes, and live probe timeouts.
+- Harden `install.sh`, `install.ps1`, and release verification helpers for cross-platform installs and clean release metadata checks.
+- Website update: tighten interactive guides, runtime walkthrough, install tabs, client telemetry handling, SEO checks, and synchronize all five locales, metadata, and generated terminal frames to v3.1.1.
+
 ## 3.1.0
 
 ### Changes

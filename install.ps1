@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.1.0' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.1.1' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -26,23 +26,28 @@ if ($Version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
   throw "Invalid release version: $Version"
 }
 $asset = "agy-swap_${tag}_windows_${arch}.exe"
-$base = if ([string]::IsNullOrWhiteSpace($env:AGY_SWAP_RELEASE_MIRROR)) {
-  "https://github.com/aklkbqx/agy-swap/releases/download/$tag"
+$bases = if ([string]::IsNullOrWhiteSpace($env:AGY_SWAP_RELEASE_MIRROR)) {
+  @("https://github.com/aklkbqx/agy-swap/releases/download/$tag")
 } else {
   $mirror = $env:AGY_SWAP_RELEASE_MIRROR.Trim().TrimEnd('/')
   if ($mirror -notmatch '^https://') {
     throw "AGY_SWAP_RELEASE_MIRROR must use https://: $mirror"
   }
-  $mirror
+  if ($mirror.EndsWith("/$tag")) {
+    @($mirror)
+  } else {
+    @("$mirror/$tag", $mirror)
+  }
 }
-$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-swap-install-" + [guid]::NewGuid().ToString('N'))
 $target = Join-Path $TargetDir 'agy-swap.exe'
-$backup = "$target.bak"
+$tmp = $null
 $prevCertCallback = $null
 $overrodeCertCallback = $false
 
 try {
-  New-Item -ItemType Directory -Force -Path $tmp, $TargetDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+  $tmp = Join-Path $TargetDir (".agy-swap-install-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $tmp | Out-Null
   Write-Host "[info] Installing agy-swap $tag for windows/$arch..." -ForegroundColor Cyan
   Write-Host "  Downloading release binary from GitHub..." -ForegroundColor Gray
 
@@ -57,8 +62,21 @@ try {
     }
   }
 
-  Invoke-WebRequest -Uri "$base/checksums.txt" -OutFile (Join-Path $tmp 'checksums.txt') @iwrParams
-  Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset) @iwrParams
+  $downloaded = $false
+  $lastDownloadErr = $null
+  foreach ($base in $bases) {
+    try {
+      Invoke-WebRequest -Uri "$base/checksums.txt" -OutFile (Join-Path $tmp 'checksums.txt') @iwrParams
+      Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset) @iwrParams
+      $downloaded = $true
+      break
+    } catch {
+      $lastDownloadErr = $_
+    }
+  }
+  if (-not $downloaded) {
+    throw $lastDownloadErr
+  }
 
   $line = Get-Content (Join-Path $tmp 'checksums.txt') | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
   if (-not $line) { throw "Checksum entry for $asset was not found" }
@@ -78,13 +96,17 @@ try {
   }
   Write-Host "  [ok] Binary self-test passed: $reportedVersion" -ForegroundColor Green
 
-  if (Test-Path $target) { Copy-Item $target $backup -Force }
+  $oldTarget = "$target.old"
+  if (Test-Path $oldTarget) { Remove-Item $oldTarget -Force -ErrorAction SilentlyContinue }
+  if (Test-Path $target) {
+    Move-Item $target $oldTarget -Force
+  }
   try {
     Move-Item (Join-Path $tmp $asset) $target -Force
-    if (Test-Path $backup) { Remove-Item $backup -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $oldTarget) { Remove-Item $oldTarget -Force -ErrorAction SilentlyContinue }
   } catch {
-    if (Test-Path $backup) {
-      try { Copy-Item $backup $target -Force } catch {}
+    if ((Test-Path $oldTarget) -and -not (Test-Path $target)) {
+      try { Move-Item $oldTarget $target -Force } catch {}
     }
     throw
   }
@@ -120,12 +142,7 @@ try {
   $existingCmds = @(Get-Command agy-swap.exe -All -ErrorAction SilentlyContinue)
   foreach ($cmd in $existingCmds) {
     if ($cmd.Source -and ([System.IO.Path]::GetFullPath($cmd.Source) -ine $canonicalTarget) -and (Test-Path $cmd.Source)) {
-      try {
-        Remove-Item $cmd.Source -Force -ErrorAction Stop
-        Write-Host "  [ok] Removed shadowed binary at $($cmd.Source)" -ForegroundColor Yellow
-      } catch {
-        Write-Host "  [warn] Another agy-swap.exe exists at $($cmd.Source) and could not be removed" -ForegroundColor Yellow
-      }
+      Write-Host "  [warn] Another agy-swap.exe exists on PATH at $($cmd.Source) (may shadow $target)" -ForegroundColor Yellow
     }
   }
 
@@ -135,10 +152,10 @@ try {
 } catch {
   Write-Host "`nError during installation: $_" -ForegroundColor Red
   Write-Host "If you are behind a corporate proxy or VPN with custom SSL inspection, try:" -ForegroundColor Yellow
-  Write-Host "  `$env:AGY_SWAP_INSECURE='1'; irm https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 | iex" -ForegroundColor Gray
-  Write-Host "  or compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
+  Write-Host "  1) Supply a release mirror or download with curl.exe: curl.exe -fsSL https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 -o install.ps1; `$env:AGY_SWAP_INSECURE='1'; .\install.ps1" -ForegroundColor Gray
+  Write-Host "  2) Or compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
   exit 1
 } finally {
   if ($overrodeCertCallback) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCallback }
-  if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($tmp -and (Test-Path $tmp)) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }

@@ -236,6 +236,10 @@ func (s *tuiState) formKey(key string) (submit, cancel bool) {
 }
 
 func (a *Application) tuiPaletteLines(state *tuiState, width int) []string {
+	return a.tuiPaletteContent(state, width, 0)
+}
+
+func (a *Application) tuiPaletteContent(state *tuiState, width, maxRows int) []string {
 	lang := tuiStateLang(state)
 	p := a.p
 	muted := p.muted()
@@ -253,60 +257,81 @@ func (a *Application) tuiPaletteLines(state *tuiState, width int) []string {
 	if p.WellBg != "" {
 		wellLine = p.WellBg + strings.ReplaceAll(wellLine, p.Reset, p.Reset+p.WellBg) + p.Reset
 	}
-	lines := []string{titleRow, "", wellLine, ""}
-	// paletteRows is the action each line runs when clicked, -1 for none.
-	state.paletteRows = []int{-1, -1, -1, -1}
+	baseLines := []string{titleRow, "", wellLine, ""}
 	if len(items) == 0 {
-		return append(lines, muted+"No matching actions"+p.Reset)
+		state.paletteRows = []int{-1, -1, -1, -1}
+		return append(baseLines, muted+"No matching actions"+p.Reset)
 	}
-	visibleCount := 8
-	start := maxInt(0, state.paletteIndex-3)
-	end := minInt(len(items), start+visibleCount)
-	if end-start < visibleCount {
-		start = maxInt(0, end-visibleCount)
-	}
-	lastSection := ""
-	for index := start; index < end; index++ {
-		item := items[index]
-		if item.Section != lastSection {
-			lines = append(lines, p.Gray+p.Bold+strings.ToUpper(tuiText(item.Section))+p.Reset)
-			state.paletteRows = append(state.paletteRows, -1)
-			lastSection = item.Section
+
+	buildForCount := func(visibleCount int) ([]string, []int) {
+		lines := append([]string(nil), baseLines...)
+		paletteRows := []int{-1, -1, -1, -1}
+		start := maxInt(0, state.paletteIndex-maxInt(0, visibleCount/2-1))
+		end := minInt(len(items), start+visibleCount)
+		if end-start < visibleCount {
+			start = maxInt(0, end-visibleCount)
 		}
-		sel := index == state.paletteIndex
-		marker := "  "
-		if sel {
-			marker = accent + p.Bold + tuiSelectionBar + " " + p.Reset
+		if state.paletteIndex < start {
+			start = state.paletteIndex
+			end = minInt(len(items), start+visibleCount)
+		} else if state.paletteIndex >= end {
+			end = state.paletteIndex + 1
+			start = maxInt(0, end-visibleCount)
 		}
-		color := p.White
-		if !sel {
-			color = p.secondary()
-		}
-		if !item.Enabled {
-			color = muted
-		}
-		shortcut := ""
-		if item.Shortcut != "" {
-			scColor := muted
-			if sel || item.Shortcut == "L" {
-				scColor = accent + p.Bold
+		lastSection := ""
+		for index := start; index < end; index++ {
+			item := items[index]
+			if item.Section != lastSection {
+				lines = append(lines, p.Gray+p.Bold+strings.ToUpper(tuiText(item.Section))+p.Reset)
+				paletteRows = append(paletteRows, -1)
+				lastSection = item.Section
 			}
-			shortcut = scColor + "[" + item.Shortcut + "]" + p.Reset
+			sel := index == state.paletteIndex
+			marker := "  "
+			if sel {
+				marker = accent + p.Bold + tuiSelectionBar + " " + p.Reset
+			}
+			color := p.White
+			if !sel {
+				color = p.secondary()
+			}
+			if !item.Enabled {
+				color = muted
+			}
+			shortcut := ""
+			if item.Shortcut != "" {
+				scColor := muted
+				if sel || item.Shortcut == "L" {
+					scColor = accent + p.Bold
+				}
+				shortcut = scColor + "[" + item.Shortcut + "]" + p.Reset
+			}
+			mainLine := rowSpread(marker+color+tuiText(item.Label)+p.Reset, shortcut, rowW, p)
+			descLine := fitVisible("   "+muted+tuiText(item.Description)+p.Reset, rowW, p)
+			if sel && p.SelectBg != "" {
+				mainLine = p.SelectBg + strings.ReplaceAll(mainLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
+				descLine = p.SelectBg + strings.ReplaceAll(descLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
+			}
+			lines = append(lines, mainLine, descLine)
+			if item.Enabled {
+				paletteRows = append(paletteRows, index, index)
+			} else {
+				paletteRows = append(paletteRows, -1, -1)
+			}
 		}
-		mainLine := rowSpread(marker+color+tuiText(item.Label)+p.Reset, shortcut, rowW, p)
-		descLine := fitVisible("   "+muted+tuiText(item.Description)+p.Reset, rowW, p)
-		if sel && p.SelectBg != "" {
-			mainLine = p.SelectBg + strings.ReplaceAll(mainLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
-			descLine = p.SelectBg + strings.ReplaceAll(descLine, p.Reset, p.Reset+p.SelectBg) + p.Reset
-		}
-		lines = append(lines, mainLine, descLine)
-		if item.Enabled {
-			state.paletteRows = append(state.paletteRows, index, index)
-		} else {
-			state.paletteRows = append(state.paletteRows, -1, -1)
+		lines = append(lines, "", muted+tuiT(lang, "palette_footer")+p.Reset)
+		return lines, paletteRows
+	}
+
+	visibleCount := minInt(8, len(items))
+	lines, paletteRows := buildForCount(visibleCount)
+	if maxRows > 0 {
+		for visibleCount > 1 && len(lines) > maxRows {
+			visibleCount--
+			lines, paletteRows = buildForCount(visibleCount)
 		}
 	}
-	lines = append(lines, "", muted+tuiT(lang, "palette_footer")+p.Reset)
+	state.paletteRows = paletteRows
 	for i := range lines {
 		lines[i] = fitVisible(lines[i], rowW, p)
 	}
@@ -440,7 +465,8 @@ func (a *Application) tuiFormContent(state *tuiState, width, maxRows int) ([]str
 			value += " " + muted + "◂▸" + a.p.Reset
 		}
 		row := len(lines)
-		line := marker + firstString(a.p.Blue, a.p.Cyan) + tuiText(field.Label) + a.p.Reset + "  " + fitVisible(value, maxInt(10, width-28), a.p)
+		valW := maxInt(8, rowW-2-visibleWidth(tuiText(field.Label))-2)
+		line := marker + firstString(a.p.Blue, a.p.Cyan) + tuiText(field.Label) + a.p.Reset + "  " + fitVisible(value, valW, a.p)
 		if sel && a.p.SelectBg != "" {
 			line = a.p.SelectBg + strings.ReplaceAll(fitVisible(line, rowW, a.p), a.p.Reset, a.p.Reset+a.p.SelectBg) + a.p.Reset
 		} else if hov && a.p.WellBg != "" {
@@ -465,7 +491,7 @@ func (a *Application) tuiFormContent(state *tuiState, width, maxRows int) ([]str
 	hits = append(hits, btnHits...)
 	lines = append(lines, a.p.Gray+"↑↓ Field  ←→ Choose  ^S Save  Esc Cancel"+a.p.Reset)
 	for i := range lines {
-		lines[i] = truncateVisible(lines[i], maxInt(18, width-8), a.p)
+		lines[i] = truncateVisible(lines[i], rowW, a.p)
 	}
 	return lines, hits
 }
@@ -846,17 +872,21 @@ func (a *Application) tuiDoctorViewContent(state *tuiState, width, height int) (
 		var rows []string
 		var colHits []tuiHit
 		if verEmail != "" {
+			innerW := colW
+			if p.PanelBg == "" {
+				innerW = maxInt(1, colW-4)
+			}
 			linkBtn := ""
 			if verHasURL && p.Blue != "" {
 				linkBtn = tuiAsBackground(p.Blue) + tuiAsForeground(firstString(p.WellBg, firstString(p.BodyBg, "\x1b[48;5;232m"))) + p.Bold + " w Link " + p.Reset
 			}
-			line1 := fitVisible("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, colW, p)
+			line1 := fitVisible("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, innerW, p)
 			if linkBtn != "" {
-				line1 = rowSpread("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, linkBtn+" ", colW, p)
+				line1 = rowSpread("  "+p.Red+p.Bold+verName+" · "+tuiT(lang, "verify_banner_title")+p.Reset, linkBtn+" ", innerW, p)
 				btnW := visibleWidth(linkBtn)
-				colHits = append(colHits, tuiHit{kind: hitAction, key: "key:w", index: 3, top: 0, bottom: 2, left: maxInt(0, colW-btnW-2), right: colW})
+				colHits = append(colHits, tuiHit{kind: hitAction, key: "key:w", index: 3, top: 0, bottom: 2, left: maxInt(0, innerW-btnW-2), right: colW})
 			}
-			line2 := fitVisible("  "+p.secondary()+"Google check: "+verEmail+p.Reset, colW, p)
+			line2 := fitVisible("  "+p.secondary()+"Google check: "+verEmail+p.Reset, innerW, p)
 			rows = append(rows, tuiWrapPanelSurface(p, []string{line1, line2}, colW, p.Red)...)
 			rows = append(rows, "")
 		}
@@ -942,10 +972,14 @@ func (a *Application) tuiDoctorViewContent(state *tuiState, width, height int) (
 	if tuiUseASCII(os.Getenv) {
 		capsLabel += " · ASCII"
 	}
+	cardInnerW := rightW
+	if p.PanelBg == "" {
+		cardInnerW = maxInt(1, rightW-4)
+	}
 	cardRows := []string{
-		rowSpread("  "+accent+p.Bold+"Motion"+p.Reset+"      "+p.secondary()+motionMode+p.Reset, accent+"[M]"+p.Reset+"  ", rightW, p),
+		rowSpread("  "+accent+p.Bold+"Motion"+p.Reset+"      "+p.secondary()+motionMode+p.Reset, accent+"[M]"+p.Reset+"  ", cardInnerW, p),
 		"  " + p.Gray + "Sync sweep  " + p.Reset + p.secondary() + "Row 3 shimmer while refreshing only" + p.Reset,
-		rowSpread("  "+accent+p.Bold+"Language"+p.Reset+"    "+p.secondary()+strings.ToUpper(lang)+" · live EN/TH/JA/KO/ZH"+p.Reset, accent+"[L]"+p.Reset+"  ", rightW, p),
+		rowSpread("  "+accent+p.Bold+"Language"+p.Reset+"    "+p.secondary()+strings.ToUpper(lang)+" · live EN/TH/JA/KO/ZH"+p.Reset, accent+"[L]"+p.Reset+"  ", cardInnerW, p),
 		"  " + p.Gray + "Auto-swap   " + p.Reset + p.secondary() + fmt.Sprintf("Sticky armed below %d%% reserve", maxInt(5, state.settings.AutoSwap.SwitchOutPct)) + p.Reset,
 		"  " + p.Gray + "Frame sync  " + p.Reset + p.secondary() + capsLabel + p.Reset,
 	}

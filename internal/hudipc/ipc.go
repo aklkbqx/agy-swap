@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -29,7 +28,7 @@ func ResolveHUDStateDir(getenv func(string) string) string {
 	if cacheBase, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheBase) != "" {
 		return filepath.Join(cacheBase, "agy-statusline")
 	}
-	return filepath.Join(os.TempDir(), fmt.Sprintf("agy-statusline-%d", os.Getuid()))
+	return ensurePrivateHUDStateDir(filepath.Join(os.TempDir(), fmt.Sprintf("agy-statusline-%d", os.Getuid())))
 }
 
 const (
@@ -41,8 +40,6 @@ const (
 
 	hitMapVersion = 1
 )
-
-var tmpSeq atomic.Uint64
 
 // ClickAction represents a validated parsed agy-swap:// click URI.
 type ClickAction struct {
@@ -163,11 +160,12 @@ func LoadOrCreateClickSecret(swapDir string) ([]byte, error) {
 	}
 	encoded := hex.EncodeToString(rnd[:]) + "\n"
 
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", p, os.Getpid(), tmpSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(p), ".tmp-click-secret-*")
 	if err != nil {
 		return nil, err
 	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
 	if _, writeErr := f.WriteString(encoded); writeErr != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)
@@ -471,11 +469,12 @@ func writeJSONAtomicFile(path string, value any) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), tmpSeq.Add(1))
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
 	if _, err := f.Write(raw); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)

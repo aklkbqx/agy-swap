@@ -534,3 +534,76 @@ func TestProactiveSwapPossibleZeroNetwork(t *testing.T) {
 		t.Fatalf("proactiveSwapPossible made %d HTTP calls, want 0", calls.Load())
 	}
 }
+
+func TestProactiveStaleSessionAdoptsDiskActiveBelowSwitchInPct(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	need := autoSwapNeed{
+		Family:            "gemini",
+		ActiveModelFamily: "gemini",
+		Model:             "Orchestrator (Neon)",
+		Class:             string(agyErrClassProactive),
+	}
+
+	setup := func(t *testing.T, diskPct float64) (*Application, *Accounts, AppSettings, *atomic.Int32) {
+		t.Helper()
+		a, _, _ := newPhaseTestApp(t)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			http.Error(w, "unexpected network call", http.StatusInternalServerError)
+		}))
+		t.Cleanup(srv.Close)
+		a.http.cloudAPI = srv.URL + "/v1internal:"
+
+		accs := NewAccounts()
+		stale := seedFamilyQuotaAccount("stale@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 90, now)
+		seedModelCatalog(stale, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("stale@example.invalid", stale)
+
+		disk := seedFamilyQuotaAccount("disk@example.invalid", "g1-ultra-tier", "Google AI Ultra", diskPct, 90, now)
+		seedModelCatalog(disk, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("disk@example.invalid", disk)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.Enabled = true
+		settings.AutoSwap.SwitchInPct = 25
+		settings.AutoSwap.SwitchOutPct = 5
+		settings.AutoSwap.MinDwellSeconds = 300
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-10 * time.Minute)),
+			LastSwapEmail: "disk@example.invalid",
+		})
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(disk, "token_data"), "disk@example.invalid")
+		return a, accs, settings, &calls
+	}
+
+	t.Run("adopts non-hijacked diskActive at 20% even with no >= 25% third candidate", func(t *testing.T) {
+		a, accs, settings, calls := setup(t, 20.0)
+		if !a.proactiveSwapPossible("stale@example.invalid", "", need, now) {
+			t.Fatal("proactiveSwapPossible must allow stale session to adopt healthy 20% diskActive")
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("proactiveSwapPossible made %d HTTP calls, want 0", calls.Load())
+		}
+		if !a.ensureProactiveSwapReadyFor(context.Background(), accs, settings, "stale@example.invalid", "", need, now) {
+			t.Fatal("ensureProactiveSwapReadyFor must allow stale session to adopt healthy 20% diskActive")
+		}
+	})
+
+	t.Run("stays quiet when diskActive is at switch_out_pct (5.0%)", func(t *testing.T) {
+		a, accs, settings, _ := setup(t, 5.0)
+		if a.proactiveSwapPossible("stale@example.invalid", "", need, now) {
+			t.Fatal("proactiveSwapPossible must not adopt diskActive at 5.0% (<= switch_out_pct)")
+		}
+		if a.ensureProactiveSwapReadyFor(context.Background(), accs, settings, "stale@example.invalid", "", need, now) {
+			t.Fatal("ensureProactiveSwapReadyFor must not adopt diskActive at 5.0% (<= switch_out_pct)")
+		}
+	})
+}

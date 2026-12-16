@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,6 +41,20 @@ func signalProcessTerm(pid int) error {
 		return err
 	}
 	return p.Kill()
+}
+
+func isIDEHubProcess(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "tasklist", "/FI", fmt.Sprintf("PID eq %d", pid), "/FO", "CSV", "/NH").Output()
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(string(out))
+	return strings.Contains(lower, "agy") || strings.Contains(lower, "antigravity") || strings.Contains(lower, "language_server")
 }
 
 func detectAntigravityIDERunning() bool {

@@ -18,7 +18,7 @@ func TestGeminiSecurityArgsUpdateInPlace(t *testing.T) {
 		t.Fatalf("set line = %q (must use -U -X <hex> without -A or plaintext token)", setLine)
 	}
 	createLine := geminiSecurityInteractiveLine("create", "stub-token")
-	if !strings.HasPrefix(createLine, "add-generic-password -a antigravity -s gemini -X ") || !strings.HasSuffix(strings.TrimSpace(createLine), "-A") || strings.Contains(createLine, "stub-token") {
+	if !strings.HasPrefix(createLine, "add-generic-password -a antigravity -s gemini -X ") || !strings.HasSuffix(strings.TrimSpace(createLine), "-T /usr/bin/security") || strings.Contains(createLine, "-A") || strings.Contains(createLine, "stub-token") {
 		t.Fatalf("create line = %q", createLine)
 	}
 	if got := strings.Join(geminiSecurityArgs("set", "stub-token"), " "); got != "-i" {
@@ -45,7 +45,7 @@ func TestPlatformCredentialSecurityStubFailure(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "args")
 	stub := filepath.Join(dir, "security")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shellQuote(logPath) + "\nprintf '\\n' >> " + shellQuote(logPath) + "\nexit 1\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shellQuote(logPath) + "\nif [ \"$1\" = \"-i\" ]; then\n  IFS= read -r line || true\n  printf 'stdin:%s\\n' \"$line\" >> " + shellQuote(logPath) + "\nfi\nprintf '\\n' >> " + shellQuote(logPath) + "\nexit 1\n"
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +84,9 @@ func TestPlatformCredentialSecurityStubFailure(t *testing.T) {
 	if calls[0] != "find-generic-password\n-a\nantigravity\n-s\ngemini" {
 		t.Fatalf("exists invocation =\n%s", calls[0])
 	}
-	if calls[1] != "add-generic-password\n-a\nantigravity\n-s\ngemini\n-w\nstub-token\n-A" {
-		t.Fatalf("create invocation =\n%s", calls[1])
+	wantCreate := "-i\nstdin:" + strings.TrimSpace(geminiSecurityInteractiveLine("create", "stub-token"))
+	if calls[1] != wantCreate {
+		t.Fatalf("create invocation =\n%s\nwant:\n%s", calls[1], wantCreate)
 	}
 	if calls[2] != "find-generic-password\n-a\nantigravity\n-s\ngemini\n-w" {
 		t.Fatalf("get invocation =\n%s", calls[2])
@@ -102,7 +103,7 @@ func securityStub(t *testing.T, findStatus int) func() []string {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "args")
 	stub := filepath.Join(dir, "security")
-	script := "#!/bin/sh\nprintf '%s ' \"$@\" >> " + shellQuote(logPath) + "\nprintf '\\n' >> " + shellQuote(logPath) +
+	script := "#!/bin/sh\n{\n  printf '%s ' \"$@\"\n  if [ \"$1\" = \"-i\" ]; then\n    IFS= read -r line || true\n    printf 'stdin:%s' \"$line\"\n  fi\n  printf '\\n'\n} >> " + shellQuote(logPath) +
 		"\nif [ \"$1\" = find-generic-password ]; then exit " + strconv.Itoa(findStatus) + "; fi\nexit 0\n"
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -129,13 +130,16 @@ func TestSwitchUpdatesAnExistingSessionItemWithoutTouchingItsAccess(t *testing.T
 		t.Fatal("set reported failure")
 	}
 	got := calls()
-	want := []string{"find-generic-password -a antigravity -s gemini", "add-generic-password -U -a antigravity -s gemini -w stub-token"}
+	want := []string{
+		"find-generic-password -a antigravity -s gemini",
+		"-i stdin:" + strings.TrimSpace(geminiSecurityInteractiveLine("set", "stub-token")),
+	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("security calls = %q, want %q", got, want)
 	}
 }
 
-func TestSwitchCreatesAMissingSessionItemOpenToAntigravity(t *testing.T) {
+func TestSwitchCreatesAMissingSessionItemRestrictedToSecurityBinary(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("gemini session credential uses /usr/bin/security on darwin")
 	}
@@ -144,7 +148,10 @@ func TestSwitchCreatesAMissingSessionItemOpenToAntigravity(t *testing.T) {
 		t.Fatal("set reported failure")
 	}
 	got := calls()
-	want := []string{"find-generic-password -a antigravity -s gemini", "add-generic-password -a antigravity -s gemini -w stub-token -A"}
+	want := []string{
+		"find-generic-password -a antigravity -s gemini",
+		"-i stdin:" + strings.TrimSpace(geminiSecurityInteractiveLine("create", "stub-token")),
+	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("security calls = %q, want %q", got, want)
 	}

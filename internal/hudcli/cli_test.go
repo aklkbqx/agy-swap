@@ -759,3 +759,27 @@ func TestDoctorAndInstallUninstallClickHandlerHooks(t *testing.T) {
 		t.Fatalf("expected uninstall hook to remove click handler, installed=%v out=%q", installed, stdout.String())
 	}
 }
+
+func TestInstallRawCommandAppendsStatuslineRenderForAgySwapBinary(t *testing.T) {
+	dir := t.TempDir()
+	settingsPath := filepath.Join(dir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := InstallSettingsWithOptions(settingsPath, "/usr/local/bin/agy-swap", true, true, "linux"); err != nil {
+		t.Fatalf("InstallSettingsWithOptions posix: %v", err)
+	}
+	rep := InspectSettings(settingsPath)
+	if !strings.Contains(rep.StatusLine.Command, "statusline render") {
+		t.Fatalf("raw command for agy-swap must invoke 'statusline render', got %q", rep.StatusLine.Command)
+	}
+
+	if err := InstallSettingsWithOptions(settingsPath, `C:\bin\agy-swap.exe`, true, true, "windows"); err != nil {
+		t.Fatalf("InstallSettingsWithOptions windows: %v", err)
+	}
+	repWin := InspectSettings(settingsPath)
+	if !strings.Contains(repWin.StatusLine.Command, "statusline render") {
+		t.Fatalf("raw command for agy-swap.exe must invoke 'statusline render', got %q", repWin.StatusLine.Command)
+	}
+}

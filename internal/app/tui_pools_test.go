@@ -256,3 +256,24 @@ func TestEffectivePoolResetStatesPicksTightestBucketAndLiveCooldownZeroesStaleSn
 		t.Fatalf("newer snapshot must supersede older log limit: got %+v", poolsFresh)
 	}
 }
+
+func TestAvatarUTF8AndAccountStatusEarlierResetWithZeroFirst(t *testing.T) {
+	if got := avatar("", "élan@example.com", false); got != "[ÉL]" {
+		t.Fatalf("avatar non-ASCII email = %q, want [ÉL]", got)
+	}
+
+	// Group 0 has zero reset_at; group 1 has an earlier active reset_at that should be surfaced.
+	acc := poolAccount(
+		map[string]any{
+			"id": "gemini",
+			"buckets": []any{
+				map[string]any{"id": "weekly", "window": "weekly", "remaining_fraction": 0.0},
+			},
+		},
+		poolGroup("third_party", "Claude and GPT models", poolBucket("5h", 0.0, 2*time.Hour)),
+	)
+	got := accountStatus(acc, palette{}, poolNow)
+	if !strings.Contains(got, "Limited") || !strings.Contains(got, "resets in") {
+		t.Fatalf("accountStatus = %q, want Limited with reset duration from group 1", got)
+	}
+}

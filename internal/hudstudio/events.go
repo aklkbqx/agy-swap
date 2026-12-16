@@ -43,14 +43,14 @@ func (m *Model) handleOverlayEvent(ev InputEvent) (handled bool, dirty bool) {
 	switch ev.Kind {
 	case KeyRune:
 		switch ev.Rune {
-		case 's', 'S':
+		case 's', 'S', 'y', 'Y':
 			if m.saveConfig() {
 				m.shouldQuit = true
 			} else {
 				m.confirmQuit = false
 			}
 			return true, true
-		case 'q', 'Q', 'y', 'Y':
+		case 'q', 'Q', 'd', 'D':
 			m.shouldQuit = true
 			return true, false
 		case 'n', 'N':
@@ -58,8 +58,12 @@ func (m *Model) handleOverlayEvent(ev InputEvent) (handled bool, dirty bool) {
 			return true, true
 		}
 	case KeyEnter:
-		m.shouldQuit = true
-		return true, false
+		if m.saveConfig() {
+			m.shouldQuit = true
+		} else {
+			m.confirmQuit = false
+		}
+		return true, true
 	case KeyEsc:
 		m.confirmQuit = false
 		return true, true
@@ -87,13 +91,13 @@ func (m *Model) handleMainEvent(ev InputEvent) bool {
 	case KeyUp, KeyDown, KeyPageUp, KeyPageDown, KeyHome, KeyEnd:
 		return m.handleNavEvent(ev.Kind)
 	case KeyLeft:
-		if m.isCardGridTab() && (m.activeTab == TabThemes || m.activeTab == TabLayouts) {
+		if m.cardGridStep() > 1 {
 			m.moveCursor(-1)
 			return true
 		}
 		return m.adjustCurrent(-1)
 	case KeyRight:
-		if m.isCardGridTab() && (m.activeTab == TabThemes || m.activeTab == TabLayouts) {
+		if m.cardGridStep() > 1 {
 			m.moveCursor(1)
 			return true
 		}
@@ -131,14 +135,19 @@ func (m *Model) handleMainEvent(ev InputEvent) bool {
 	return false
 }
 
-func (m *Model) handleNavEvent(kind KeyKind) bool {
-	step := 1
-	if m.isCardGridTab() {
-		g := m.computeGeom()
-		if g.contentW >= 58 && g.bodyH >= 6 {
-			step = m.cardGridCols(g.contentW)
-		}
+func (m *Model) cardGridStep() int {
+	if !m.isCardGridTab() {
+		return 1
 	}
+	g := m.computeGeom()
+	if g.contentW >= 58 && g.bodyH >= 6 {
+		return maxInt(1, m.cardGridCols(g.contentW))
+	}
+	return 1
+}
+
+func (m *Model) handleNavEvent(kind KeyKind) bool {
+	step := m.cardGridStep()
 	switch kind {
 	case KeyUp:
 		m.moveCursor(-step)
@@ -214,24 +223,26 @@ func (m *Model) handleRune(r rune) bool {
 		m.switchTab(TabID(r - '1'))
 		return true
 	case 'j':
-		m.moveCursor(1)
-		return true
+		return m.handleNavEvent(KeyDown)
 	case 'k':
-		m.moveCursor(-1)
-		return true
+		return m.handleNavEvent(KeyUp)
 	case 'J', ']', 'K', '[', 'm', 'M', 'x', 'X', 'e', 'E':
 		return m.handleLayoutComposerRune(r)
-	case 'h', '-', '_':
-		if m.isCardGridTab() && (m.activeTab == TabThemes || m.activeTab == TabLayouts) {
+	case 'h':
+		if m.cardGridStep() > 1 {
 			m.moveCursor(-1)
 			return true
 		}
 		return m.adjustCurrent(-1)
-	case 'l', '+', '=':
-		if m.isCardGridTab() && (m.activeTab == TabThemes || m.activeTab == TabLayouts) {
+	case '-', '_':
+		return m.adjustCurrent(-1)
+	case 'l':
+		if m.cardGridStep() > 1 {
 			m.moveCursor(1)
 			return true
 		}
+		return m.adjustCurrent(1)
+	case '+', '=':
 		return m.adjustCurrent(1)
 	case 'v', 'V':
 		m.cycleView()

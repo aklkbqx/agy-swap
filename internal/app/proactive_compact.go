@@ -513,7 +513,7 @@ func (p *proactiveCompactor) run(ctx context.Context, stop <-chan struct{}, sess
 		return
 	}
 	p.setScreen(sess.bridge.screen)
-	if !isProactiveCompactMode(p.cfg.Mode) {
+	if !isProactiveCompactMode(p.currentConfig().Mode) {
 		return
 	}
 	p.primeManualLogCursor(sess.logPath)
@@ -552,7 +552,8 @@ func (p *proactiveCompactor) eligible(sess *monitorSession) (compactPlan, bool) 
 }
 
 func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *monitorSession) (compactPlan, bool) {
-	if !isProactiveCompactMode(p.cfg.Mode) {
+	cfg := p.currentConfig()
+	if !isProactiveCompactMode(cfg.Mode) {
 		return compactPlan{}, false
 	}
 	p.refreshPoolWatch()
@@ -571,14 +572,14 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 	if !known {
 		return compactPlan{}, false
 	}
-	maxPossibleThreshold := max(p.cfg.PreCompactPct, max(maxSwarmDrainThresholdPct, p.cfg.SwitchOutPct))
+	maxPossibleThreshold := max(cfg.PreCompactPct, max(maxSwarmDrainThresholdPct, cfg.SwitchOutPct))
 	if pct > float64(maxPossibleThreshold) {
 		return compactPlan{}, false
 	}
 	need := autoSwapNeed{Family: family, ActiveModelFamily: family, Model: label, Class: string(agyErrClassProactive)}
 	sameAccountReady := !p.compactBeforeSwapArmed(email) && p.sameAccountPossible != nil && p.sameAccountPossible(ctx, email, need)
 	convID := p.convID(sess)
-	if convID == "" && !(sameAccountReady && ((p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)) || pct <= 0)) {
+	if convID == "" && !(sameAccountReady && ((cfg.SwitchOutPct > 0 && pct <= float64(cfg.SwitchOutPct)) || pct <= 0)) {
 		return compactPlan{}, false
 	}
 	if convID != "" && p.isManualCompactBlocking(convID, now) {
@@ -588,7 +589,7 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 	if convID != "" {
 		snap = p.swarmActivityFor(convID)
 	}
-	threshold := max(computeSwarmDrainThresholdPct(p.cfg.PreCompactPct, snap), p.cfg.SwitchOutPct)
+	threshold := max(computeSwarmDrainThresholdPct(cfg.PreCompactPct, snap), cfg.SwitchOutPct)
 	if pct > float64(threshold) {
 		return compactPlan{}, false
 	}
@@ -598,13 +599,13 @@ func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *moni
 		}
 	}
 	swarmInFlight := hasSwarmDrainWork(snap)
-	switchOutReached := p.cfg.SwitchOutPct > 0 && pct <= float64(p.cfg.SwitchOutPct)
+	switchOutReached := cfg.SwitchOutPct > 0 && pct <= float64(cfg.SwitchOutPct)
 	skipCompact := false
 	switch {
 	case switchOutReached && pct <= 0:
 		skipCompact = true
 	case !swarmInFlight:
-		if tokens, ok := p.contextSize(convID); !ok || tokens < p.cfg.PreCompactMinContextTokens {
+		if tokens, ok := p.contextSize(convID); !ok || tokens < cfg.PreCompactMinContextTokens {
 			if !switchOutReached {
 				return compactPlan{}, false
 			}
@@ -663,7 +664,7 @@ func (p *proactiveCompactor) attemptOutcome(ctx context.Context, stop <-chan str
 		sleepPace = autoSwapPaceSleep
 	}
 	sleepStart := time.Now().UnixNano()
-	sleepPace(ctx, proactivePreCompactJitter(p.cfg))
+	sleepPace(ctx, proactivePreCompactJitter(p.currentConfig()))
 	if ctx.Err() != nil {
 		return compactOutcomeAborted
 	}
@@ -893,6 +894,12 @@ func (p *proactiveCompactor) awaitCheckpointWithLog(ctx context.Context, stop <-
 	defer ticker.Stop()
 	pos := logOffset
 	var partial string
+	var tracker *swarmWorkerQuotaTracker
+	if p.swarmProbe != nil && p.swarmProbe.tracker != nil {
+		tracker = p.swarmProbe.tracker
+	} else {
+		tracker = newSwarmWorkerQuotaTracker()
+	}
 	checkLogQuotaErr := func() bool {
 		if strings.TrimSpace(logPath) == "" {
 			return false
@@ -914,12 +921,17 @@ func (p *proactiveCompactor) awaitCheckpointWithLog(ctx context.Context, stop <-
 		} else {
 			partial = ""
 		}
+		now := p.nowUTC()
 		for _, line := range lines {
+			tracker.observe(line, now)
 			if !isRealAgyLogErrorLine(line) {
 				continue
 			}
 			cls := classifyAgyErrorLine(line).Class
 			if cls == agyErrClassQuota || cls == agyErrClassRateLimit {
+				if tracker.suppresses(line, cls, now) {
+					continue
+				}
 				return true
 			}
 		}
@@ -955,6 +967,27 @@ func (p *proactiveCompactor) nowUTC() time.Time {
 
 func (p *proactiveCompactor) swarmActivity() SwarmActivitySnapshot {
 	return p.swarmActivityFor("")
+}
+
+// UpdateConfig updates the active AutoSwapConfig safely under p.mu so
+// hot-reloaded settings on relaunch take effect without data races.
+func (p *proactiveCompactor) UpdateConfig(cfg AutoSwapConfig) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.cfg = cfg
+	p.mu.Unlock()
+}
+
+func (p *proactiveCompactor) currentConfig() AutoSwapConfig {
+	if p == nil {
+		return AutoSwapConfig{}
+	}
+	p.mu.Lock()
+	cfg := p.cfg
+	p.mu.Unlock()
+	return cfg
 }
 
 // SetAttempt advances the supervisor's relaunch attempt index so revisited
@@ -1097,7 +1130,7 @@ func (p *proactiveCompactor) manualCompactCooldownDuration() time.Duration {
 	if p != nil && p.manualCompactCooldown > 0 {
 		return p.manualCompactCooldown
 	}
-	sec := max(p.cfg.MinDwellSeconds, 60)
+	sec := max(p.currentConfig().MinDwellSeconds, 60)
 	if sec > 300 {
 		sec = 300
 	}
@@ -1295,6 +1328,14 @@ func (p *proactiveCompactor) wasAttemptedFor(email string, attemptIdx int) bool 
 
 func (p *proactiveCompactor) markAttempted(email string) {
 	p.markAttemptedFor(email, p.currentAttemptIdx())
+}
+
+func (p *proactiveCompactor) markAttemptedForNextAttempt(email string) {
+	if p == nil {
+		return
+	}
+	nextIdx := p.currentAttemptIdx() + 1
+	p.markAttemptedFor(email, nextIdx)
 }
 
 func (p *proactiveCompactor) markAttemptedFor(email string, attemptIdx int) {

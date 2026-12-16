@@ -3,6 +3,7 @@ package hudipc
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -188,5 +189,46 @@ func TestHitMapSwitchRequestAndSessionHUDStateRoundTrip(t *testing.T) {
 	}
 	if _, ok := ReadLastDiskSwitch(swapDir, now.Add(10*time.Second), 8*time.Second); ok {
 		t.Fatal("expected expired LastDiskSwitch to return false")
+	}
+}
+
+func TestResolveHUDStateDirRejectsSymlinkFallbackHijack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink/0700 tmpdir check on unix")
+	}
+	base := t.TempDir()
+	victimDir := filepath.Join(base, "victim")
+	if err := os.MkdirAll(victimDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hijacked := filepath.Join(base, "agy-statusline-hijack")
+	if err := os.Symlink(victimDir, hijacked); err != nil {
+		t.Fatal(err)
+	}
+	resolved := ensurePrivateHUDStateDir(hijacked)
+	if resolved == hijacked {
+		t.Fatalf("ensurePrivateHUDStateDir accepted symlink path %q", resolved)
+	}
+	if resolved != "" {
+		defer func() { _ = os.RemoveAll(resolved) }()
+		info, err := os.Lstat(resolved)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+			t.Fatalf("fallback dir not private 0700 directory: info=%v err=%v", info, err)
+		}
+	}
+	// Normal private creation works and enforces 0700.
+	cleanDir := filepath.Join(base, "agy-statusline-clean")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ensurePrivateHUDStateDir(cleanDir); got != cleanDir {
+		t.Fatalf("expected cleanDir %q, got %q", cleanDir, got)
+	}
+	info, _ := os.Stat(cleanDir)
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected cleanDir chmod 0700, got %o", info.Mode().Perm())
 	}
 }

@@ -71,24 +71,47 @@ type ClickHandlerInfo struct {
 	Detail    string `json:"detail,omitempty"`
 }
 
+func resolveStableBinaryFromExe(exe string) string {
+	exe = strings.TrimSpace(exe)
+	if exe == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(exe))
+	if strings.HasPrefix(base, "agy-statusline") {
+		candidate := filepath.Join(filepath.Dir(exe), "agy-swap"+filepath.Ext(exe))
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	resolved, evalErr := filepath.EvalSymlinks(exe)
+	if evalErr != nil || strings.TrimSpace(resolved) == "" {
+		resolved = exe
+	}
+	// Map Homebrew Cellar paths back to the stable <prefix>/bin/agy-swap symlink
+	// so upgrades do not break the compiled OS click handler.
+	if cellarIdx := strings.Index(resolved, string(filepath.Separator)+"Cellar"+string(filepath.Separator)+"agy-swap"+string(filepath.Separator)); cellarIdx > 0 {
+		stableName := "agy-swap" + filepath.Ext(resolved)
+		stableCand := filepath.Join(resolved[:cellarIdx], "bin", stableName)
+		if evalStable, err := filepath.EvalSymlinks(stableCand); err == nil && filepath.Clean(evalStable) == filepath.Clean(resolved) {
+			return stableCand
+		}
+	}
+	rBase := strings.ToLower(filepath.Base(resolved))
+	if strings.HasPrefix(rBase, "agy-statusline") {
+		candidate := filepath.Join(filepath.Dir(resolved), "agy-swap"+filepath.Ext(resolved))
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return exe
+}
+
 func resolveSelfExecutablePath() (string, error) {
 	exe, err := os.Executable()
 	if err != nil || strings.TrimSpace(exe) == "" {
 		return "", fmt.Errorf("resolve executable path: %w", err)
 	}
-	if resolved, evalErr := filepath.EvalSymlinks(exe); evalErr == nil && strings.TrimSpace(resolved) != "" {
-		exe = resolved
-	}
-	// If invoked through the agy-statusline symlink without EvalSymlinks stripping it,
-	// point the OS handler to sibling agy-swap when present.
-	base := strings.ToLower(filepath.Base(exe))
-	if strings.HasPrefix(base, "agy-statusline") {
-		candidate := filepath.Join(filepath.Dir(exe), "agy-swap"+filepath.Ext(exe))
-		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
-			return candidate, nil
-		}
-	}
-	return exe, nil
+	return resolveStableBinaryFromExe(exe), nil
 }
 
 // InstallClickHandlerForBinary installs the native OS silent URL handler pointing to binPath.

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"io"
+	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -124,4 +125,67 @@ func TestTeeScanChildStdoutIgnoresPlainProseToSButHaltsOnStructuredError(t *test
 			t.Fatalf("expected agyErrClassTOS, got %+v", out)
 		}
 	})
+}
+
+func TestTeeScanChildStreamOver4MiBLineAndTriggers(t *testing.T) {
+	bigLine := strings.Repeat("x", 5*1024*1024)
+	trailing := "Individual quota reached. Please upgrade your subscription.\nResets in 1h0m0s.\n"
+
+	pr, pw := io.Pipe()
+	var dst bytes.Buffer
+	var wg sync.WaitGroup
+	var drainCalls atomic.Int32
+	trig := &childTrigger{
+		onTrigger: func() {
+			drainCalls.Add(1)
+		},
+	}
+	retried := newRetriedErrorGate()
+
+	wg.Add(1)
+	go teeScanChildStream(&wg, pr, &dst, retried, trig, false)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(pw, bigLine+"\n"+trailing)
+		_ = pw.Close()
+		writeDone <- err
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("pipe writer error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		_ = pw.Close()
+		_ = pr.Close()
+		t.Fatal("teeScanChildStream deadlocked on >4 MiB line")
+	}
+	wg.Wait()
+
+	if !strings.Contains(dst.String(), bigLine) {
+		t.Fatalf("dst missing >4 MiB line (got len=%d)", dst.Len())
+	}
+	if drainCalls.Load() != 1 {
+		t.Fatalf("onTrigger calls after >4 MiB line = %d, want 1", drainCalls.Load())
+	}
+	if got := trig.snapshot(); got.Class != agyErrClassQuota || got.ResetIn != time.Hour {
+		t.Fatalf("unexpected trigger after >4 MiB line: %+v", got)
+	}
+}
+
+func TestWireChildStdioClosesOutPipeOnStderrPipeError(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	cmd := exec.Command("true")
+	var prebound bytes.Buffer
+	cmd.Stderr = &prebound // forces cmd.StderrPipe() to fail
+
+	outPipe, errPipe := a.wireChildStdio(cmd, true, false)
+	if outPipe != nil || errPipe != nil {
+		t.Fatalf("expected nil pipes when StderrPipe fails, got (%v, %v)", outPipe, errPipe)
+	}
+	if cmd.Stdout != a.Out || cmd.Stderr != a.Err {
+		t.Fatal("expected fallback stdout/stderr wiring on StderrPipe error")
+	}
 }

@@ -26,11 +26,11 @@ var (
 	reBracketGPU    = regexp.MustCompile(`(?i)\bgpu\s*=\s*\[([^\]]+)\]`)
 	rePrefixGPU     = regexp.MustCompile(`(?i)^(?:gpu\s*[:=]\s*)(.+)$`)
 	reKVUtil        = regexp.MustCompile(`(?i)\b(?:gpu_)?util(?:ization)?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%?`)
-	reKVMem         = regexp.MustCompile(`(?i)\b(?:mem|vram)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mib|mb|gib|gb)?`)
+	reKVMem         = regexp.MustCompile(`(?i)\b(?:mem|vram)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(mib|mb|gib|gb)?\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*(mib|mb|gib|gb)?`)
 	reKVTemp        = regexp.MustCompile(`(?i)\btemp(?:erature)?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:°?\s*c)?`)
 	reKVPower       = regexp.MustCompile(`(?i)\b(?:power|pwr)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*w?`)
 	reTableModel    = regexp.MustCompile(`\|\s*\d+\s+([^|]+?)\s+(?:On|Off|N/A)\s*\|`)
-	reTableMetrics  = regexp.MustCompile(`\|\s*(?:[0-9]+%|N/A)\s+([0-9]+)C\s+\S+\s+([0-9]+(?:\.[0-9]+)?)W\s*/\s*[0-9]+(?:\.[0-9]+)?W\s*\|\s*([0-9]+)MiB\s*/\s*([0-9]+)MiB\s*\|\s*([0-9]+)%`)
+	reTableMetrics  = regexp.MustCompile(`\|\s*(?:[0-9]+%|N/A)\s+(?:([0-9]+)C|N/A)\s+\S+\s+(?:([0-9]+(?:\.[0-9]+)?)W|N/A)\s*/\s*(?:[0-9]+(?:\.[0-9]+)?W|N/A)\s*\|\s*(?:([0-9]+)MiB|N/A)\s*/\s*(?:([0-9]+)MiB|N/A)\s*\|\s*(?:([0-9]+)%|N/A)`)
 	reLineTimestamp = regexp.MustCompile(`(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)`)
 	reUnixHomePath  = regexp.MustCompile(`/(?:home|Users)/[^/\s'"]+`)
 	reWinUserPath   = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s'"]+`)
@@ -574,6 +574,7 @@ func extractQueryGPUFields(queryCode string) []string {
 
 func parseHeaderAwareCSV(text string) map[string]any {
 	lines := strings.Split(text, "\n")
+	var latest map[string]any
 	for i := 0; i < len(lines)-1; i++ {
 		hdr := strings.TrimSpace(lines[i])
 		if hdr == "" || !strings.Contains(hdr, ",") {
@@ -589,13 +590,18 @@ func parseHeaderAwareCSV(text string) map[string]any {
 			if data == "" {
 				continue
 			}
+			dl := strings.ToLower(data)
+			if strings.Contains(dl, "memory.used") || strings.Contains(dl, "utilization.gpu") || strings.Contains(dl, "temperature.gpu") {
+				break
+			}
 			if sample := mapCSVByFields(data, fields); len(sample) > 0 {
-				return sample
+				latest = sample
+				continue
 			}
 			break
 		}
 	}
-	return nil
+	return latest
 }
 
 func parseQueryCSV(text string, fields []string) map[string]any {
@@ -714,7 +720,9 @@ func parseBracketOrCSVTokens(raw string, queryCode string) map[string]any {
 		if strings.HasSuffix(lower, "%") {
 			if f, ok := parseNumberToken(tok, "%"); ok {
 				hasUnits = true
-				out["gpu_util_pct"] = f
+				if _, exists := out["gpu_util_pct"]; !exists {
+					out["gpu_util_pct"] = f
+				}
 				continue
 			}
 		}
@@ -844,12 +852,19 @@ func parseKVSample(line string) map[string]any {
 			out["gpu_util_pct"] = f
 		}
 	}
-	if m := reKVMem.FindStringSubmatch(line); len(m) > 2 {
+	if m := reKVMem.FindStringSubmatch(line); len(m) > 4 {
 		used, usedErr := strconv.ParseFloat(m[1], 64)
-		total, totalErr := strconv.ParseFloat(m[2], 64)
+		total, totalErr := strconv.ParseFloat(m[3], 64)
 		if usedErr == nil && totalErr == nil {
-			if strings.Contains(strings.ToLower(m[0]), "gib") || strings.Contains(strings.ToLower(m[0]), "gb") {
+			usedUnit := strings.ToLower(m[2])
+			totalUnit := strings.ToLower(m[4])
+			if usedUnit == "" {
+				usedUnit = totalUnit
+			}
+			if usedUnit == "gib" || usedUnit == "gb" {
 				used *= 1024
+			}
+			if totalUnit == "gib" || totalUnit == "gb" {
 				total *= 1024
 			}
 			out["vram_used_mib"] = used
@@ -887,20 +902,30 @@ func parseNvidiaSMITable(text string) map[string]any {
 			}
 		}
 		if m := reTableMetrics.FindStringSubmatch(line); len(m) > 5 {
-			if temp, err1 := strconv.ParseFloat(m[1], 64); err1 == nil {
-				out["temp_c"] = temp
+			if m[1] != "" {
+				if temp, err1 := strconv.ParseFloat(m[1], 64); err1 == nil {
+					out["temp_c"] = temp
+				}
 			}
-			if power, err2 := strconv.ParseFloat(m[2], 64); err2 == nil {
-				out["power_w"] = power
+			if m[2] != "" {
+				if power, err2 := strconv.ParseFloat(m[2], 64); err2 == nil {
+					out["power_w"] = power
+				}
 			}
-			if used, err3 := strconv.ParseFloat(m[3], 64); err3 == nil {
-				out["vram_used_mib"] = used
+			if m[3] != "" {
+				if used, err3 := strconv.ParseFloat(m[3], 64); err3 == nil {
+					out["vram_used_mib"] = used
+				}
 			}
-			if total, err4 := strconv.ParseFloat(m[4], 64); err4 == nil {
-				out["vram_total_mib"] = total
+			if m[4] != "" {
+				if total, err4 := strconv.ParseFloat(m[4], 64); err4 == nil {
+					out["vram_total_mib"] = total
+				}
 			}
-			if util, err5 := strconv.ParseFloat(m[5], 64); err5 == nil {
-				out["gpu_util_pct"] = util
+			if m[5] != "" {
+				if util, err5 := strconv.ParseFloat(m[5], 64); err5 == nil {
+					out["gpu_util_pct"] = util
+				}
 			}
 		}
 	}

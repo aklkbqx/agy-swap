@@ -89,4 +89,10 @@ func ensureCookedTerminal(in io.Reader, out io.Writer) {
 	}
 }
 
+func resetChildTerminalModes(out io.Writer) {
+	if outFile, ok := out.(*os.File); ok && term.IsTerminal(int(outFile.Fd())) {
+		_, _ = fmt.Fprint(out, childTerminalResetSeq)
+	}
+}
+
 func resetPlatformInputState() {}

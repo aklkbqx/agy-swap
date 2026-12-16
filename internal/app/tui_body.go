@@ -276,10 +276,11 @@ func (a *Application) tuiHorizonDesktopBody(state *tuiState, g tuiGeometry, _ tu
 	// Account Ledger Header & Column Titles
 	countLabel := fmt.Sprintf("%s · %d %s", tuiT(lang, "col_accounts"), len(state.visibleEmails()), tuiT(lang, "col_saved"))
 	lines = append(lines, frameRow(rowSpread(p.Gray+p.Bold+countLabel+p.Reset, muted+tuiT(lang, "filter_hint")+p.Reset, g.contentWidth, p), g, p))
-	lines = append(lines, frameRow(a.tuiHorizonLedgerColumnHeaders(lang, g.contentWidth, tuiLedgerLongestEmail(state), tuiLedgerHasWideTier(state)), g, p))
 
-	availLedger := maxInt(1, g.bodyRows-len(lines))
-	listRows, hits := a.tuiHorizonTabularRowsHits(state, g.contentWidth, availLedger, true)
+	availLedger := maxInt(1, g.bodyRows-len(lines)-1)
+	listRows, hits, rowW := a.tuiHorizonTabularRowsHitsWidth(state, g.contentWidth, availLedger, true)
+	hdr := fitVisible(a.tuiHorizonLedgerColumnHeaders(lang, rowW, tuiLedgerLongestEmail(state), tuiLedgerHasWideTier(state)), g.contentWidth, p)
+	lines = append(lines, frameRow(hdr, g, p))
 	state.listHits = hits
 	state.listFirstRow = len(lines)
 	state.addAccountHits(hits, state.bodyTop+state.listFirstRow, g.sidePad, g.sidePad+g.contentWidth)

@@ -35,11 +35,12 @@ var (
 		}
 	}
 
-	autoSwapPollInterval      = 100 * time.Millisecond
-	autoSwapSettleDelay       = 100 * time.Millisecond
-	autoSwapFlushGrace        = 350 * time.Millisecond
-	autoSwapDrainHardCap      = 2 * time.Second
-	autoSwapSwarmDrainHardCap = 5 * time.Second
+	autoSwapPollInterval        = 100 * time.Millisecond
+	autoSwapSettleDelay         = 100 * time.Millisecond
+	autoSwapFlushGrace          = 350 * time.Millisecond
+	defaultDescendantSweepGrace = 500 * time.Millisecond
+	autoSwapDrainHardCap        = 2 * time.Second
+	autoSwapSwarmDrainHardCap   = 5 * time.Second
 )
 
 const (
@@ -95,6 +96,7 @@ type runChildOutcome struct {
 	ResumeFallbackReason string        // human-readable reason for 1-shot clean fallback
 	ManualTargetEmail    string        // target account email when stopped by manual switch trigger
 	ManualTargetAlias    string        // display alias for target account when stopped by manual switch
+	ExitedAt             time.Time     // timestamp when child process exited/completed drain
 	WaitErr              error
 }
 
@@ -468,6 +470,7 @@ func (a *Application) attachChildPipeDrainHooks(
 	drainStop := make(chan struct{})
 	triggerDrain := func() {
 		drainOnce.Do(func() {
+			handle.snapshotDescendants(cmd)
 			handle.signalGraceful(cmd)
 			drainWg.Add(1)
 			go func() {
@@ -601,6 +604,8 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	case <-ctx.Done():
 		waitErr = drainManagedChild(cmd, handle, waitCh, effectiveAutoSwapDrainHardCap(opts.HasSwarm))
 	}
+	exitedAt := autoSwapNow()
+	handle.sweepDescendants(defaultDescendantSweepGrace)
 	if logStop != nil {
 		close(logStop)
 		<-logDone
@@ -611,6 +616,7 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	}
 	stopPipeDrain()
 	outcome := trig.snapshot()
+	outcome.ExitedAt = exitedAt
 	bridge.close()
 	var modelFam string
 	if outcome.ActiveModelLabel == "" || outcome.ActiveModelFamily == "" {
@@ -826,6 +832,7 @@ func (a *Application) watchChildLogFileWithOpts(
 	var lastReevalAt time.Time
 
 	drainChild := func() {
+		handle.snapshotDescendants(cmd)
 		timer := time.NewTimer(autoSwapSettleDelay)
 		select {
 		case <-stopCh:
@@ -885,7 +892,11 @@ func (a *Application) watchChildLogFileWithOpts(
 			if assessRecover != nil && trig.isBlocked() {
 				if blocked, ok := trig.blockedSnapshot(); ok {
 					now := time.Now()
-					if !blocked.at.IsZero() && now.Sub(blocked.at) >= blockedTriggerTTL {
+					firstAt := blocked.firstAt
+					if firstAt.IsZero() {
+						firstAt = blocked.at
+					}
+					if !firstAt.IsZero() && now.Sub(firstAt) >= blockedTriggerTTL {
 						trig.clearBlocked()
 						continue
 					}

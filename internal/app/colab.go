@@ -185,7 +185,7 @@ func (a *Application) cmdColabStatus(ctx context.Context, opts extendedOptions, 
 	cfg := colabConfigFromSettings(settings, opts)
 	snap := a.buildColabSnapshot(ctx, cfg, opts, opts.Live)
 	if opts.JSON {
-		return a.extendedResult("colab status", opts, snap, nil)
+		return a.extendedResult("colab status", opts, snap.Scrubbed(), nil)
 	}
 	fmt.Fprint(a.Out, colab.RenderFullWithOptions(snap, colab.RenderOptions{
 		Width:   a.colabWidth(opts),
@@ -224,7 +224,7 @@ func (a *Application) cmdColabWatch(ctx context.Context, opts extendedOptions, p
 			return a.buildColabSnapshot(watchCtx, cfg, opts, live)
 		},
 	}
-	if !opts.Once && !opts.JSON && a.stdoutTTY {
+	if !opts.Once && !opts.JSON && !opts.EventsOnly && a.stdoutTTY {
 		termSnap := captureTerminalState(a.In, a.Out)
 		defer termSnap.Restore(true)
 		enableTUIRawOutput(a.Out)
@@ -247,11 +247,12 @@ func (a *Application) cmdColabDoctor(ctx context.Context, opts extendedOptions, 
 	snap := a.buildColabSnapshot(ctx, cfg, opts, opts.Live)
 	report := colab.RunDoctor(snap, cfg)
 	if opts.JSON {
-		if !report.Healthy {
-			a.writeJSON(extendedEnvelope{Schema: stateSchema, Command: "colab doctor", OK: false, Data: report})
+		scrubbed := report.Scrubbed()
+		if !scrubbed.Healthy {
+			a.writeJSON(extendedEnvelope{Schema: stateSchema, Command: "colab doctor", OK: false, Data: scrubbed})
 			return 1
 		}
-		return a.extendedResult("colab doctor", opts, report, nil)
+		return a.extendedResult("colab doctor", opts, scrubbed, nil)
 	}
 	fmt.Fprint(a.Out, colab.RenderDoctor(report, a.colabColor(opts), a.colabWidth(opts)))
 	if !report.Healthy {

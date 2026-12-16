@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -281,5 +282,176 @@ func TestWatchdogMeasuresChildPIDFootprintAndRejectsTimedOutPark(t *testing.T) {
 	after, _ := ReadPaneCheckpoint(paths, "p-child")
 	if after.CleanExit || after.ParkedByRecover {
 		t.Fatalf("must not mark CleanExit/ParkedByRecover when watchdog park timed out: %+v", after)
+	}
+}
+
+func TestWatchdogFailedSimShutdownNotRemediated(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	deps := watchdogDeps{
+		paths: paths,
+		now:   func() time.Time { return now },
+		sleep: sleepWithContext,
+		probeMem: func() HostMemorySnapshot {
+			return HostMemorySnapshot{Supported: true, VMPressureLevel: vmPressureCritical, SwapUsedMB: 7000}
+		},
+		listSimulators: func(context.Context) ([]bootedSimulatorDevice, error) {
+			return []bootedSimulatorDevice{{UDID: "SIM-1", Name: "iPhone", State: "Booted"}}, nil
+		},
+		shutdownSimulators: func(context.Context) error {
+			return errors.New("simctl exited 1")
+		},
+		isProcessAlive: func(int) bool { return false },
+	}
+	rep := runWatchdogTick(context.Background(), watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144}, deps)
+	if len(rep.Actions) != 1 || rep.Actions[0].Kind != "shutdown_simulators" || rep.Actions[0].Executed {
+		t.Fatalf("expected Executed=false for failed shutdown_simulators, got %+v", rep.Actions)
+	}
+	if rep.Status != "high_pressure_no_victims" {
+		t.Fatalf("status = %q, want high_pressure_no_victims", rep.Status)
+	}
+}
+
+func TestWatchdogBackwardClockSkewResetsDwellAndAllowsNotify(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	if err := writeWatchdogState(paths, WatchdogState{
+		HighPressureSince: isoTime(now.Add(time.Hour)),
+		LastNotifyAt:      isoTime(now.Add(time.Hour)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drv := &fakeRecoverDriver{}
+	deps := watchdogDeps{
+		paths: paths,
+		now:   func() time.Time { return now },
+		sleep: sleepWithContext,
+		probeMem: func() HostMemorySnapshot {
+			return HostMemorySnapshot{Supported: true, VMPressureLevel: vmPressureWarn, SwapUsedMB: 7000}
+		},
+		driver:         drv,
+		isProcessAlive: func(int) bool { return false },
+	}
+	opts := watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144}
+	rep1 := runWatchdogTick(context.Background(), opts, deps)
+	if rep1.Status != "pressure_dwell_pending" || rep1.State.HighPressureSince != isoTime(now) {
+		t.Fatalf("expected backward clock skew to reset HighPressureSince to %s, got status=%q state=%+v", isoTime(now), rep1.Status, rep1.State)
+	}
+	now = now.Add(35 * time.Second)
+	rep2 := runWatchdogTick(context.Background(), opts, deps)
+	if len(drv.notifies) != 1 || len(rep2.Actions) != 1 || !rep2.Actions[0].Executed || rep2.Actions[0].Kind != "notify_pressure" {
+		t.Fatalf("expected dwell remediation and urgent alert allowed despite future LastNotifyAt, notifies=%d actions=%+v", len(drv.notifies), rep2.Actions)
+	}
+}
+
+func TestWatchdogNotifyFailureDoesNotAdvanceRateLimit(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	failNext := true
+	drv := &fakeRecoverDriver{
+		onNotify: func() error {
+			if failNext {
+				return errors.New("osascript timed out")
+			}
+			return nil
+		},
+	}
+	deps := watchdogDeps{
+		paths: paths,
+		now:   func() time.Time { return now },
+		sleep: sleepWithContext,
+		probeMem: func() HostMemorySnapshot {
+			return HostMemorySnapshot{Supported: true, VMPressureLevel: vmPressureCritical, SwapUsedMB: 7000}
+		},
+		driver:         drv,
+		isProcessAlive: func(int) bool { return false },
+	}
+	opts := watchdogOptions{Once: true, Dwell: 0, SwapMB: 6144}
+	rep1 := runWatchdogTick(context.Background(), opts, deps)
+	if rep1.State.LastNotifyAt != "" || len(rep1.Actions) != 1 || rep1.Actions[0].Executed || rep1.Status != "high_pressure_no_victims" {
+		t.Fatalf("failed notify must leave LastNotifyAt empty and Executed=false, got rep=%+v", rep1)
+	}
+	failNext = false
+	rep2 := runWatchdogTick(context.Background(), opts, deps)
+	if rep2.State.LastNotifyAt != isoTime(now) || len(rep2.Actions) != 1 || !rep2.Actions[0].Executed || rep2.Actions[0].Kind != "notify_pressure" {
+		t.Fatalf("retry notify should succeed immediately at same now, got rep=%+v", rep2)
+	}
+}
+
+func TestWatchdogSkipsNonSysHoldAndFallsBackFromDeadChildPID(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+		PaneID:     "pid-999",
+		InSysHold:  false,
+		TurnState:  "idle",
+		PID:        3001,
+		LastTurnAt: isoTime(now.Add(-20 * time.Minute)),
+		UpdatedAt:  isoTime(now.Add(-20 * time.Minute)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+		PaneID:     "p-syshold",
+		InSysHold:  true,
+		Project:    "p-syshold",
+		TurnState:  "idle",
+		PID:        4001,
+		ChildPID:   4002, // dead
+		LastTurnAt: isoTime(now.Add(-15 * time.Minute)),
+		UpdatedAt:  isoTime(now.Add(-15 * time.Minute)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var probed []int
+	drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{{PaneID: "p-syshold", FgName: "agy"}}}
+	deps := watchdogDeps{
+		paths: paths,
+		now:   func() time.Time { return now },
+		sleep: sleepWithContext,
+		probeMem: func() HostMemorySnapshot {
+			return HostMemorySnapshot{Supported: true, VMPressureLevel: vmPressureCritical, SwapUsedMB: 7000}
+		},
+		probeFootprint: func(pid int) (int64, string) {
+			probed = append(probed, pid)
+			return 512, "rss_fallback"
+		},
+		driver: drv,
+		isProcessAlive: func(pid int) bool {
+			return pid == 3001 || pid == 4001
+		},
+	}
+	rep := runWatchdogTick(context.Background(), watchdogOptions{Once: true, DryRun: true, SwapMB: 6144, IdleMin: 5 * time.Minute}, deps)
+	if len(probed) != 1 || probed[0] != 4001 {
+		t.Fatalf("probed PIDs = %v, want [4001] (skipping non-SysHold 3001 and dead ChildPID 4002)", probed)
+	}
+	if len(rep.Actions) != 1 || rep.Actions[0].Target != "p-syshold" {
+		t.Fatalf("dry-run planned actions = %+v, want single p-syshold", rep.Actions)
+	}
+}
+
+func TestProbeProcessFootprintFallbackGetsFreshContext(t *testing.T) {
+	var topErr, psErr error
+	mb, src := probeProcessFootprintWithRunners(
+		context.Background(),
+		4242,
+		func(ctx context.Context, _ int) ([]byte, error) {
+			<-ctx.Done()
+			topErr = ctx.Err()
+			return nil, topErr
+		},
+		func(ctx context.Context, _ int) ([]byte, error) {
+			psErr = ctx.Err()
+			if psErr != nil {
+				return nil, psErr
+			}
+			return []byte("262144\n"), nil
+		},
+	)
+	if !errors.Is(topErr, context.DeadlineExceeded) {
+		t.Fatalf("expected topErr DeadlineExceeded, got %v", topErr)
+	}
+	if psErr != nil || mb != 256 || src != "rss_fallback" {
+		t.Fatalf("ps fallback failed with stale context: psErr=%v mb=%d src=%q", psErr, mb, src)
 	}
 }

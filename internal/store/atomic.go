@@ -71,15 +71,10 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode, syncDir bool) e
 	if err := ReplaceFile(tmpName, path); err != nil {
 		return err
 	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(path, mode); err != nil {
-			return err
-		}
-		if syncDir {
-			if dirHandle, err := os.Open(dir); err == nil {
-				_ = dirHandle.Sync()
-				_ = dirHandle.Close()
-			}
+	if runtime.GOOS != "windows" && syncDir {
+		if dirHandle, err := os.Open(dir); err == nil {
+			_ = dirHandle.Sync()
+			_ = dirHandle.Close()
 		}
 	}
 	return nil

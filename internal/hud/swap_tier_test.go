@@ -609,3 +609,79 @@ func TestHUDEligibilityAndReauthUnavailableAndCacheV5(t *testing.T) {
 
 	check("warm-v5", LoadAgySwapInfo(&StatusLineData{Email: "active@example.com"}, "gemini", nil, now, env))
 }
+
+func TestActiveFamilyWordBoundaries(t *testing.T) {
+	cases := []struct {
+		id, name, want string
+	}{
+		{"gemini-3-pro", "Gemini 3 Pro", "gemini"},
+		{"my-repo3-custom", "Model v2o1", "gemini"},
+		{"o3-mini", "OpenAI o3 mini", "3p"},
+		{"o4-mini-high", "o4 mini", "3p"},
+		{"claude-3p", "Claude 3P", "3p"},
+		{"gpt-5", "GPT 5", "3p"},
+	}
+	for _, tc := range cases {
+		if got := ActiveFamily(&ModelInfo{ID: tc.id, DisplayName: tc.name}); got != tc.want {
+			t.Fatalf("ActiveFamily(%q, %q) = %q, want %q", tc.id, tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestHUDCatalogSupportsModelExplicitDisabledID(t *testing.T) {
+	if hudCatalogSupportsModel(nil, []string{"gemini-4-neon"}, "gemini-4-neon", "Gemini 4 Neon") {
+		t.Fatal("expected explicitly disabled ID with empty available list to return false")
+	}
+	if hudCatalogSupportsModel([]string{"gemini-4-hydrogen-high"}, []string{"gemini-4-neon"}, "gemini-4-neon", "") {
+		t.Fatal("expected explicitly disabled ID not in available to return false")
+	}
+	if !hudCatalogSupportsModel([]string{"gemini-4-neon"}, []string{"gemini-4-neon"}, "gemini-4-neon", "") {
+		t.Fatal("expected usable entry in available to take precedence over disabled")
+	}
+}
+
+func TestCeilSecondsRemainingCooldownAndBuckets(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	nowNano := now.UnixNano()
+	resetNano := now.Add(1500 * time.Millisecond).UnixNano()
+
+	if got := maxCompiledCooldown([]compiledCooldown{{Family: "gemini", ResetUnixNano: resetNano}}, "gemini", nowNano); got != 2 {
+		t.Fatalf("maxCompiledCooldown = %d, want 2s ceiling", got)
+	}
+	b := compiledBucket{ID: "gemini-5h", RemainingFraction: 0.25, HasReset: true, ResetUnixNano: resetNano}
+	_, rst, hasRst := evalCompiledBucket(b, true, nowNano, nowNano)
+	if !hasRst || rst != 2 {
+		t.Fatalf("evalCompiledBucket = (rst=%d, has=%v), want (2, true)", rst, hasRst)
+	}
+	acc := &compiledSwapAccount{Buckets: []compiledBucket{b}}
+	m := evalCompiledBucketsMap(acc, nowNano)
+	if m["gemini-5h"].ResetInSeconds == nil || *m["gemini-5h"].ResetInSeconds != 2 {
+		t.Fatalf("evalCompiledBucketsMap ResetInSeconds = %v, want 2", m["gemini-5h"].ResetInSeconds)
+	}
+}
+
+func TestCompiledSwapCacheDoesNotPersistOnCorruptJSON(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	swapDir := t.TempDir()
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(swapDir, "accounts.json"), []byte(`{"broken": `), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := envMap(map[string]string{
+		"AGY_SWAP_DIR":             swapDir,
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+	})
+	_ = LoadAgySwapInfo(&StatusLineData{Email: "a@example.com"}, "gemini", nil, now, env)
+	cachePath := filepath.Join(stateDir, "swap-cache.bin")
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupt accounts.json not to persist swap-cache.bin, stat err=%v", err)
+	}
+
+	writeHUDTestJSON(t, filepath.Join(swapDir, "accounts.json"), map[string]any{
+		"a@example.com": map[string]any{"email": "a@example.com", "name": "Valid", "secret_ref": "v1"},
+	})
+	_ = LoadAgySwapInfo(&StatusLineData{Email: "a@example.com"}, "gemini", nil, now, env)
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected valid accounts.json to persist swap-cache.bin: %v", err)
+	}
+}

@@ -408,7 +408,11 @@ func (a *Application) cmdForecast(ctx context.Context, opts extendedOptions, pos
 		return a.extendedResult("forecast", opts, result, nil)
 	}
 	for _, item := range result {
-		fmt.Fprintf(a.Out, "%s: %.1f%% remaining", item["email"], item["remaining_pct"])
+		if known, _ := item["known"].(bool); known {
+			fmt.Fprintf(a.Out, "%s: %.1f%% remaining", item["email"], item["remaining_pct"])
+		} else {
+			fmt.Fprintf(a.Out, "%s: unknown remaining", item["email"])
+		}
 		if value, ok := item["reset_at"].(string); ok {
 			fmt.Fprintf(a.Out, " · reset %s", value)
 		}
@@ -697,7 +701,11 @@ func (a *Application) cmdWatch(ctx context.Context, opts extendedOptions, positi
 		} else {
 			fmt.Fprintf(a.Out, "[%s] quota watch\n", time.Now().Format(time.RFC3339))
 			for _, item := range data["accounts"].([]map[string]any) {
-				fmt.Fprintf(a.Out, "  %-30s %6.1f%%\n", item["email"], item["remaining_pct"])
+				if known, ok := item["known"].(bool); ok && !known {
+					fmt.Fprintf(a.Out, "  %-30s %7s\n", item["email"], "unknown")
+				} else {
+					fmt.Fprintf(a.Out, "  %-30s %6.1f%%\n", item["email"], item["remaining_pct"])
+				}
 			}
 		}
 		if opts.Once {

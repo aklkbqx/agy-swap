@@ -140,7 +140,8 @@ func TestActiveSessionMovedOffRequiresAdoptableSavedAccount(t *testing.T) {
 
 	accs := NewAccounts()
 	accs.Set("a@example.invalid", seedFamilyQuotaAccount("a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 1, 1, now))
-	accs.Set("low@example.invalid", seedFamilyQuotaAccount("low@example.invalid", "g1-ultra-tier", "Google AI Ultra", 10, 10, now))
+	accs.Set("low@example.invalid", seedFamilyQuotaAccount("low@example.invalid", "g1-ultra-tier", "Google AI Ultra", 4, 4, now))
+	accs.Set("mid@example.invalid", seedFamilyQuotaAccount("mid@example.invalid", "g1-ultra-tier", "Google AI Ultra", 10, 10, now))
 	accs.Set("healthy@example.invalid", seedFamilyQuotaAccount("healthy@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now))
 	if err := a.store.Save(accs); err != nil {
 		t.Fatal(err)
@@ -164,13 +165,19 @@ func TestActiveSessionMovedOffRequiresAdoptableSavedAccount(t *testing.T) {
 		t.Fatal("unsaved account must not trigger activeSessionMovedOff early wakeup")
 	}
 
-	// 2. Saved account below SwitchInPct must NOT trigger early wakeup.
+	// 2. Saved account at/below SwitchOutPct (4%) must NOT trigger early wakeup.
 	_ = a.credentials.ApplyWithoutReload(ctx, getString(accs.ByEmail["low@example.invalid"], "token_data"), "low@example.invalid")
 	if a.activeSessionMovedOffFor(ctx, settings, "a@example.invalid", autoSwapNeed{Family: "gemini"}) {
-		t.Fatal("low-quota unadoptable account must not trigger activeSessionMovedOff early wakeup")
+		t.Fatal("low-quota account at/below switch_out_pct must not trigger activeSessionMovedOff early wakeup")
 	}
 
-	// 3. Saved adoptable account DOES trigger early wakeup.
+	// 2b. Non-hijacked saved account above SwitchOutPct (10% > 5%, < 25%) DOES trigger early wakeup/adoption.
+	_ = a.credentials.ApplyWithoutReload(ctx, getString(accs.ByEmail["mid@example.invalid"], "token_data"), "mid@example.invalid")
+	if !a.activeSessionMovedOffFor(ctx, settings, "a@example.invalid", autoSwapNeed{Family: "gemini"}) {
+		t.Fatal("saved disk-active account above switch_out_pct (10%) must trigger activeSessionMovedOff early wakeup")
+	}
+
+	// 3. Saved adoptable healthy account DOES trigger early wakeup.
 	_ = a.credentials.ApplyWithoutReload(ctx, getString(accs.ByEmail["healthy@example.invalid"], "token_data"), "healthy@example.invalid")
 	if !a.activeSessionMovedOffFor(ctx, settings, "a@example.invalid", autoSwapNeed{Family: "gemini"}) {
 		t.Fatal("healthy adoptable saved account must trigger activeSessionMovedOff early wakeup")

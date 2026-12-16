@@ -17,7 +17,7 @@ const (
 	defaultSwitchOutThresholdPct = 5.0
 	defaultShellWaitTimeout      = 4 * time.Second
 	defaultShellPollInterval     = 150 * time.Millisecond
-	defaultExitGraceDelay        = 300 * time.Millisecond
+	defaultExitGraceDelay        = 2 * time.Second
 )
 
 // Supervisor orchestrates turn-boundary auto-swap and opt-in cross-provider
@@ -262,6 +262,11 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		return res, nil
 	}
 
+	if s.hc == nil || !s.hc.Available() {
+		res.Warnings = append(res.Warnings, "hc unavailable: returning launch_argv for caller execution")
+		return res, nil
+	}
+
 	globalSwap := isGlobalProviderAccount(targetProvider, targetAccount)
 	// For global-singleton providers (agy / non-env gemini OAuth), switch global account first.
 	if globalSwap && targetAccount != "" {
@@ -278,11 +283,6 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		} else if len(swapRes.Warnings) > 0 {
 			res.Warnings = append(res.Warnings, swapRes.Warnings...)
 		}
-	}
-
-	if s.hc == nil || !s.hc.Available() {
-		res.Warnings = append(res.Warnings, "hc unavailable: returning launch_argv for caller execution")
-		return res, nil
 	}
 
 	return s.dispatchHandoff(ctx, req, cwd, sourceProvider, globalSwap, res)
@@ -527,6 +527,9 @@ func (s *Supervisor) evaluatePane(
 		curAcct = ps.ActiveAccount
 	}
 
+	if breaker.HostOpen || (s.gov != nil && s.gov.State().HostOpen) {
+		return HandoffResult{}, false
+	}
 	needsSwap, exhaustedProvider := paneNeedsSwap(ps, curAcct, provBreaker.Open, s.thresholdPct)
 	if ps.BreakerOpen && s.gov != nil {
 		reason := ps.BreakerReason
@@ -535,10 +538,10 @@ func (s *Supervisor) evaluatePane(
 		}
 		if isGlobalProviderAccount(curProvider, curAcct) {
 			s.gov.TripHost(reason)
-		} else {
-			s.gov.TripProvider(curProvider, reason)
+			return HandoffResult{}, false
 		}
-		return HandoffResult{}, false
+		s.gov.TripProvider(curProvider, reason)
+		provBreaker.Open = true
 	}
 	if !needsSwap {
 		if curAcct != "" {
@@ -628,7 +631,7 @@ func (s *Supervisor) endPaneAction(tid string) {
 
 func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bool, thresholdPct float64) (needsSwap, providerExhausted bool) {
 	if breakerOpen || ps.BreakerOpen {
-		return false, true
+		return true, true
 	}
 	var curRem *float64
 	matched := false
@@ -799,22 +802,39 @@ func withLaunchEnv(argv []string, env map[string]string) []string {
 	if len(env) == 0 {
 		return argv
 	}
-	keys := make([]string, 0, len(env))
-	for k := range env {
+	merged := make(map[string]string, len(env))
+	rest := argv
+	if len(argv) > 0 && (argv[0] == "env" || filepath.Base(argv[0]) == "env") {
+		i := 1
+		for i < len(argv) {
+			if eq := strings.IndexByte(argv[i], '='); eq > 0 {
+				merged[argv[i][:eq]] = argv[i][eq+1:]
+				i++
+				continue
+			}
+			break
+		}
+		rest = argv[i:]
+	}
+	for k, v := range env {
 		if strings.TrimSpace(k) != "" {
-			keys = append(keys, k)
+			merged[k] = v
 		}
 	}
-	if len(keys) == 0 {
+	if len(merged) == 0 {
 		return argv
 	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
 	sort.Strings(keys)
-	out := make([]string, 0, 1+len(keys)+len(argv))
+	out := make([]string, 0, 1+len(keys)+len(rest))
 	out = append(out, "env")
 	for _, k := range keys {
-		out = append(out, k+"="+env[k])
+		out = append(out, k+"="+merged[k])
 	}
-	out = append(out, argv...)
+	out = append(out, rest...)
 	return out
 }
 

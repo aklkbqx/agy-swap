@@ -258,7 +258,7 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 			account["secret_ref"] = ref
 			delete(account, "token_data")
 		} else {
-			fmt.Fprintln(a.Err, "Warning: vault write failed; imported credentials remain in local plaintext with restricted file permissions.")
+			return rollback(fmt.Errorf("failed to store imported secret for %s in vault", email))
 		}
 	}
 	if err := s.saveUnlocked(incoming); err != nil {
@@ -271,6 +271,7 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 			if err != nil {
 				return rollback(err)
 			}
+			settings = preserveLocalSettingsOnImport(settings, &current)
 			// Merge collection metadata, while explicit imported preferences win.
 			for k, v := range current.Aliases {
 				if _, ok := settings.Aliases[k]; !ok {
@@ -287,11 +288,6 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 					settings.Profiles[k] = v
 				}
 			}
-			for k, v := range current.Targets {
-				if _, ok := settings.Targets[k]; !ok {
-					settings.Targets[k] = v
-				}
-			}
 			for _, b := range current.Bindings {
 				found := false
 				for _, n := range settings.Bindings {
@@ -304,6 +300,8 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 					settings.Bindings = append(settings.Bindings, b)
 				}
 			}
+		} else {
+			settings = preserveLocalSettingsOnImport(settings, nil)
 		}
 		if err := s.saveSettingsUnlocked(settings); err != nil {
 			return rollback(err)
@@ -333,4 +331,26 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 	}
 	touchPoolWake(a.paths, "backup_imported")
 	return incoming.Len(), len(staged), nil
+}
+
+// preserveLocalSettingsOnImport strips machine-local execution targets, paths,
+// and proxy overrides from imported settings, preserving local values on merge.
+func preserveLocalSettingsOnImport(settings AppSettings, local *AppSettings) AppSettings {
+	targets := make(map[string]TargetConfig)
+	if local != nil {
+		for k, v := range local.Targets {
+			targets[k] = v
+		}
+		settings.Statusline.Command = local.Statusline.Command
+		settings.Colab.AccountsDir = local.Colab.AccountsDir
+		settings.Colab.LedgerPath = local.Colab.LedgerPath
+		settings.Colab.FallbackProxy = local.Colab.FallbackProxy
+	} else {
+		settings.Statusline.Command = ""
+		settings.Colab.AccountsDir = ""
+		settings.Colab.LedgerPath = ""
+		settings.Colab.FallbackProxy = ""
+	}
+	settings.Targets = targets
+	return settings
 }

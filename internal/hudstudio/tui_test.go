@@ -475,3 +475,128 @@ func TestStudioLayoutsGalleryAndComposerWorkflow(t *testing.T) {
 		t.Fatalf("expected saved custom layout in config.json, got %+v", reloaded)
 	}
 }
+
+func TestStudioQuitModalSaveAndDiscardKeys(t *testing.T) {
+	cfgDir := t.TempDir()
+	env := envMap(map[string]string{"AGY_STATUSLINE_CONFIG_DIR": cfgDir})
+
+	for _, tc := range []struct {
+		name     string
+		ev       InputEvent
+		wantSave bool
+		wantQuit bool
+	}{
+		{"y_saves", InputEvent{Kind: KeyRune, Rune: 'y'}, true, true},
+		{"enter_saves", InputEvent{Kind: KeyEnter}, true, true},
+		{"d_discards", InputEvent{Kind: KeyRune, Rune: 'd'}, false, true},
+		{"q_discards", InputEvent{Kind: KeyRune, Rune: 'q'}, false, true},
+		{"n_cancels", InputEvent{Kind: KeyRune, Rune: 'n'}, false, false},
+		{"esc_cancels", InputEvent{Kind: KeyEsc}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			subEnv := envMap(map[string]string{"AGY_STATUSLINE_CONFIG_DIR": t.TempDir()})
+			_ = env
+			m := NewModel(Options{Getenv: subEnv, Now: time.Now}, 100, 30)
+			m.draft.Theme = "tokyo-night"
+			m.requestQuit()
+			if !m.confirmQuit {
+				t.Fatal("expected confirmQuit to be true for dirty model")
+			}
+			m.HandleEvent(tc.ev)
+			if m.shouldQuit != tc.wantQuit {
+				t.Fatalf("%s: shouldQuit = %v, want %v", tc.name, m.shouldQuit, tc.wantQuit)
+			}
+			saved := hud.LoadUserConfig(subEnv)
+			isSaved := saved.Theme == "tokyo-night"
+			if isSaved != tc.wantSave {
+				t.Fatalf("%s: saved theme=%q, wantSave=%v", tc.name, saved.Theme, tc.wantSave)
+			}
+		})
+	}
+}
+
+func TestStudioNarrowTerminalCardGridStepAndModalWidth(t *testing.T) {
+	m := NewModel(Options{Getenv: envMap(nil), Now: time.Now}, 48, 16)
+	m.activeView = ViewCards
+	m.switchTab(TabThemes)
+	if step := m.cardGridStep(); step != 1 {
+		t.Fatalf("narrow cardGridStep() = %d, want 1", step)
+	}
+	before := m.cursors[TabThemes]
+	m.HandleEvent(InputEvent{Kind: KeyRune, Rune: '+'})
+	if m.cursors[TabThemes] != before {
+		t.Fatalf("narrow '+' moved theme cursor from %d to %d", before, m.cursors[TabThemes])
+	}
+
+	// Wide grid mode steps rows on j/k just like Down/Up.
+	m.resize(120, 28)
+	m.cursors[TabThemes] = 0
+	m.ensureSelectableCursor()
+	start := m.cursors[TabThemes]
+	m.HandleEvent(InputEvent{Kind: KeyRune, Rune: 'j'})
+	stepJ := m.cursors[TabThemes] - start
+	m.HandleEvent(InputEvent{Kind: KeyRune, Rune: 'k'})
+	if stepJ < 2 || m.cursors[TabThemes] != start {
+		t.Fatalf("wide grid j/k step=%d cursor=%d start=%d", stepJ, m.cursors[TabThemes], start)
+	}
+
+	// Narrow modals never exceed terminal cols, and Setup ensureCursorVisible handles filtered Doctor items.
+	m.switchTab(TabSetup)
+	m.moveToEdge(true)
+	m.ensureCursorVisible()
+	m.resize(28, 12)
+	if m.listViewportHeight() < 1 {
+		t.Fatalf("invalid listViewportHeight %d", m.listViewportHeight())
+	}
+	checkModalWidth := func(label, raw string) {
+		t.Helper()
+		body := strings.TrimPrefix(raw, "\x1b[?2026h")
+		body = strings.TrimPrefix(body, "\x1b[2J")
+		body = strings.TrimPrefix(body, "\x1b[H")
+		body = strings.TrimSuffix(body, "\x1b[?2026l")
+		for i, line := range strings.Split(body, "\r\n") {
+			clean := strings.TrimSuffix(line, "\x1b[K")
+			if w := hud.DisplayWidth(stripANSI(clean)); w > 28 {
+				t.Fatalf("%s line %d width=%d > 28: %q", label, i, w, stripANSI(clean))
+			}
+		}
+	}
+	m.showHelp = true
+	checkModalWidth("narrow help modal", m.Render())
+	m.showHelp = false
+	m.draft.Theme = "nord"
+	m.confirmQuit = true
+	checkModalWidth("narrow quit modal", m.Render())
+}
+
+func TestStudioRunLoopExitsOnSignal(t *testing.T) {
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = inW.Close()
+		_ = inR.Close()
+	}()
+	var out strings.Builder
+	sigCh := make(chan os.Signal, 1)
+	sigCh <- os.Interrupt
+	done := make(chan error, 1)
+	go func() {
+		done <- runLoop(Options{
+			In:      inR,
+			Out:     &out,
+			NoMouse: true,
+			Getenv:  envMap(nil),
+			Now:     time.Now,
+		}, 100, 30, make(chan struct{}), sigCh)
+	}()
+	select {
+	case runErr := <-done:
+		if runErr != nil {
+			t.Fatalf("runLoop returned error: %v", runErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runLoop did not exit on os.Interrupt signal")
+	}
+}

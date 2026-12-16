@@ -277,11 +277,14 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		}
 	}()
 
+	var activeHintAtom atomic.Value
+	activeHintAtom.Store(state.active)
 	var resolvedToken, resolvedEmail string
 	startActiveResolve := func() {
 		local := localActiveEmail(state.accounts, current)
 		if local != "" || current == "" {
 			state.active = local
+			activeHintAtom.Store(state.active)
 			state.resolvingToken = ""
 			resolvedToken, resolvedEmail = current, local
 			return
@@ -289,6 +292,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		if current == resolvedToken && resolvedEmail != "" && state.accounts != nil {
 			if _, ok := state.accounts.Get(resolvedEmail); ok {
 				state.active = resolvedEmail
+				activeHintAtom.Store(state.active)
 				state.resolvingToken = ""
 				return
 			}
@@ -390,8 +394,6 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 	if state.settings.Quota.ActiveMinGapSeconds >= 10 {
 		activity.minGap = time.Duration(state.settings.Quota.ActiveMinGapSeconds) * time.Second
 	}
-	var activeHintAtom atomic.Value
-	activeHintAtom.Store(state.active)
 	if a.quota != nil {
 		a.applyQuotaSettings(state.settings)
 		a.quota.activeHint = func() string {
@@ -420,8 +422,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		if a.vault == nil || targetAccounts == nil {
 			return
 		}
+		snapshot := copyAccounts(targetAccounts)
 		go func() {
-			cache := a.warmVaultCache(workerCtx, targetAccounts)
+			cache := a.warmVaultCache(workerCtx, snapshot)
 			select {
 			case events <- tuiVaultCacheEvent{cache: cache}:
 			case <-workerCtx.Done():
@@ -910,6 +913,7 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 			if value.token == current {
 				resolvedToken, resolvedEmail = value.token, value.email
 				state.active, state.resolvingToken = value.email, ""
+				activeHintAtom.Store(state.active)
 				state.focusActiveInitial(value.email)
 				a.renderTUI(state, outFile)
 				if (pollMode == "safe" || pollMode == "smart") && value.email != "" && !a.demo && a.quota != nil && !refreshCoord.busy() && !switching && state.startupRefreshNeededForMode(value.email, time.Now().UTC(), pollMode, candidateStaleWindow(state.settings)) {

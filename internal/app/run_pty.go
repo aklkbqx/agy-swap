@@ -431,6 +431,7 @@ func (t *logTurnTracker) state() ptyTurnState {
 		if t.home != "" && t.latestConvID != "" && !t.latestOpenAt.IsZero() {
 			tp := conversationTranscriptPath(t.home, t.latestConvID)
 			fp := StatFingerprint(tp)
+			openGen := t.seq
 			if fp.Exists && (tp != t.cpLastPath || !fp.Equal(t.cpLastFP)) {
 				home, convID, baseCP, openAt := t.home, t.latestConvID, t.openBaseCP, t.latestOpenAt
 				t.cpLastPath = tp
@@ -439,10 +440,13 @@ func (t *logTurnTracker) state() ptyTurnState {
 				if cps, err := readTranscriptCheckpoints(home, convID); err == nil {
 					if _, ok := newCheckpointSince(cps, baseCP, openAt); ok {
 						t.mu.Lock()
-						clear(t.openStreams)
-						t.sawCompleted = true
+						if t.seq == openGen {
+							clear(t.openStreams)
+							t.sawCompleted = true
+							t.mu.Unlock()
+							return ptyTurnIdle
+						}
 						t.mu.Unlock()
-						return ptyTurnIdle
 					}
 				}
 				t.mu.Lock()
@@ -485,6 +489,7 @@ func (a *Application) buildProactiveRequestSwap(
 				hasSwarm = true
 			}
 		}
+		handle.snapshotDescendants(cmd)
 		handle.signalGraceful(cmd)
 		a.escalateChildDrainWithCap(monitorCtx, logStop, cmd, handle, l.SessionLogPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
 		return true
@@ -558,6 +563,7 @@ func (a *Application) maybeTriggerPTYQuotaBanner(
 			hasSwarm = true
 		}
 	}
+	handle.snapshotDescendants(cmd)
 	handle.signalGraceful(cmd)
 	a.escalateChildDrainWithCap(ctx, stop, cmd, handle, l.SessionLogPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
 	return true

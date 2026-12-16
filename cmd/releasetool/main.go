@@ -251,7 +251,8 @@ func verifyMetadata(version, root string) error {
 		if err != nil {
 			return err
 		}
-		if !strings.Contains(string(data), expected) {
+		normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+		if !strings.Contains(normalized, expected) {
 			return fmt.Errorf("version drift in %s: expected %s", name, version)
 		}
 	}

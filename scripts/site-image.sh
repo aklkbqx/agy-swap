@@ -3,7 +3,7 @@
 #   preview                 build this checkout, serve it on 127.0.0.1:$AGY_SITE_PORT
 #   release VERSION [--push] build a clean checkout of tag vVERSION, smoke-test it,
 #                           and with --push publish :vVERSION-COMMIT and :latest.
-# Watchtower on the server pulls :latest. Nothing here connects to the server.
+# Ship updates the rolling :latest tag via start-first rollouts. Nothing here connects to the server.
 set -eu
 repo=ghcr.io/aklkbqx/agy-swap-site
 port=${AGY_SITE_PORT:-4796}
@@ -39,7 +39,7 @@ smoke() { # IMAGE VERSION
 
 case "${1:-}" in
   preview)
-    version=$(node -p "require('$root/site/package.json').version")
+    version=$(node -e "console.log(require(process.argv[1]).version)" "$root/site/package.json")
     (cd "$root/site" && bun install --frozen-lockfile && bun run build)
     docker buildx build --platform linux/amd64 --load -t agy-swap-site:preview "$root/site"
     smoke agy-swap-site:preview "$version"

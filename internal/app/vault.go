@@ -633,13 +633,8 @@ func saveAccountSecretWithVault(ctx context.Context, vault AccountVault, account
 	oldRef := getString(account, "secret_ref")
 	ref := accountSecretRef(email)
 	if !vault.Set(ctx, ref, token) {
-		account["token_data"] = token
-		account["token_hash"] = hashToken(token)
-		if refreshHash != "" {
-			account["refresh_hash"] = refreshHash
-		}
-		rememberTokenExpiry(account, token)
-		delete(account, "secret_ref")
+		// Fail closed when a vault is configured: never overwrite secret_ref
+		// with plaintext token_data.
 		return "", false
 	}
 	account["secret_ref"] = ref

@@ -1252,3 +1252,130 @@ func TestLocalHubHitPreservesPeerGeminiAbsentHint(t *testing.T) {
 		t.Fatalf("local hub flush wiped peer gemini_absent_in_models: got %q want %q", got, peerHint)
 	}
 }
+
+func TestQuotaSingleflightRejectsFutureDatedCacheOnClockSkew(t *testing.T) {
+	paths := testPaths(t)
+	store := NewStore(paths)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	future := now.Add(10 * time.Minute)
+	if err := store.SaveQuotaCache(map[string]QuotaCacheUpdate{
+		"skew@example.invalid": {
+			Snapshot:    makeTestQuotaSnapshot(future, 0.85, nil),
+			HasSnapshot: true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	qs := NewQuotaService(NewHTTPService(io.Discard), store)
+	qs.now = func() time.Time { return now }
+	acc := Account{
+		"email": "skew@example.invalid",
+		"cloud_project_cache": map[string]any{
+			"project_id":  "proj-future",
+			"tier":        map[string]any{"id": "g1-pro-tier"},
+			"tier_source": "paid",
+			"paid":        true,
+			"cached_at":   isoTime(future),
+		},
+	}
+	if _, ok := qs.rememberedProject(acc, "skew@example.invalid"); ok {
+		t.Fatal("rememberedProject must reject future-dated cached_at under backward clock skew")
+	}
+	if _, ok := qs.reloadedFreshSnapshot(acc, "skew@example.invalid"); ok {
+		t.Fatal("reloadedFreshSnapshot must reject future-dated observed_at under backward clock skew")
+	}
+}
+
+func TestFetchEmailSingleflightWaitedReloadClearsInMemoryBackoffAndHonorsOnboard(t *testing.T) {
+	paths := testPaths(t)
+	store := NewStore(paths)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	rl, _, err := AcquireRefreshLock(context.Background(), store.quotaCacheDir(), "wait@example.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "loadCodeAssist") {
+			_, _ = w.Write([]byte(`{"cloudaicompanionProject":"proj-1","currentTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "fetchAvailableModels") {
+			_, _ = w.Write([]byte(`{"models":{"gemini-4-neon":{"model":"MODEL_PLACEHOLDER_M37","quotaInfo":{"remainingFraction":0.9,"resetTime":"2026-12-10T17:00:00Z"}}}}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	httpSvc := NewHTTPService(io.Discard)
+	httpSvc.cloudAPI = srv.URL + "/"
+	httpSvc.oauthURL = srv.URL + "/oauth"
+	qs := NewQuotaService(httpSvc, store)
+	qs.now = func() time.Time { return now }
+	_, _ = qs.noteRead("wait@example.invalid", &httpStatusError{Status: 429, RetryAfter: 5 * time.Minute})
+	if qs.BackoffUntil("wait@example.invalid").IsZero() {
+		t.Fatal("expected initial in-memory backoff")
+	}
+
+	// Simulate peer releasing lock after writing fresh snapshot without backoff.
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = store.SaveQuotaCache(map[string]QuotaCacheUpdate{
+			"wait@example.invalid": {
+				Snapshot:    makeTestQuotaSnapshot(now.Add(-time.Second), 0.9, nil),
+				HasSnapshot: true,
+			},
+		})
+		_ = rl.Close()
+	}()
+
+	acc := seedQuotaPerfAccount(t, "wait@example.invalid", "tok-w", "rt-w")
+	snap, _, skipped, err := qs.fetchEmailSingleflight(context.Background(), acc, "wait@example.invalid", false, false)
+	if err != nil || !skipped || snap == nil {
+		t.Fatalf("expected waited reload success, got skipped=%v snap=%v err=%v", skipped, snap, err)
+	}
+	if !qs.BackoffUntil("wait@example.invalid").IsZero() {
+		t.Fatalf("expected in-memory backoff cleared after contended peer reload, got %v", qs.BackoffUntil("wait@example.invalid"))
+	}
+
+	// Now contend again with allowOnboard=true -> must execute cloud HTTP instead of skipping via waited reload!
+	rl2, _, err := AcquireRefreshLock(context.Background(), store.quotaCacheDir(), "wait@example.invalid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		_ = rl2.Close()
+	}()
+	beforeHits := hits.Load()
+	_, _, skipped2, _ := qs.fetchEmailSingleflight(context.Background(), acc, "wait@example.invalid", true, false)
+	if skipped2 || hits.Load() == beforeHits {
+		t.Fatalf("allowOnboard=true must not skip HTTP via waited reload: skipped=%v hits=%d->%d", skipped2, beforeHits, hits.Load())
+	}
+}
+
+func TestNoteReadDoesNotShortenCachedPersistedBackoff(t *testing.T) {
+	paths := testPaths(t)
+	store := NewStore(paths)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	longUntil := now.Add(30 * time.Minute)
+	if err := store.SaveQuotaCache(map[string]QuotaCacheUpdate{
+		"bo@example.invalid": {BackoffUntil: &longUntil},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	qs := NewQuotaService(NewHTTPService(io.Discard), store)
+	qs.now = func() time.Time { return now }
+	if got := qs.BackoffUntil("bo@example.invalid"); got.Before(longUntil) {
+		t.Fatalf("initial persisted backoff = %v, want >= %v", got, longUntil)
+	}
+	_, _ = qs.noteRead("bo@example.invalid", &httpStatusError{Status: 500})
+	if got := qs.BackoffUntil("bo@example.invalid"); got.Before(longUntil) {
+		t.Fatalf("noteRead shortened cached persisted backoff from %v to %v", longUntil, got)
+	}
+}

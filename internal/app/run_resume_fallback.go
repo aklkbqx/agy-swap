@@ -162,6 +162,29 @@ func stripContinueFlags(args []string) []string {
 	return out
 }
 
+// stripConversationFlags drops resume/continue flags so cross-account drift
+// when cross-account resume is disallowed starts a fresh clean conversation.
+func stripConversationFlags(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-c" || arg == "--continue":
+		case arg == "--conversation" || arg == "--resume" || arg == "-r":
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case strings.HasPrefix(arg, "--conversation=") || strings.HasPrefix(arg, "--resume=") || strings.HasPrefix(arg, "-r="):
+		default:
+			out = append(out, arg)
+		}
+	}
+	return out
+}
+
 // handoffRedactEmails collects active and saved account emails so the 2-Tier
 // clean handoff redactor scrubs all known owner addresses.
 func (a *Application) handoffRedactEmails(accounts *Accounts, extraEmails ...string) []string {
@@ -326,11 +349,13 @@ func (a *Application) tryAdoptAuthMismatchPeer(
 		ActiveModelFamily: activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride),
 		Model:             firstString(child.Label, child.Model),
 	}
-	floor := adoptFloorSwitchIn
-	if isManualSwitchActiveOnDisk(a.loadAutoSwapState(), actual) {
+	now := autoSwapNow()
+	state := a.loadAutoSwapState()
+	floor := adoptFloorLowWater
+	if isManualSwitchActiveOnDiskAt(state, actual, now) {
 		floor = adoptFloorPositive
 	}
-	if !a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, actual, "", s.opts.Profile, need, false, floor, autoSwapNow()) {
+	if !a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, actual, "", s.opts.Profile, need, false, floor, true, now) {
 		return runRecovery{}, false
 	}
 	a.syncAccountLocalIdentity(actual)

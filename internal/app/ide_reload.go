@@ -29,6 +29,14 @@ type ideHubDescriptor struct {
 	Path      string
 }
 
+func isIDEHubCommandLine(cmdline string) bool {
+	lower := strings.ToLower(cmdline)
+	if !strings.Contains(lower, "--hub") {
+		return false
+	}
+	return strings.Contains(lower, "agy") || strings.Contains(lower, "antigravity") || strings.Contains(lower, "language_server")
+}
+
 var ideRunningCheck = detectAntigravityIDERunning
 
 var allowIDEHubReloadInTests bool
@@ -496,8 +504,9 @@ func syncIDEOnboardingStateOffline(home, email string, isGCPTos bool) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		out, err := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath,
-			"SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';").Output()
+		selCmd := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		selCmd.Stdin = strings.NewReader("SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';\n")
+		out, err := selCmd.Output()
 		cancel()
 		if err != nil {
 			continue
@@ -532,7 +541,9 @@ func syncIDEOnboardingStateOffline(home, email string, isGCPTos bool) {
 		hexVal := hex.EncodeToString(updatedJSON)
 		updateSQL := "UPDATE ItemTable SET value = CAST(X'" + hexVal + "' AS TEXT) WHERE key = 'google.google-antigravity';"
 		uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath, updateSQL).Run()
+		updCmd := exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		updCmd.Stdin = strings.NewReader(updateSQL + "\n")
+		_ = updCmd.Run()
 		uCancel()
 	}
 }
@@ -552,8 +563,9 @@ func clearIDEOnboardingStateOffline(home string) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		out, err := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath,
-			"SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';").Output()
+		selCmd := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		selCmd.Stdin = strings.NewReader("SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';\n")
+		out, err := selCmd.Output()
 		cancel()
 		if err != nil {
 			continue
@@ -588,7 +600,9 @@ func clearIDEOnboardingStateOffline(home string) {
 		hexVal := hex.EncodeToString(updatedJSON)
 		updateSQL := "UPDATE ItemTable SET value = CAST(X'" + hexVal + "' AS TEXT) WHERE key = 'google.google-antigravity';"
 		uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath, updateSQL).Run()
+		clrCmd := exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		clrCmd.Stdin = strings.NewReader(updateSQL + "\n")
+		_ = clrCmd.Run()
 		uCancel()
 	}
 }

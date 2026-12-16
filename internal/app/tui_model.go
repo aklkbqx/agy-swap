@@ -398,7 +398,9 @@ func (s *tuiState) setAccountsWithVaultCache(accounts *Accounts, vaultCache map[
 	if accounts != nil {
 		s.accounts = accounts
 	}
-	s.vaultCache = vaultCache
+	if accounts != nil || vaultCache != nil {
+		s.vaultCache = vaultCache
+	}
 	s.clampSelection()
 	if local := localActiveEmail(s.accounts, s.current); local != "" {
 		s.active = local

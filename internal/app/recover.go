@@ -454,7 +454,7 @@ func (a *Application) runRecover(ctx context.Context, opts recoverOptions, deps 
 	}
 	if ctx.Err() != nil {
 		summary.Status = "interrupted"
-	} else {
+	} else if summary.Status == "completed" {
 		_ = completeRecoveryBootLedger(deps.paths, bootID, summary, deps.now().UTC())
 		if deps.driver != nil && (summary.Launched > 0 || summary.Parked > 0 || summary.Failed > 0) {
 			_ = deps.driver.Notify(
@@ -831,6 +831,11 @@ func (a *Application) runRecoveryWaveLoop(
 			}
 
 			if hasCP && cp.TurnState == "idle" && !liveSubagents {
+				if opts.IdlePark == 0 {
+					if cpAt, parseErr := parseUTC(cp.UpdatedAt); parseErr == nil && !cpAt.Before(slot.StartedAt) {
+						continue
+					}
+				}
 				if slot.IdleSince.IsZero() {
 					slot.IdleSince = now
 				}
@@ -923,10 +928,15 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 	for {
 		now := deps.now().UTC()
 		cp, hasCP := ReadPaneCheckpoint(deps.paths, cand.PaneID)
+		cpFresh := false
 		if hasCP {
 			if cpAt, parseErr := parseUTC(cp.UpdatedAt); parseErr == nil && !cpAt.Before(launchedAt) {
+				cpFresh = true
+				if cp.CleanExit {
+					return nil, false
+				}
 				confirmedAlive = true
-				if cp.TurnState == "working" {
+				if cp.TurnState == "working" || cp.TurnState == "waiting_user" {
 					return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, true
 				}
 			}
@@ -934,7 +944,10 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 
 		elapsed := now.Sub(launchedAt)
 		if !fallbackInjected && elapsed >= deps.fallbackAfter {
-			alive := confirmedAlive || (hasCP && cp.PID > 0 && deps.isProcessAlive(cp.PID))
+			alive := false
+			if cpFresh && !cp.CleanExit {
+				alive = (cp.ChildPID > 0 && deps.isProcessAlive(cp.ChildPID)) || (cp.PID > 0 && deps.isProcessAlive(cp.PID))
+			}
 			if !alive {
 				if panes, err := deps.driver.ListPanes(ctx); err == nil {
 					for _, p := range panes {
@@ -965,6 +978,11 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 		}
 	}
 
+	if cp, hasCP := ReadPaneCheckpoint(deps.paths, cand.PaneID); hasCP && cp.CleanExit {
+		if cpAt, parseErr := parseUTC(cp.UpdatedAt); parseErr == nil && !cpAt.Before(launchedAt) {
+			return nil, false
+		}
+	}
 	if confirmedAlive {
 		return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, true
 	}
@@ -995,13 +1013,6 @@ func parkRecoveredSlot(ctx context.Context, deps recoverDeps, slot *activeRecove
 	if tail == "" {
 		tail = "Session reached idle after recovery and was parked to free memory."
 	}
-	_ = deps.driver.Notify(
-		ctx,
-		"Recovered & Parked: "+firstString(slot.Candidate.Project, slot.Candidate.PaneID),
-		tail,
-		"info",
-		"agy-swap-recover",
-	)
 	if err := deps.driver.SendText(ctx, slot.Candidate.PaneID, "/exit", true); err != nil {
 		return false
 	}
@@ -1012,6 +1023,13 @@ func parkRecoveredSlot(ctx context.Context, deps recoverDeps, slot *activeRecove
 	if !waitExitForPane(ctx, deps, slot.Candidate.PaneID, procPID) {
 		return false
 	}
+	_ = deps.driver.Notify(
+		ctx,
+		"Recovered & Parked: "+firstString(slot.Candidate.Project, slot.Candidate.PaneID),
+		tail,
+		"info",
+		"agy-swap-recover",
+	)
 
 	if fresh, ok := ReadPaneCheckpoint(deps.paths, slot.Candidate.PaneID); ok {
 		cp = fresh
@@ -1034,7 +1052,7 @@ func parkRecoveredSlot(ctx context.Context, deps recoverDeps, slot *activeRecove
 
 func waitExitForPane(ctx context.Context, deps recoverDeps, paneID string, pid int) bool {
 	deadline := deps.now().Add(deps.exitWaitTimeout)
-	for deps.now().Before(deadline) {
+	for {
 		pidDead := pid <= 0 || !deps.isProcessAlive(pid)
 		shellBack := false
 		if panes, err := deps.driver.ListPanes(ctx); err == nil {
@@ -1055,11 +1073,13 @@ func waitExitForPane(ctx context.Context, deps recoverDeps, paneID string, pid i
 		if pidDead && shellBack {
 			return true
 		}
+		if !deps.now().Before(deadline) {
+			return false
+		}
 		if err := deps.sleep(ctx, deps.exitPollInterval); err != nil {
 			return false
 		}
 	}
-	return false
 }
 
 func extractTailSummary(screenText string, maxChars int) string {
@@ -1079,8 +1099,12 @@ func extractTailSummary(screenText string, maxChars int) string {
 		kept[i], kept[j] = kept[j], kept[i]
 	}
 	joined := strings.Join(kept, " · ")
-	if maxChars > 0 && len(joined) > maxChars {
-		return strings.TrimSpace(joined[:maxChars-3]) + "..."
+	runes := []rune(joined)
+	if maxChars > 0 && len(runes) > maxChars {
+		if maxChars <= 3 {
+			return string(runes[:maxChars])
+		}
+		return strings.TrimSpace(string(runes[:maxChars-3])) + "..."
 	}
 	return joined
 }

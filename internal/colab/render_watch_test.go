@@ -1706,3 +1706,139 @@ func TestRunWatchDynamicWidthResize(t *testing.T) {
 		t.Errorf("expected resized 145-col hairline in watch output:\n%s", rendered)
 	}
 }
+
+func TestRunWatchPreservesLiveSnapshotOnSessionsProbeError(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	bal := 12.5
+	var tick atomic.Int32
+	var out bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWatch(ctx, WatchOptions{
+			Interval:     5 * time.Millisecond,
+			Live:         true,
+			LiveInterval: time.Millisecond,
+			JSON:         true,
+			Out:          &out,
+			SnapshotFn: func(_ context.Context, live bool) Snapshot {
+				n := tick.Add(1)
+				if n >= 3 {
+					cancel()
+					return Snapshot{}
+				}
+				if n == 1 {
+					return Snapshot{
+						SchemaVersion:  SchemaVersion,
+						GeneratedAtUTC: now.Format(time.RFC3339),
+						LiveProbed:     true,
+						Slots: []SlotInfo{
+							{
+								Slot:       "slot0",
+								AuthStatus: "ready",
+								Email:      "slot0@example.com",
+								Usage:      UsageInfo{BalanceUnits: &bal, Source: "live"},
+								GPUs: []GPURental{{
+									Slot:        "slot0",
+									SessionName: "?",
+									GPUType:     "T4",
+									EndpointID:  "ep-foreign",
+									Source:      "cloud",
+									IsForeign:   true,
+								}},
+							},
+							{
+								Slot:       "slot1",
+								AuthStatus: "ready",
+								Email:      "slot1@example.com",
+								GPUs: []GPURental{{
+									Slot:       "slot1",
+									EndpointID: "ep-ended",
+									GPUType:    "L4",
+									Source:     "cloud",
+								}},
+							},
+						},
+						Alerts: []AlertItem{{Level: "warn", Code: "foreign_gpu", Slot: "slot0", SessionName: "?"}},
+					}
+				}
+				return Snapshot{
+					SchemaVersion:  SchemaVersion,
+					GeneratedAtUTC: now.Add(time.Second).Format(time.RFC3339),
+					LiveProbed:     true,
+					Slots: []SlotInfo{
+						{
+							Slot:       "slot0",
+							AuthStatus: "ready",
+							Email:      "slot0@example.com",
+							ProbeError: "sessions: timeout",
+						},
+						{
+							Slot:       "slot1",
+							AuthStatus: "ready",
+							Email:      "slot1@example.com",
+							ProbeError: "usage: timeout", // sessions succeeded cleanly (no GPUs left)
+						},
+					},
+				}
+			},
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunWatch error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("RunWatch timed out")
+	}
+
+	raw := out.String()
+	if strings.Contains(raw, `"ep-foreign"`) == false {
+		t.Fatalf("expected ep-foreign in watch output")
+	}
+	// Check second snapshot preserves slot0 foreign GPU while slot1 does not resurrect ep-ended.
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	var lastSnap Snapshot
+	for _, line := range lines {
+		var rec struct {
+			Type     string    `json:"type"`
+			Snapshot *Snapshot `json:"snapshot"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.Type == "snapshot" && rec.Snapshot != nil {
+			lastSnap = *rec.Snapshot
+		}
+	}
+	if len(lastSnap.Slots) != 2 || len(lastSnap.Slots[0].GPUs) != 1 || lastSnap.Slots[0].GPUs[0].EndpointID != "ep-foreign" {
+		t.Fatalf("slot0 failed sessions probe did not preserve foreign GPU: %+v", lastSnap.Slots)
+	}
+	if len(lastSnap.Slots[1].GPUs) != 0 {
+		t.Fatalf("slot1 with usage-only error resurrected stopped cloud GPU: %+v", lastSnap.Slots[1].GPUs)
+	}
+}
+
+func TestColabIsWideRuneEmojiAndSlotRowAlignment(t *testing.T) {
+	if got := displayWidth("🚀"); got != 2 {
+		t.Fatalf("displayWidth(🚀) = %d, want 2", got)
+	}
+	pal := newOLEDPalette(false)
+	slots := []SlotInfo{
+		{Slot: "default", AuthStatus: "ready", Email: "a@example.com"},
+		{Slot: "alt", AuthStatus: "ready", Email: "verylongemail@example.com"},
+	}
+	layout := computeFleetLayout(Snapshot{Slots: slots}, time.Now(), 70, pal)
+	bal := 10.0
+	line := renderSlotHeaderLine(SlotInfo{
+		Slot:       "default",
+		AuthStatus: "ready",
+		Email:      "a@example.com",
+		Usage:      UsageInfo{BalanceUnits: &bal},
+	}, layout, 70, pal)
+	if w := displayWidth(line); w != 70 {
+		t.Fatalf("renderSlotHeaderLine width = %d, want 70: %q", w, line)
+	}
+}

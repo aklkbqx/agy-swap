@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"sort"
@@ -280,7 +281,7 @@ func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[s
 	changed := false
 	for _, candidate := range selected {
 		cached, ok := cache.Files[candidate.path]
-		if ok && cached.MtimeNS == candidate.info.ModTime().UnixNano() && cached.Size == candidate.info.Size() {
+		if ok && cached.MtimeNS == candidate.info.ModTime().UnixNano() && cached.Size == candidate.info.Size() && cached.ScannedOffset == candidate.info.Size() {
 			next.Files[candidate.path] = cached
 			liveEvidence = append(liveEvidence, cached.Evidence)
 			continue
@@ -299,7 +300,9 @@ func (s *LogScanner) Scan() (map[string]map[string]LimitRecord, map[string]map[s
 		}
 		next.Files[candidate.path] = entry
 		liveEvidence = append(liveEvidence, evidence)
-		changed = true
+		if !ok || !reflect.DeepEqual(entry, cached) {
+			changed = true
+		}
 	}
 	if len(cache.Files) != len(next.Files) {
 		changed = true
@@ -361,8 +364,9 @@ var (
 	streamExitLogPattern = regexp.MustCompile(`(?i)Stream goroutine exited for\s+([0-9a-f-]+)`)
 	resolvedPattern      = regexp.MustCompile(`(?i)\bresolving model\s+(.+?)\s*$`)
 	labelPattern         = regexp.MustCompile(`(?i)\blabel\s*=\s*["']([^"']+)`)
-	ideTimePattern       = regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})`)
-	glogTimePattern      = regexp.MustCompile(`\b[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})`)
+	ideTimePattern       = regexp.MustCompile(`(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?`)
+	glogLineTimePattern  = regexp.MustCompile(`^\s*[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?`)
+	glogTimePattern      = regexp.MustCompile(`\b[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?`)
 )
 
 func quotaKey(label string) string {
@@ -633,7 +637,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 		}
 		existing, ok := evidence[email][identity]
 		old, _ := parseUTC(existing.ObservedAt)
-		if ok && !observed.After(old) {
+		if ok && observed.Before(old) {
 			return
 		}
 		evidence[email][identity] = EvidenceRecord{State: state, ObservedAt: isoTime(observed), Model: model.Label, Family: model.Family, Key: model.Key, Limit: limit}
@@ -665,7 +669,15 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 				line := string(rawLine)
 				if hasEmail {
 					if match := emailLogPattern.FindStringSubmatch(line); match != nil {
-						currentEmail = normalizeEmail(match[1])
+						nextEmail := normalizeEmail(match[1])
+						if nextEmail != currentEmail {
+							for id, req := range pending {
+								if req == nil || !strings.EqualFold(req.Email, nextEmail) {
+									delete(pending, id)
+								}
+							}
+						}
+						currentEmail = nextEmail
 						current = modelContext{}
 						pendingResolved = ""
 					}
@@ -701,7 +713,7 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 				}
 				var latest *pendingRequest
 				if len(pending) > 0 && (hasResponse || hasError) {
-					latest = latestPending(pending)
+					latest = latestPending(pending, currentEmail)
 				}
 				if latest != nil && hasResponse {
 					latest.Response = true
@@ -778,9 +790,15 @@ func scanLogFileIncremental(path string, info os.FileInfo, prev *logFileCache) (
 	return entry, entry.Evidence, nil
 }
 
-func latestPending(pending map[string]*pendingRequest) *pendingRequest {
+func latestPending(pending map[string]*pendingRequest, email string) *pendingRequest {
 	var latest *pendingRequest
 	for _, request := range pending {
+		if request == nil {
+			continue
+		}
+		if email != "" && !strings.EqualFold(request.Email, email) {
+			continue
+		}
 		if latest == nil || request.SentAt.After(latest.SentAt) {
 			latest = request
 		}
@@ -788,27 +806,37 @@ func latestPending(pending map[string]*pendingRequest) *pendingRequest {
 	return latest
 }
 
-func parseLogTimestamp(line string, reference time.Time) (time.Time, bool) {
-	if match := ideTimePattern.FindStringSubmatch(line); match != nil {
-		value := fmt.Sprintf("%s-%s-%s %s:%s:%s", match[1], match[2], match[3], match[4], match[5], match[6])
-		parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local)
-		if err == nil {
-			return parsed.UTC(), true
-		}
+func parseFracNsec(frac string) int {
+	if frac == "" {
+		return 0
 	}
-	match := glogTimePattern.FindStringSubmatch(line)
-	if match == nil {
+	if len(frac) > 9 {
+		frac = frac[:9]
+	}
+	for len(frac) < 9 {
+		frac += "0"
+	}
+	v, _ := strconv.Atoi(frac)
+	return v
+}
+
+func parseGlogMatchTimestamp(match []string, reference time.Time) (time.Time, bool) {
+	if len(match) < 6 {
 		return time.Time{}, false
 	}
 	var month, day, hour, minute, second int
-	_, err := fmt.Sscanf(strings.Join(match[1:], " "), "%d %d %d %d %d", &month, &day, &hour, &minute, &second)
+	_, err := fmt.Sscanf(strings.Join(match[1:6], " "), "%d %d %d %d %d", &month, &day, &hour, &minute, &second)
 	if err != nil {
 		return time.Time{}, false
+	}
+	nsec := 0
+	if len(match) > 6 {
+		nsec = parseFracNsec(match[6])
 	}
 	ref := reference.In(time.Local)
 	var candidates []time.Time
 	for _, year := range []int{ref.Year() - 1, ref.Year(), ref.Year() + 1} {
-		candidate := time.Date(year, time.Month(month), day, hour, minute, second, 0, time.Local)
+		candidate := time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.Local)
 		if int(candidate.Month()) == month && candidate.Day() == day {
 			candidates = append(candidates, candidate)
 		}
@@ -818,6 +846,24 @@ func parseLogTimestamp(line string, reference time.Time) (time.Time, bool) {
 	}
 	sort.Slice(candidates, func(i, j int) bool { return absDuration(candidates[i].Sub(ref)) < absDuration(candidates[j].Sub(ref)) })
 	return candidates[0].UTC(), true
+}
+
+func parseLogTimestamp(line string, reference time.Time) (time.Time, bool) {
+	if match := glogLineTimePattern.FindStringSubmatch(line); match != nil {
+		if ts, ok := parseGlogMatchTimestamp(match, reference); ok {
+			return ts, true
+		}
+	}
+	if match := ideTimePattern.FindStringSubmatch(line); match != nil {
+		value := fmt.Sprintf("%s-%s-%s %s:%s:%s", match[1], match[2], match[3], match[4], match[5], match[6])
+		if parsed, err := time.ParseInLocation("2006-01-02 15:04:05", value, time.Local); err == nil {
+			if len(match) > 7 && match[7] != "" {
+				parsed = parsed.Add(time.Duration(parseFracNsec(match[7])))
+			}
+			return parsed.UTC(), true
+		}
+	}
+	return parseGlogMatchTimestamp(glogTimePattern.FindStringSubmatch(line), reference)
 }
 func absDuration(d time.Duration) time.Duration {
 	if d < 0 {

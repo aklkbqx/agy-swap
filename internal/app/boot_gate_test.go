@@ -517,3 +517,54 @@ func TestResolveSharedSwapEpochAndCrossPeerBootSeq(t *testing.T) {
 		t.Fatalf("stale LastSwapAt epoch = %d, want now %d", got, now.UnixNano())
 	}
 }
+
+func TestBootGateFutureLastLaunchAtClockSkewDoesNotStall(t *testing.T) {
+	overrideBootGateTimingsForTest(t)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	bootGateNowFunc = func() time.Time { return now }
+	t.Cleanup(func() { bootGateNowFunc = time.Now })
+
+	paths := testPaths(t)
+	writeBootGateState(paths, BootGateState{
+		LastLaunchAt: isoTime(now.Add(10 * time.Minute)),
+		BootSeq:      4,
+	})
+	start := time.Now()
+	lease, err := AcquireBootGate(context.Background(), paths, BootGateOptions{
+		Enabled:   true,
+		MinGapMs:  150,
+		HoldCapMs: 200,
+	})
+	if err != nil {
+		t.Fatalf("AcquireBootGate under future clock skew failed: %v", err)
+	}
+	defer lease.Release()
+	if time.Since(start) > time.Second {
+		t.Fatalf("AcquireBootGate stalled for %v under future LastLaunchAt", time.Since(start))
+	}
+	if lease.BootSeq() != 1 {
+		t.Fatalf("BootSeq under future skew = %d, want reset to 1", lease.BootSeq())
+	}
+}
+
+func TestWaitBootGateIdleReChecksAtDeadline(t *testing.T) {
+	overrideBootGateTimingsForTest(t)
+	bootGatePollFloor = 200 * time.Millisecond
+	bootGatePollMax = 200 * time.Millisecond
+
+	paths := testPaths(t)
+	if err := ensurePrivateDir(filepath.Dir(paths.BootGateLockPath())); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := acquireFileLock(paths.BootGateLockPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		_ = lock.Close()
+	}()
+	if err := WaitBootGateIdle(context.Background(), paths, 60*time.Millisecond); err != nil {
+		t.Fatalf("WaitBootGateIdle should re-check at deadline and succeed, got %v", err)
+	}
+}

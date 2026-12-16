@@ -438,3 +438,77 @@ func TestGoFallbackDoesNotClaimVerification(t *testing.T) {
 		t.Fatalf("fallback message = %q", out.String())
 	}
 }
+
+func TestGoFallbackRequiresExplicitOptInOnTLSError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("go fallback is skipped on Windows")
+	}
+	dir := t.TempDir()
+	calledMarker := filepath.Join(dir, "go-invoked")
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte("#!/bin/sh\ntouch "+calledMarker+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(dir, "agy-swap")
+	if err := os.WriteFile(current, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("AGY_SWAP_GO_FALLBACK", "")
+	t.Setenv("AGY_SWAP_NO_GO_FALLBACK", "")
+	a := &Application{Version: "2.20.1", Out: io.Discard, Err: io.Discard, p: makePalette(false)}
+	tlsErr := errors.New("x509: certificate signed by unknown authority")
+	if a.tryGoToolchainFallback(context.Background(), "2.99.0", current, "", tlsErr) {
+		t.Fatal("expected TLS failure not to auto-trigger unverified go install fallback")
+	}
+	if _, err := os.Stat(calledMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected go binary not to run without AGY_SWAP_GO_FALLBACK=1, stat err=%v", err)
+	}
+}
+
+func TestHTTPServiceRedirectPolicies(t *testing.T) {
+	// 1. OAuth/Cloud Code jsonRequest must block redirects instead of forwarding Authorization.
+	var leakCount atomic.Int32
+	leakTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leakCount.Add(1)
+		_, _ = w.Write([]byte(`{"leaked":true}`))
+	}))
+	defer leakTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, leakTarget.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	svc := NewHTTPService(io.Discard)
+	_, status, err := svc.jsonRequest(context.Background(), http.MethodGet, redirector.URL+"/api", map[string]string{"Authorization": "Bearer topsecret"}, nil, 2*time.Second, 4096)
+	if err == nil || status != http.StatusFound {
+		t.Fatalf("expected redirect to stop with status 302, got status=%d err=%v", status, err)
+	}
+	if leakCount.Load() != 0 {
+		t.Fatalf("jsonRequest followed redirect %d times", leakCount.Load())
+	}
+
+	// 2. Release download redirect helper allows HTTPS and loopback, blocks remote HTTP downgrade, and strips auth headers.
+	prevURL, _ := url.Parse("https://github.com/aklkbqx/agy-swap/releases/download/v1.0.0/bin")
+	prevReq := &http.Request{URL: prevURL}
+	nonLoopbackHTTP, _ := http.NewRequest(http.MethodGet, "http://evil.example/bin", nil)
+	if err := enforceHTTPSReleaseRedirects(nonLoopbackHTTP, []*http.Request{prevReq}); err == nil {
+		t.Fatal("expected non-loopback http redirect to be rejected")
+	}
+
+	crossHTTPS, _ := http.NewRequest(http.MethodGet, "https://release-assets.githubusercontent.com/bin", nil)
+	crossHTTPS.Header.Set("Authorization", "Bearer secret")
+	crossHTTPS.Header.Set("Cookie", "sid=secret")
+	if err := enforceHTTPSReleaseRedirects(crossHTTPS, []*http.Request{prevReq}); err != nil {
+		t.Fatalf("expected https redirect to succeed, got %v", err)
+	}
+	if crossHTTPS.Header.Get("Authorization") != "" || crossHTTPS.Header.Get("Cookie") != "" {
+		t.Fatalf("expected cross-host release redirect to strip auth headers, got auth=%q cookie=%q", crossHTTPS.Header.Get("Authorization"), crossHTTPS.Header.Get("Cookie"))
+	}
+
+	// 3. Account transport client must refuse redirects.
+	acctTr := newAccountTransport(http.DefaultTransport.(*http.Transport), time.Second, false)
+	if err := acctTr.client.CheckRedirect(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("expected account transport CheckRedirect to return http.ErrUseLastResponse, got %v", err)
+	}
+}

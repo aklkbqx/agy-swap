@@ -2,7 +2,7 @@
 # Install the native agy-swap binary. No Python runtime is required.
 set -euo pipefail
 
-VERSION="${AGY_SWAP_VERSION:-3.1.0}"
+VERSION="${AGY_SWAP_VERSION:-3.1.1}"
 VERSION="${VERSION#v}"
 TARGET_DIR="${AGY_SWAP_TARGET_DIR:-${HOME}/.local/bin}"
 TARGET_FILE="${TARGET_DIR}/agy-swap"
@@ -54,18 +54,26 @@ if [[ -z "${AGY_SWAP_TARGET_DIR:-}" && -z "${AGY_SWAP_VERSION:-}" ]] && command 
       rm -f "${HOME}/.local/bin/agy-swap"
       printf "  %b✓%b Removed duplicate binary at %s to prevent shadowing Homebrew\n" "$YELLOW" "$NC" "${HOME}/.local/bin/agy-swap"
     fi
+    if [[ -L "${HOME}/.local/bin/agy-statusline" ]]; then
+      sl_target="$(readlink "${HOME}/.local/bin/agy-statusline" 2>/dev/null || true)"
+      if [[ "$sl_target" == "agy-swap" || "$sl_target" == "${HOME}/.local/bin/agy-swap" ]]; then
+        rm -f "${HOME}/.local/bin/agy-statusline"
+      fi
+    fi
     printf "\n%b🚀 Upgrade complete! Run '%bagy-swap%b' to launch the interactive manager.%b\n\n" "$GREEN" "$BOLD" "$GREEN" "$NC"
     exit 0
   fi
 fi
 
 # If target directory was not explicitly overridden, update where agy-swap is currently installed
-if [[ -z "${AGY_SWAP_TARGET_DIR:-}" ]] && command -v agy-swap >/dev/null 2>&1; then
-  existing_path="$(command -v agy-swap)"
-  existing_dir="$(dirname "$existing_path")"
-  if [[ -w "$existing_dir" ]]; then
-    TARGET_DIR="$existing_dir"
-    TARGET_FILE="$existing_path"
+if [[ -z "${AGY_SWAP_TARGET_DIR:-}" ]]; then
+  existing_path="$(type -P agy-swap 2>/dev/null || command -v agy-swap 2>/dev/null || true)"
+  if [[ -n "$existing_path" && "$existing_path" == */* ]]; then
+    existing_dir="$(dirname "$existing_path")"
+    if [[ -w "$existing_dir" ]]; then
+      TARGET_DIR="$existing_dir"
+      TARGET_FILE="$existing_path"
+    fi
   fi
 fi
 
@@ -104,8 +112,10 @@ download_file() {
     opts+=("-k")
   fi
   if [[ -n "${AGY_SWAP_CURL_FLAGS:-}" ]]; then
+    set -f
     # shellcheck disable=SC2206
     opts+=(${AGY_SWAP_CURL_FLAGS})
+    set +f
   fi
 
   # Attempt 1: Standard TLS verification
@@ -184,7 +194,10 @@ printf "  %b✓%b Cryptographic SHA-256 integrity verified: %b%s...%b\n" "$GREEN
 
 chmod 0755 "${tmp_dir}/${asset_name}"
 reported_version="$("${tmp_dir}/${asset_name}" --version 2>/dev/null || true)"
-if [[ "$reported_version" != "agy-swap v${VERSION}"* ]]; then
+reported_bin=""
+reported_ver=""
+read -r reported_bin reported_ver _ <<<"$reported_version"
+if [[ "$reported_bin" != "agy-swap" || "$reported_ver" != "v${VERSION}" ]]; then
   printf "%bError: downloaded binary reported an unexpected version: %s%b\n" "$RED" "$reported_version" "$NC" >&2
   exit 1
 fi

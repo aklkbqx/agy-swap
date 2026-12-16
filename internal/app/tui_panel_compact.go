@@ -161,16 +161,20 @@ func (a *Application) tuiHorizonCompactBay(state *tuiState, width, maxRows int) 
 		return card
 	}
 	innerW := width
+	innerMax := maxRows
 	if p.PanelBg == "" {
 		innerW = maxInt(8, width-4)
+		if maxRows > 0 {
+			innerMax = maxInt(1, maxRows-2)
+		}
 	}
 	pools := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
-	rows := renderCompactBayPoolRows(p, lang, pools, innerW, maxRows, now)
-	if maxRows > 2 && len(rows) < maxRows {
+	rows := renderCompactBayPoolRows(p, lang, pools, innerW, innerMax, now)
+	if innerMax > 2 && len(rows) < innerMax {
 		rows = append(rows, tuiHorizonCompactSummaryRow(p, lang, account, pools, now))
 	}
-	if len(rows) > maxRows {
-		rows = rows[:maxRows]
+	if len(rows) > innerMax {
+		rows = rows[:innerMax]
 	}
 	return tuiWrapPanelSurface(p, rows, width, "")
 }

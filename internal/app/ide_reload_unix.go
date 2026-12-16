@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -26,6 +27,24 @@ func signalProcessTerm(pid int) error {
 		return nil
 	}
 	return syscall.Kill(pid, syscall.SIGTERM)
+}
+
+func isIDEHubProcess(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil && len(raw) > 0 {
+			return isIDEHubCommandLine(strings.ReplaceAll(string(raw), "\x00", " "))
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	if err != nil {
+		return false
+	}
+	return isIDEHubCommandLine(string(out))
 }
 
 func detectAntigravityIDERunning() bool {

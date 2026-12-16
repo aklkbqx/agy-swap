@@ -433,3 +433,107 @@ func TestCLIDonateAndSponsorLinksAndTUIHelp(t *testing.T) {
 		t.Fatalf("expected tuiOpenDonate to open GitHub Sponsors, got %v", opened)
 	}
 }
+
+func TestSignalContextForExtendedCommandExcludesInterruptForRun(t *testing.T) {
+	if !extendedCommandExcludesInterrupt([]string{"run", "-c"}) {
+		t.Fatal("run command must exclude os.Interrupt from Application.Run signal.NotifyContext")
+	}
+	if !extendedCommandExcludesInterrupt([]string{"--json", "run"}) {
+		t.Fatal("--json run command must exclude os.Interrupt")
+	}
+	if extendedCommandExcludesInterrupt([]string{"doctor"}) {
+		t.Fatal("non-run extended command should still receive os.Interrupt cancellation")
+	}
+}
+
+func TestCLISwitchJSONDoesNotOpenTUIOnTTYAndBooleanEqualsParse(t *testing.T) {
+	f := newCLIFixture(t, "alpha@example.com")
+	f.a.stdinTTY = true
+	f.a.stdoutTTY = true
+	if code := f.run("", "switch", "--json"); code != 1 {
+		t.Fatalf("switch --json on TTY expected exit 1, got %d (out=%q err=%q)", code, f.out.String(), f.errOut.String())
+	}
+	var errPayload map[string]any
+	if err := json.Unmarshal(f.out.Bytes(), &errPayload); err != nil {
+		t.Fatalf("switch --json did not emit JSON: %v (out=%q)", err, f.out.String())
+	}
+
+	f.a.stdinTTY = false
+	f.a.stdoutTTY = false
+	if code := f.run("", "list", "--json=false"); code != 0 || strings.HasPrefix(strings.TrimSpace(f.out.String()), "{") {
+		t.Fatalf("list --json=false failed or emitted JSON: code=%d out=%q err=%q", code, f.out.String(), f.errOut.String())
+	}
+	if code := f.run("", "switch", "1", "--force=false"); code != 0 {
+		t.Fatalf("switch 1 --force=false failed: code=%d err=%q", code, f.errOut.String())
+	}
+	if code := f.run(`{"email":"alpha@example.com"}`, "statusline", "render", "--legacy"); code != 0 {
+		t.Fatalf("statusline render --legacy failed: code=%d err=%q", code, f.errOut.String())
+	}
+	if code := f.run(`{"email":"alpha@example.com"}`, "statusline", "render", "--plain"); code != 0 {
+		t.Fatalf("statusline render --plain failed: code=%d err=%q", code, f.errOut.String())
+	}
+	if code := f.run("", "limit", "set", "1", "1h", "--group", "gpt"); code != 0 || !strings.Contains(f.out.String(), "GPT") || strings.Contains(f.out.String(), "Gpt") {
+		t.Fatalf("limit set --group gpt expected 'GPT', got code=%d out=%q err=%q", code, f.out.String(), f.errOut.String())
+	}
+	if code := f.run("", "forecast"); code != 0 || !strings.Contains(f.out.String(), "unknown") || strings.Contains(f.out.String(), "0.0%") {
+		t.Fatalf("forecast with unknown quota expected 'unknown', got code=%d out=%q", code, f.out.String())
+	}
+}
+
+func TestParseExtendedRunHandlesBooleanEqualsFlags(t *testing.T) {
+	cmd, opts, _, err := parseExtended([]string{"run", "--auto-swap=true", "--json=false", "-c"})
+	if err != nil {
+		t.Fatalf("parseExtended failed: %v", err)
+	}
+	if cmd != "run" || !opts.AutoSwap || opts.JSON {
+		t.Fatalf("unexpected cmd/opts: cmd=%q AutoSwap=%v JSON=%v", cmd, opts.AutoSwap, opts.JSON)
+	}
+	if len(opts.RunArgs) != 1 || opts.RunArgs[0] != "-c" {
+		t.Fatalf("RunArgs = %v, want [-c]", opts.RunArgs)
+	}
+
+	cmd2, opts2, _, err := parseExtended([]string{"--json=false", "run", "--auto-swap=false", "--force=true", "--", "--help"})
+	if err != nil {
+		t.Fatalf("parseExtended reordered failed: %v", err)
+	}
+	if cmd2 != "run" || opts2.AutoSwap || opts2.JSON || !opts2.Force {
+		t.Fatalf("unexpected reordered opts: %+v", opts2)
+	}
+	if len(opts2.RunArgs) != 1 || opts2.RunArgs[0] != "--help" {
+		t.Fatalf("reordered RunArgs = %v, want [--help]", opts2.RunArgs)
+	}
+
+	if _, _, _, err := parseExtended([]string{"run", "--auto-swap=bogus"}); err == nil {
+		t.Fatal("expected error for invalid boolean value on --auto-swap=bogus")
+	}
+}
+
+func TestParseCLIHandlesShortBooleanEqualsFlags(t *testing.T) {
+	res, err := parseCLI([]string{"-h=true"})
+	if err != nil {
+		t.Fatalf("parseCLI -h=true failed: %v", err)
+	}
+	if !res.help {
+		t.Fatal("expected help=true for -h=true")
+	}
+
+	resV, err := parseCLI([]string{"-v=true"})
+	if err != nil {
+		t.Fatalf("parseCLI -v=true failed: %v", err)
+	}
+	if !resV.version {
+		t.Fatal("expected version=true for -v=true")
+	}
+
+	resOff, err := parseCLI([]string{"-h=false", "-v=false"})
+	if err != nil {
+		t.Fatalf("parseCLI -h=false -v=false failed: %v", err)
+	}
+	if resOff.help || resOff.version {
+		t.Fatalf("expected help=false and version=false, got help=%v version=%v", resOff.help, resOff.version)
+	}
+
+	if _, err := parseCLI([]string{"-h=bogus"}); err == nil {
+		t.Fatal("expected error for invalid boolean value on -h=bogus")
+	}
+}

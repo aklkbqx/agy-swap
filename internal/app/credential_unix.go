@@ -52,7 +52,7 @@ func geminiSecurityInteractiveLine(action, token string) string {
 	case "set":
 		return "add-generic-password -U -a antigravity -s gemini -X " + encoded + "\n"
 	case "create":
-		return "add-generic-password -a antigravity -s gemini -X " + encoded + " -A\n"
+		return "add-generic-password -a antigravity -s gemini -X " + encoded + " -T /usr/bin/security\n"
 	default:
 		return ""
 	}

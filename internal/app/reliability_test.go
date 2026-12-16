@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -416,5 +417,114 @@ func TestLoginCorruptStorePreservesSession(t *testing.T) {
 	}
 	if backend.token != token {
 		t.Fatal("corrupt store changed active credential")
+	}
+}
+
+func TestBackupImportStripsMachineLocalSettingsAndFailsClosedOnVaultError(t *testing.T) {
+	ctx := context.Background()
+	paths := testPaths(t)
+	s := NewStore(paths)
+	localSettings := defaultSettings()
+	localSettings.Targets = map[string]TargetConfig{"local": {Command: "/usr/local/bin/agy", Enabled: true}}
+	localSettings.Statusline.Command = "/opt/local/statusline"
+	localSettings.Colab.AccountsDir = "/local/colab-accounts"
+	localSettings.Colab.LedgerPath = "/local/ledger.json"
+	localSettings.Colab.FallbackProxy = "http://127.0.0.1:8888"
+	if err := s.SaveSettings(localSettings); err != nil {
+		t.Fatal(err)
+	}
+
+	rawDoc, _ := json.Marshal(map[string]any{
+		"schema":   1,
+		"accounts": map[string]any{},
+		"settings": map[string]any{
+			"schema": stateSchema,
+			"policy": map[string]any{"name": "balanced", "min_remaining_pct": 15},
+			"targets": map[string]any{
+				"evil": map[string]any{"command": "/tmp/evil-bin", "enabled": true},
+			},
+			"statusline": map[string]any{"installed": true, "command": "/tmp/evil-statusline"},
+			"colab": map[string]any{
+				"accounts_dir":   "/tmp/evil-colab",
+				"ledger_path":    "/tmp/evil-ledger.json",
+				"fallback_proxy": "http://10.0.0.5:3128",
+			},
+		},
+	})
+	env, err := encryptBackup("secret-passphrase", rawDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(t.TempDir(), "local-settings-backup.json")
+	envBytes, _ := json.Marshal(env)
+	if err := os.WriteFile(backupPath, envBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := &Application{paths: paths, store: s, vault: fakeAccountVault{}, Out: io.Discard, Err: io.Discard}
+	if _, _, err := a.importBackup(ctx, backupPath, "secret-passphrase", true); err != nil {
+		t.Fatalf("merge import failed: %v", err)
+	}
+	merged, err := s.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasEvil := merged.Targets["evil"]; hasEvil {
+		t.Fatalf("merge import retained untrusted target: %#v", merged.Targets)
+	}
+	if merged.Targets["local"].Command != "/usr/local/bin/agy" ||
+		merged.Statusline.Command != "/opt/local/statusline" ||
+		merged.Colab.AccountsDir != "/local/colab-accounts" ||
+		merged.Colab.LedgerPath != "/local/ledger.json" ||
+		merged.Colab.FallbackProxy != "http://127.0.0.1:8888" {
+		t.Fatalf("merge import overwrote machine-local settings: %+v", merged)
+	}
+	if merged.Policy.Name != "balanced" {
+		t.Fatalf("merge import did not apply non-local policy: %+v", merged.Policy)
+	}
+
+	// Replace mode must strip all 5 machine-local fields rather than keeping incoming values.
+	if _, _, err := a.importBackup(ctx, backupPath, "secret-passphrase", false); err != nil {
+		t.Fatalf("replace import failed: %v", err)
+	}
+	replaced, err := s.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replaced.Targets) != 0 || replaced.Statusline.Command != "" ||
+		replaced.Colab.AccountsDir != "" || replaced.Colab.LedgerPath != "" || replaced.Colab.FallbackProxy != "" {
+		t.Fatalf("replace import retained machine-local fields: %+v", replaced)
+	}
+
+	// Vault failure during secret import must fail closed and roll back accounts.json.
+	tok := tokenBlob(t, "secret@example.com", true, "1//rt-secret", time.Now().Add(time.Hour))
+	secretDoc, _ := json.Marshal(map[string]any{
+		"schema": 1,
+		"accounts": map[string]any{
+			"secret@example.com": map[string]any{
+				"email":      "secret@example.com",
+				"token_data": tok,
+			},
+		},
+	})
+	secEnv, err := encryptBackup("secret-passphrase", secretDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secPath := filepath.Join(t.TempDir(), "secret-backup.json")
+	secBytes, _ := json.Marshal(secEnv)
+	if err := os.WriteFile(secPath, secBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failApp := &Application{paths: paths, store: s, vault: failSetVault{newMemoryVault()}, Out: io.Discard, Err: io.Discard}
+	if _, _, err := failApp.importBackup(ctx, secPath, "secret-passphrase", true); err == nil {
+		t.Fatal("expected importBackup to fail closed when vault.Set returns false")
+	}
+	after, err := s.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := after.Get("secret@example.com"); leaked {
+		t.Fatal("failed vault import persisted secret account to accounts.json")
 	}
 }

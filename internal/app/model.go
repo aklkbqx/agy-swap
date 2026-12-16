@@ -61,10 +61,25 @@ func copyAccounts(accounts *Accounts) *Accounts {
 		Revision:     accounts.Revision,
 		revisionHash: accounts.revisionHash,
 	}
+	if len(accounts.hydratedHot) > 0 {
+		out.hydratedHot = make(map[string]hydratedHotFields, len(accounts.hydratedHot))
+		for k, v := range accounts.hydratedHot {
+			out.hydratedHot[k] = v
+		}
+	}
 	for k, v := range accounts.ByEmail {
 		out.ByEmail[k] = copyAccount(v)
 	}
 	return out
+}
+
+type hydratedHotFields struct {
+	obs              string
+	hasProjectCache  bool
+	projectCacheAt   string
+	geminiAbsent     string
+	geminiFromModels bool
+	backoffUntil     string
 }
 
 type Accounts struct {
@@ -72,6 +87,7 @@ type Accounts struct {
 	ByEmail      map[string]Account
 	Revision     int64
 	revisionHash string
+	hydratedHot  map[string]hydratedHotFields
 }
 
 func NewAccounts() *Accounts {

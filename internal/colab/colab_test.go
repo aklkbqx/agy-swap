@@ -1308,3 +1308,141 @@ func mustWriteFile(t *testing.T, path string, content string, perm os.FileMode) 
 		}
 	}
 }
+
+func TestScrubSecretsRedactsExpandedInlineCredentialsAndSnapshot(t *testing.T) {
+	raw := "Cookie: SID=abc123; SAPISID=xyz789 __Secure-1PSID=sec1 X-Colab-Runtime-Proxy-Token: ptok-999 " +
+		"Authorization: Basic dXNlcjpwYXNzMTIz key=AIzaSyDummyGoogleApiKey123456789 " +
+		"GOCSPX-DummyOAuthSecret9876 https://example.com/run?access_token=ya29.tokval&key=AIzaAnotherKey01234567890&token=t123"
+	scrubbedStr, _ := ScrubSecrets(raw).(string)
+	for _, secret := range []string{"abc123", "xyz789", "sec1", "ptok-999", "dXNlcjpwYXNzMTIz", "AIzaSyDummyGoogleApiKey123456789", "GOCSPX-DummyOAuthSecret9876", "ya29.tokval", "AIzaAnotherKey01234567890", "t123"} {
+		if strings.Contains(scrubbedStr, secret) {
+			t.Fatalf("ScrubSecrets leaked %q in %q", secret, scrubbedStr)
+		}
+	}
+
+	snap := Snapshot{
+		Slots: []SlotInfo{{
+			Slot:       "default",
+			ProbeError: "failed Cookie: SID=secretSID1 AIzaSyDummyGoogleApiKey123456789",
+			GPUs: []GPURental{{
+				LastExecTarget: "https://colab.dev/?token=secretQueryTok",
+				Load:           GPULoadInfo{LastActivity: "curl -H 'Authorization: Basic dXNlcjpwYXNzMTIz'"},
+			}},
+		}},
+		Alerts: []AlertItem{{Code: "probe_error", Message: "GOCSPX-DummyOAuthSecret9876"}},
+	}
+	cleanSnap := snap.Scrubbed()
+	data, _ := json.Marshal(cleanSnap)
+	for _, secret := range []string{"secretSID1", "AIzaSyDummyGoogleApiKey123456789", "secretQueryTok", "dXNlcjpwYXNzMTIz", "GOCSPX-DummyOAuthSecret9876"} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("Snapshot.Scrubbed leaked %q in %s", secret, string(data))
+		}
+	}
+}
+
+func TestParseNvidiaSMITableAllowsNA(t *testing.T) {
+	raw := `|   0  NVIDIA L4       On  | 00000000:00:04.0 Off |                    0 |
+| N/A   N/A    P0     N/A /   N/A |    1024MiB / 23034MiB |     N/A      Default |`
+	got := parseNvidiaSMITable(raw)
+	if got == nil {
+		t.Fatal("expected parseNvidiaSMITable with N/A columns to extract VRAM metrics")
+	}
+	if got["vram_used_mib"] != 1024.0 || got["vram_total_mib"] != 23034.0 {
+		t.Fatalf("unexpected parsed VRAM: %+v", got)
+	}
+}
+
+func TestParseKVSamplePerOperandUnits(t *testing.T) {
+	s1 := parseKVSample("gpu util=18% mem=512MiB/16GiB temp=42C power=25W")
+	if s1["vram_used_mib"] != 512.0 || s1["vram_total_mib"] != 16384.0 {
+		t.Fatalf("mixed MiB/GiB misparsed: %+v", s1)
+	}
+	s2 := parseKVSample("mem=1.5/16GiB")
+	if s2["vram_used_mib"] != 1536.0 || s2["vram_total_mib"] != 16384.0 {
+		t.Fatalf("shared trailing GiB misparsed: %+v", s2)
+	}
+}
+
+func TestParseHeaderAwareCSVUsesLatestValidRow(t *testing.T) {
+	csvText := "utilization.gpu [%], memory.used [MiB], memory.total [MiB]\n10 %, 100 MiB, 16000 MiB\n85 %, 4096 MiB, 16000 MiB\n"
+	got := parseHeaderAwareCSV(csvText)
+	if got["gpu_util_pct"] != 85.0 || got["vram_used_mib"] != 4096.0 {
+		t.Fatalf("expected latest CSV row metrics, got %+v", got)
+	}
+}
+
+func TestParseBracketOrCSVTokensFirstPctWins(t *testing.T) {
+	got := parseBracketOrCSVTokens("72%, 45%, 65C, 1200MiB, 16000MiB", "")
+	if got["gpu_util_pct"] != 72.0 {
+		t.Fatalf("expected first percentage token 72%% to win for gpu_util_pct, got %+v", got)
+	}
+}
+
+func TestParseSessionsOutputIdleAndMergeReconcilesLedgerOnly(t *testing.T) {
+	out := "[sess-1] ep-1 | Hardware: T4 | Shape: n1-standard-4 | Status: IDLE\n"
+	rentals, ok := ParseSessionsOutput(out)
+	if !ok || len(rentals) != 1 {
+		t.Fatalf("ParseSessionsOutput failed: ok=%v rentals=%+v", ok, rentals)
+	}
+	if rentals[0].Running != "" || rentals[0].Load.Status != "idle" {
+		t.Fatalf("expected idle status and empty Running, got Running=%q Load=%+v", rentals[0].Running, rentals[0].Load)
+	}
+
+	slot := &SlotInfo{
+		Slot: "default",
+		GPUs: []GPURental{
+			{Slot: "default", EndpointID: "ep-1", SessionName: "ep-1", Source: "local", Running: "running", LedgerStatus: "active"},
+			{Slot: "default", EndpointID: "ep-2", SessionName: "ep-2", Source: "ledger_only", LedgerStatus: "active", Project: "proj-x"},
+		},
+	}
+	cloud := []GPURental{
+		{Slot: "default", EndpointID: "ep-1", GPUType: "T4", Source: "cloud", Running: "", Load: GPULoadInfo{Status: "idle"}},
+		{Slot: "default", EndpointID: "ep-2", GPUType: "L4", Source: "cloud", Running: "BUSY"},
+	}
+	merged, _ := mergeLiveSessions(slot, cloud, ResolveConfig(Config{}), time.Now())
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 reconciled rentals (no duplicate ledger_only), got %d: %+v", len(merged), merged)
+	}
+	if merged[0].Running != "" {
+		t.Fatalf("expected idle cloud session to clear stale localMatch.Running, got %q", merged[0].Running)
+	}
+	if merged[1].Source != "both" || merged[1].Project != "proj-x" {
+		t.Fatalf("expected ledgerOnly ep-2 reconciled into live entry: %+v", merged[1])
+	}
+}
+
+func TestColabSlotEmailRotationClearsCachedUsage(t *testing.T) {
+	tmp := t.TempDir()
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(tmp, "meta-cache.json")
+	if err := os.WriteFile(cachePath, []byte(`{
+		"slots": {
+			"default": {
+				"email": "old@example.com",
+				"fingerprint": "",
+				"usage": {"balance_units": 99.5, "source": "live"}
+			}
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := func(_ context.Context, _ string, args []string, _ []string) (string, string, int, error) {
+		if len(args) > 0 && args[len(args)-1] == "whoami" {
+			return "Auth provider: adc\nEmail:         new@example.com\n", "", 0, nil
+		}
+		return "", "usage failed", 1, nil
+	}
+	snap := Snapshot{
+		Slots: []SlotInfo{{Slot: "default", AuthStatus: "ready", AuthType: "oauth"}},
+	}
+	out := ProbeLive(context.Background(), snap, Config{
+		MetaCachePath: cachePath,
+		Clock:         func() time.Time { return now },
+	}, runner)
+	if out.Slots[0].Email != "new@example.com" {
+		t.Fatalf("Email = %q, want new@example.com", out.Slots[0].Email)
+	}
+	if out.Slots[0].Usage.BalanceUnits != nil {
+		t.Fatalf("expected rotated account email to clear cached BalanceUnits from old account, got %v", *out.Slots[0].Usage.BalanceUnits)
+	}
+}

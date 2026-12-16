@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -444,7 +445,7 @@ func TestStartAndCollectHandoffBriefSwap1HasGoalAnchorAndNoEmptyMediaLeak(t *tes
 		chain:    chain,
 	}
 
-	briefCh := app.startHandoffBriefWithSet(sess, convID, "", HandoffRedactionSet{UUIDs: []string{convID}}, true)
+	briefCh := app.startHandoffBriefWithSet(context.Background(), sess, convID, "", HandoffRedactionSet{UUIDs: []string{convID}}, true)
 	briefFile, res, _ := app.collectHandoffBriefFull(sess, "clean-summary", false, true, "target@example.invalid", briefCh)
 	if briefFile == "" {
 		t.Fatal("expected briefFile to be written on swap 1")

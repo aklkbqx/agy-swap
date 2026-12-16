@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -15,7 +17,7 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/hudcli"
 )
 
-var version = "3.1.0"
+var version = "3.1.1"
 var buildID = "dev"
 
 func main() {
@@ -84,45 +86,83 @@ func hudHooks() hudcli.Hooks {
 // tryHUDFastPath serves statusline render, _refresh-git, and Studio/HUD commands
 // without initializing the vault, HTTP stack, or keychain unless needed.
 func tryHUDFastPath(argv []string) (int, bool) {
+	return tryHUDFastPathIO(argv, stdinIsPiped(), os.Stdin, os.Stdout, os.Stderr)
+}
+
+func tryHUDFastPathWithPipe(argv []string, piped bool) (int, bool) {
+	return tryHUDFastPathIO(argv, piped, strings.NewReader(""), io.Discard, io.Discard)
+}
+
+func firstUnknownRenderFlag(args []string) string {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
+func dispatchHUDRenderFast(rest []string, piped bool, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
+	if hasAnyFlag(rest, "--json", "--legacy", "--plain", "--colab") {
+		return 0, false
+	}
+	if hasAnyFlag(rest, "-h", "--help") {
+		return hudcli.RunWithHooks([]string{"help"}, stdin, stdout, stderr, version, buildID, os.Getenv, hudHooks()), true
+	}
+	if bad := firstUnknownRenderFlag(rest); bad != "" {
+		fmt.Fprintf(stderr, "agy-statusline render: unknown option %s\n", bad)
+		return 2, true
+	}
+	if !piped {
+		// Avoid blocking forever reading stdin on an interactive TTY; let app.Run render active account state.
+		return 0, false
+	}
+	return renderStatuslineFastIO(stdin, stdout), true
+}
+
+func tryHUDFastPathIO(argv []string, piped bool, stdin io.Reader, stdout, stderr io.Writer) (int, bool) {
 	if len(argv) == 0 {
 		return 0, false
 	}
 	base := binaryBaseName(argv[0])
 	if base == "agy-statusline" || base == "agy-statusline.exe" {
 		args := argv[1:]
-		if len(args) == 0 && stdinIsPiped() {
-			return renderStatuslineFast(), true
+		if len(args) == 0 && piped {
+			return renderStatuslineFastIO(stdin, stdout), true
 		}
-		if len(args) >= 1 && (args[0] == "render" || args[0] == "_refresh-git") && !hasAnyFlag(args[1:], "--json", "--legacy", "--plain") {
-			if args[0] == "render" {
-				return renderStatuslineFast(), true
-			}
+		if len(args) >= 1 && args[0] == "render" {
+			return dispatchHUDRenderFast(args[1:], piped, stdin, stdout, stderr)
+		}
+		if len(args) >= 1 && args[0] == "_refresh-git" && !hasAnyFlag(args[1:], "--json", "--legacy", "--plain") {
 			return refreshGitFast(args[1:]), true
 		}
 		if len(args) >= 1 && args[0] == "switch" {
 			return 0, false
 		}
-		return hudcli.RunWithHooks(args, os.Stdin, os.Stdout, os.Stderr, version, buildID, os.Getenv, hudHooks()), true
+		return hudcli.RunWithHooks(args, stdin, stdout, stderr, version, buildID, os.Getenv, hudHooks()), true
 	}
 
 	if len(argv) >= 2 && argv[1] == "statusline" {
 		subArgs := argv[2:]
-		if hasAnyFlag(subArgs, "--json", "--legacy", "--plain") {
+		if hasAnyFlag(subArgs, "--json", "--legacy", "--plain", "--colab") {
 			return 0, false
 		}
 		if len(subArgs) == 0 {
-			if stdinIsPiped() {
-				return renderStatuslineFast(), true
+			if piped {
+				return renderStatuslineFastIO(stdin, stdout), true
 			}
-			return hudcli.RunWithHooks(nil, os.Stdin, os.Stdout, os.Stderr, version, buildID, os.Getenv, hudHooks()), true
+			return hudcli.RunWithHooks(nil, stdin, stdout, stderr, version, buildID, os.Getenv, hudHooks()), true
 		}
 		switch subArgs[0] {
 		case "render":
-			return renderStatuslineFast(), true
+			return dispatchHUDRenderFast(subArgs[1:], piped, stdin, stdout, stderr)
 		case "_refresh-git":
 			return refreshGitFast(subArgs[1:]), true
-		case "ui", "studio", "config", "install", "uninstall", "doctor", "demo", "layout", "layouts", "theme", "themes", "help", "--help", "-h":
-			return hudcli.RunWithHooks(subArgs, os.Stdin, os.Stdout, os.Stderr, version, buildID, os.Getenv, hudHooks()), true
+		case "ui", "studio", "config", "install", "uninstall", "doctor", "demo", "layout", "layouts", "theme", "themes", "version", "--version", "-v", "help", "--help", "-h":
+			return hudcli.RunWithHooks(subArgs, stdin, stdout, stderr, version, buildID, os.Getenv, hudHooks()), true
 		default:
 			return 0, false
 		}
@@ -146,11 +186,11 @@ func hasAnyFlag(args []string, targets ...string) bool {
 	return false
 }
 
-func renderStatuslineFast() int {
+func renderStatuslineFastIO(stdin io.Reader, stdout io.Writer) int {
 	runtime.GOMAXPROCS(1)
 	debug.SetGCPercent(-1)
-	if out := hud.RenderReader(os.Stdin, time.Now().UTC(), os.Getenv); out != "" {
-		_, _ = os.Stdout.WriteString(out + "\n")
+	if out := hud.RenderReader(stdin, time.Now().UTC(), os.Getenv); out != "" {
+		_, _ = io.WriteString(stdout, out+"\n")
 	}
 	return 0
 }

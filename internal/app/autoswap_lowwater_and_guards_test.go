@@ -928,3 +928,197 @@ func TestPoolWakeAndExplicitFallbackDualFamilyParity(t *testing.T) {
 		}
 	})
 }
+
+func TestStaleSessionAdoptsHealthyDiskActiveBelowSwitchInPct(t *testing.T) {
+	origSleep := autoSwapPaceSleep
+	autoSwapPaceSleep = func(context.Context, time.Duration) {}
+	defer func() { autoSwapPaceSleep = origSleep }()
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	setupIncidentApp := func(t *testing.T, pctTase10 float64) (*Application, *Accounts, AppSettings) {
+		t.Helper()
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		accs := NewAccounts()
+
+		tase222 := seedFamilyQuotaAccount("tasekaya222@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 0, now)
+		seedModelCatalog(tase222, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tasekaya222@example.invalid", tase222)
+
+		tase10 := seedFamilyQuotaAccount("tasekaya10@example.invalid", "g1-ultra-tier", "Google AI Ultra", pctTase10, 2.28, now)
+		seedModelCatalog(tase10, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tasekaya10@example.invalid", tase10)
+
+		akalak := seedFamilyQuotaAccount("akalak@example.invalid", "g1-pro-tier", "Google AI Pro", 96.97, 0, now)
+		seedModelCatalog(akalak, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("akalak@example.invalid", akalak)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.SwitchInPct = 25
+		settings.AutoSwap.SwitchOutPct = 5
+		settings.AutoSwap.MinDwellSeconds = 300
+		settings.AutoSwap.TierPolicy = "same-tier-first"
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		return a, accs, settings
+	}
+
+	need := autoSwapNeed{
+		Family:            "gemini",
+		ActiveModelFamily: "gemini",
+		Model:             "Orchestrator (Neon)",
+		Class:             string(agyErrClassQuota),
+	}
+
+	t.Run("adopts non-hijacked diskActive at 24.26% instead of overwriting disk to lower-tier 96.97% Pro", func(t *testing.T) {
+		a, accs, settings := setupIncidentApp(t, 24.26)
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-2 * time.Hour)),
+			LastSwapEmail: "tasekaya10@example.invalid",
+		})
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["tasekaya10@example.invalid"], "token_data"), "tasekaya10@example.invalid")
+
+		dec := a.evaluateReactiveSwapFeasibilityWithHint(context.Background(), settings, "tasekaya222@example.invalid", "", need, false, reactiveFeasibilityHint{class: agyErrClassQuota}, now)
+		if !dec.Feasible {
+			t.Fatalf("evaluateReactiveSwapFeasibilityWithHint = %+v, want Feasible=true", dec)
+		}
+		res := a.resolveOrAttemptAutoSwapFor(context.Background(), "tasekaya222@example.invalid", "", need, now)
+		if !res.Swapped || !res.Adopted || res.TargetEmail != "tasekaya10@example.invalid" {
+			t.Fatalf("resolveOrAttemptAutoSwapFor = %+v, want Adopted=true TargetEmail=tasekaya10@example.invalid", res)
+		}
+		if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "tasekaya10@example.invalid") {
+			t.Fatalf("disk StoredActiveEmail = %q, want tasekaya10@example.invalid (must not clobber disk to akalak)", got)
+		}
+	})
+
+	t.Run("boundary at switch_out_pct (5.0%) swaps disk to healthy backup", func(t *testing.T) {
+		a, accs, _ := setupIncidentApp(t, 5.0)
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-2 * time.Hour)),
+			LastSwapEmail: "tasekaya10@example.invalid",
+		})
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["tasekaya10@example.invalid"], "token_data"), "tasekaya10@example.invalid")
+
+		res := a.resolveOrAttemptAutoSwapFor(context.Background(), "tasekaya222@example.invalid", "", need, now)
+		if !res.Swapped || res.Adopted || res.TargetEmail != "akalak@example.invalid" {
+			t.Fatalf("resolveOrAttemptAutoSwapFor = %+v, want non-adopted swap to akalak@example.invalid", res)
+		}
+		if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "akalak@example.invalid") {
+			t.Fatalf("disk StoredActiveEmail = %q, want akalak@example.invalid", got)
+		}
+	})
+
+	t.Run("manual switch past 15m TTL is not flagged as hijack and is adopted without reverting to older LastSwapEmail", func(t *testing.T) {
+		a, accs, _ := setupIncidentApp(t, 20.0)
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["tasekaya10@example.invalid"], "token_data"), "tasekaya10@example.invalid")
+		state := AutoSwapState{
+			LastSwapEmail:         "akalak@example.invalid",
+			LastSwapAt:            isoTime(now.Add(-30 * time.Minute)),
+			LastManualSwitchEmail: "tasekaya10@example.invalid",
+			LastManualSwitchAt:    isoTime(now.Add(-20 * time.Minute)),
+		}
+		a.saveAutoSwapState(state)
+
+		diskTok := a.credentials.Current(context.Background())
+		stored := a.credentials.StoredActiveEmail()
+		if isDiskTokenHijackedForSession(accs, state, diskTok, "tasekaya10@example.invalid", stored) {
+			t.Fatal("post-15m manual switch newer than LastSwapAt must not be flagged as hijacked")
+		}
+
+		res := a.resolveOrAttemptAutoSwapFor(context.Background(), "tasekaya222@example.invalid", "", need, now)
+		if !res.Swapped || !res.Adopted || res.TargetEmail != "tasekaya10@example.invalid" {
+			t.Fatalf("resolveOrAttemptAutoSwapFor = %+v, want Adopted=true TargetEmail=tasekaya10@example.invalid", res)
+		}
+		if got := a.credentials.StoredActiveEmail(); !strings.EqualFold(got, "tasekaya10@example.invalid") {
+			t.Fatalf("disk StoredActiveEmail = %q, want tasekaya10@example.invalid (must not revert to akalak)", got)
+		}
+
+		// When a newer auto-swap supersedes that manual switch, disk lingering on tasekaya10 MUST still be flagged as hijacked.
+		superseded := AutoSwapState{
+			LastManualSwitchEmail: "tasekaya10@example.invalid",
+			LastManualSwitchAt:    isoTime(now.Add(-20 * time.Minute)),
+			LastSwapEmail:         "akalak@example.invalid",
+			LastSwapAt:            isoTime(now.Add(-5 * time.Minute)),
+		}
+		if !isDiskTokenHijackedForSession(accs, superseded, diskTok, "tasekaya10@example.invalid", stored) {
+			t.Fatal("stale manual account lingering after newer auto-swap must still be flagged as hijacked")
+		}
+	})
+
+	t.Run("interactiveTTY ModelPolicy ask never prematurely drains for 20% diskActive lacking need.Model", func(t *testing.T) {
+		a, _, _ := newPhaseTestApp(t)
+		a.quota = nil
+		accs := NewAccounts()
+
+		tase222 := seedFamilyQuotaAccount("tasekaya222@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 90, now)
+		seedModelCatalog(tase222, []string{"gemini-4-neon"}, nil, now)
+		accs.Set("tasekaya222@example.invalid", tase222)
+
+		hydroOnly := seedFamilyQuotaAccount("hydro@example.invalid", "g1-pro-tier", "Google AI Pro", 20.0, 90, now)
+		seedModelCatalog(hydroOnly, []string{"gemini-4-hydrogen-high"}, []string{"gemini-4-neon"}, now)
+		accs.Set("hydro@example.invalid", hydroOnly)
+
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings, _ := a.loadSettings()
+		settings.AutoSwap.SwitchInPct = 25
+		settings.AutoSwap.SwitchOutPct = 5
+		settings.AutoSwap.ModelPolicy = "ask"
+		settings.AutoSwap.TierPolicy = "same-tier-first"
+		settings.Quota.CandidateStaleSeconds = 3600
+		if err := a.store.SaveSettings(settings); err != nil {
+			t.Fatal(err)
+		}
+		a.saveAutoSwapState(AutoSwapState{
+			LastSwapAt:    isoTime(now.Add(-20 * time.Minute)),
+			LastSwapEmail: "hydro@example.invalid",
+		})
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(hydroOnly, "token_data"), "hydro@example.invalid")
+
+		dec := a.evaluateReactiveSwapFeasibilityWithHint(context.Background(), settings, "tasekaya222@example.invalid", "", need, true, reactiveFeasibilityHint{class: agyErrClassQuota}, now)
+		if dec.Feasible || dec.Status != "model_mismatch" {
+			t.Fatalf("ask interactiveTTY must not report Feasible=true for model-mismatched 20%% diskActive, got %+v", dec)
+		}
+	})
+
+	t.Run("storedActive mismatch within <15m manual switch is flagged hijacked and rejected", func(t *testing.T) {
+		a, accs, settings := setupIncidentApp(t, 40.0)
+		state := AutoSwapState{
+			LastManualSwitchEmail: "tasekaya10@example.invalid",
+			LastManualSwitchAt:    isoTime(now.Add(-5 * time.Minute)),
+		}
+		a.saveAutoSwapState(state)
+		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(accs.ByEmail["tasekaya10@example.invalid"], "token_data"), "tasekaya222@example.invalid")
+
+		diskTok := a.credentials.Current(context.Background())
+		stored := a.credentials.StoredActiveEmail()
+		if !isDiskTokenHijackedForSessionAt(accs, state, diskTok, "tasekaya10@example.invalid", stored, now) {
+			t.Fatal("storedActive disagreement with diskToken during <15m manual switch must be flagged hijacked")
+		}
+		if res, handled := a.resolveManualOrDiskAdoption(context.Background(), settings, accs, state, "tasekaya222@example.invalid", "tasekaya10@example.invalid", "", need, now); handled {
+			t.Fatalf("resolveManualOrDiskAdoption must refuse mismatched storedActive, got handled=%v res=%+v", handled, res)
+		}
+	})
+
+	t.Run("empty or corrupt LastManualSwitchAt returns false instead of overriding LastSwapAt", func(t *testing.T) {
+		badCases := []AutoSwapState{
+			{LastManualSwitchEmail: "tasekaya10@example.invalid", LastManualSwitchAt: "", LastSwapEmail: "akalak@example.invalid", LastSwapAt: isoTime(now.Add(-5 * time.Minute))},
+			{LastManualSwitchEmail: "tasekaya10@example.invalid", LastManualSwitchAt: "not-a-timestamp", LastSwapEmail: "akalak@example.invalid", LastSwapAt: isoTime(now.Add(-5 * time.Minute))},
+		}
+		for _, st := range badCases {
+			if isManualSwitchActiveOnDiskAt(st, "tasekaya10@example.invalid", now) {
+				t.Fatalf("isManualSwitchActiveOnDiskAt must return false on invalid LastManualSwitchAt=%q", st.LastManualSwitchAt)
+			}
+			if isManualSwitchSupersedingLastSwap(st, "tasekaya10@example.invalid") {
+				t.Fatalf("isManualSwitchSupersedingLastSwap must return false on invalid LastManualSwitchAt=%q", st.LastManualSwitchAt)
+			}
+		}
+	})
+}

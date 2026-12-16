@@ -158,6 +158,7 @@ func TestSupervisorTurnBoundarySameProviderAndCrossProviderFailover(t *testing.T
 	sup := NewSupervisor(hc, reg, gov, handoff, false)
 	sup.shellPollInterval = 5 * time.Millisecond
 	sup.shellWaitTimeout = 250 * time.Millisecond
+	sup.exitGraceDelay = 5 * time.Millisecond
 
 	// Scenario 1: All agy accounts exhausted -> working pane MUST be skipped,
 	// idle pane MUST fail over automatically to claude in-place with redacted brief!
@@ -227,6 +228,7 @@ func TestExecuteHandoffShellWaitTimeoutAbortsLaunch(t *testing.T) {
 	sup := NewSupervisor(hc, providers.NewRegistry(claude), NewGovernor(home), NewHandoffEngine(home, filepath.Join(home, ".gemini", "agy-swap")), false)
 	sup.shellPollInterval = 5 * time.Millisecond
 	sup.shellWaitTimeout = 30 * time.Millisecond
+	sup.exitGraceDelay = 5 * time.Millisecond
 
 	_, err := sup.ExecuteHandoff(context.Background(), HandoffRequest{
 		TerminalID: "pane-hung", CWD: "/tmp/proj", SourceProvider: "agy", TargetProvider: "claude", TargetAccount: "c1@example.test", Placement: "in-place",
@@ -422,5 +424,57 @@ func TestExecuteHandoffPassesLaunchEnvAndAcquiresPaneLock(t *testing.T) {
 		TerminalID: "t-1", CWD: "/tmp/proj", SourceProvider: "agy", TargetProvider: "gemini", TargetAccount: "profile:work", Placement: "in-place",
 	}); err == nil {
 		t.Fatalf("expected concurrent ExecuteHandoff on locked pane to fail")
+	}
+}
+
+func TestSupervisorOpenProviderBreakerFailsOverChainAndChecksHCAvailability(t *testing.T) {
+	home := t.TempDir()
+	term := HCTerminal{
+		Address: "pane-breaker", State: "live", CWD: "/tmp/proj",
+		Status:     HCStatus{State: "idle", App: "codex"},
+		Foreground: HCForeground{Name: "zsh"},
+		Labels:     map[string]string{"herdr.provider": "codex", "herdr.account": "c1", "herdr.auto_swap": "on", "herdr.failover_chain": "codex,claude"},
+	}
+	hc := &mockHC{avail: true, terms: []HCTerminal{term}}
+	codex := &mockProvider{id: "codex", snap: providers.ProviderSnapshot{ID: "codex", Available: true, BreakerOpen: true, BreakerReason: "429 cascade"}}
+	claude := &mockProvider{
+		id: "claude",
+		snap: providers.ProviderSnapshot{
+			ID: "claude", Available: true, RecommendedID: "cmax",
+			Accounts: []providers.AccountSnapshot{{Provider: "claude", ID: "cmax", Eligible: true, RemainingPct: providers.FloatPtr(90)}},
+		},
+	}
+	sup := NewSupervisor(hc, providers.NewRegistry(codex, claude), NewGovernor(home), NewHandoffEngine(home, home), false)
+	results := sup.EvaluateOnce(context.Background(), Snapshot{
+		Providers: []providers.ProviderSnapshot{codex.snap, claude.snap},
+	})
+	if len(results) != 1 || results[0].TargetProvider != "claude" || !results[0].Executed {
+		t.Fatalf("expected open isolated provider breaker to fall through to failover chain, got %+v", results)
+	}
+
+	// Missing hc must fail closed BEFORE running global adapter.Swap.
+	var swapped bool
+	agy := &mockProvider{
+		id: "agy",
+		swapFn: func(_ providers.SwapRequest) (providers.SwapResult, error) {
+			swapped = true
+			return providers.SwapResult{Switched: true}, nil
+		},
+	}
+	supNoHC := NewSupervisor(&mockHC{avail: false}, providers.NewRegistry(agy), NewGovernor(home), NewHandoffEngine(home, home), false)
+	resNoHC, err := supNoHC.ExecuteHandoff(context.Background(), HandoffRequest{
+		TerminalID: "p1", CWD: "/tmp/proj", SourceProvider: "claude", TargetProvider: "agy", TargetAccount: "a@example.test",
+	})
+	if err != nil {
+		t.Fatalf("expected dry argv return when hc unavailable, got %v", err)
+	}
+	if swapped || resNoHC.Executed {
+		t.Fatalf("hc unavailable still executed global disk swap: swapped=%v res=%+v", swapped, resNoHC)
+	}
+
+	// withLaunchEnv must merge without double wrapping env.
+	wrapped := withLaunchEnv([]string{"env", "A=1", "agy", "-i", "hi"}, map[string]string{"B": "2", "A": "override"})
+	if len(wrapped) != 6 || wrapped[0] != "env" || wrapped[1] != "A=override" || wrapped[2] != "B=2" || wrapped[3] != "agy" {
+		t.Fatalf("double env wrapping or unexpected merge: %v", wrapped)
 	}
 }

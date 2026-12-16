@@ -466,3 +466,88 @@ func TestGeminiAPIKeyClearsOAuthActiveFlag(t *testing.T) {
 		t.Fatalf("expected exactly 1 active account, got %d (%+v)", activeCount, snap.Accounts)
 	}
 }
+
+func TestAgyAdapterObservedAtExpiredResetActiveLimitsAndGeminiAutomated(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".gemini", "agy-swap")
+	_ = os.MkdirAll(cfgDir, 0o700)
+	// accounts.json has NEWER observed_at (11:55Z) and weekly=85% + expired 0% 5h;
+	// beta has active quota_limits overriding stale 90% snapshot.
+	_ = os.WriteFile(filepath.Join(cfgDir, "accounts.json"), []byte(`{
+		"alpha@example.test": {
+			"email": "alpha@example.test",
+			"quota_snapshot": {
+				"observed_at": "2026-12-16T11:55:00Z",
+				"groups": [{"id":"gemini","name":"Gemini","buckets":[
+					{"id":"g-5h","window":"5h","remaining_fraction":0,"reset_at":"2026-12-16T11:50:00Z"},
+					{"id":"g-w","window":"weekly","remaining_fraction":0.85,"reset_at":"2026-12-20T00:00:00Z"}
+				]}]
+			}
+		},
+		"beta@example.test": {
+			"email": "beta@example.test",
+			"quota_snapshot": {
+				"observed_at": "2026-12-16T11:00:00Z",
+				"groups": [{"id":"gemini","name":"Gemini","buckets":[
+					{"id":"g-5h","window":"5h","remaining_fraction":0.9,"reset_at":"2026-12-16T16:00:00Z"}
+				]}]
+			},
+			"quota_limits": {
+				"auto_429:gemini": {"family":"gemini","source":"auto_429","observed_at":"2026-12-16T11:50:00Z","reset_at":"2026-12-16T12:20:00Z"}
+			}
+		}
+	}`), 0o600)
+	// quota-cache.json is OLDER (10:00Z) for alpha and must NOT overwrite accounts.json!
+	_ = os.WriteFile(filepath.Join(cfgDir, "quota-cache.json"), []byte(`{
+		"schema": 1,
+		"accounts": {
+			"alpha@example.test": {
+				"quota_snapshot": {
+					"observed_at": "2026-12-16T10:00:00Z",
+					"groups": [{"id":"gemini","name":"Gemini","buckets":[{"id":"g-5h","window":"5h","remaining_fraction":0.1,"reset_at":"2026-12-16T15:00:00Z"}]}]
+				}
+			}
+		}
+	}`), 0o600)
+
+	adapter := NewAgyAdapter(nil, home, cfgDir, nil)
+	adapter.now = func() time.Time { return now }
+	snap, err := adapter.Snapshot(context.Background())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	byID := map[string]AccountSnapshot{}
+	for _, a := range snap.Accounts {
+		byID[a.ID] = a
+	}
+	if got := byID["alpha@example.test"].RemainingPct; got == nil || *got != 85 {
+		t.Fatalf("expected alpha rebounded to weekly 85%% (not stale cache 10%%), got %v", got)
+	}
+	if got := byID["beta@example.test"]; got.RemainingPct == nil || *got.RemainingPct != 0 || got.Health != HealthLimited {
+		t.Fatalf("expected beta active quota_limits -> 0%% limited, got %+v", got)
+	}
+
+	// GeminiAdapter.Swap must forward req.Automated.
+	var gotAuto bool
+	bridge := &fakeBridgeSwitch{fn: func(req SwapRequest) (SwapResult, error) {
+		gotAuto = req.Automated
+		return SwapResult{Provider: "agy", Switched: true, To: req.Account}, nil
+	}}
+	gem := NewGeminiAdapter(home, NewAgyAdapter(bridge, home, cfgDir, nil), nil)
+	if _, err := gem.Swap(context.Background(), SwapRequest{Provider: "gemini", Account: "alpha@example.test", Automated: true}); err != nil {
+		t.Fatalf("GeminiAdapter.Swap: %v", err)
+	}
+	if !gotAuto {
+		t.Fatal("expected GeminiAdapter.Swap to forward Automated=true")
+	}
+}
+
+type fakeBridgeSwitch struct {
+	AgyBridge
+	fn func(SwapRequest) (SwapResult, error)
+}
+
+func (f *fakeBridgeSwitch) Switch(_ context.Context, req SwapRequest) (SwapResult, error) {
+	return f.fn(req)
+}

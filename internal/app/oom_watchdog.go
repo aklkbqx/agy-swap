@@ -349,7 +349,7 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 		state.HighPressureSince = isoTime(now)
 	}
 	since, sinceErr := parseUTC(state.HighPressureSince)
-	if sinceErr != nil {
+	if sinceErr != nil || since.After(now) {
 		since = now
 		state.HighPressureSince = isoTime(now)
 	}
@@ -370,12 +370,13 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 			act := watchdogAction{
 				Kind:     "shutdown_simulators",
 				Target:   fmt.Sprintf("%d simulator(s)", len(sims)),
-				Executed: !opts.DryRun,
+				Executed: false,
 			}
 			if !opts.DryRun && deps.shutdownSimulators != nil {
 				if shutdownErr := deps.shutdownSimulators(ctx); shutdownErr != nil {
 					act.Detail = shutdownErr.Error()
 				} else {
+					act.Executed = true
 					state.TotalSimShutdowns += len(sims)
 					state.LastActionAt = isoTime(now)
 					mem = deps.probeMem()
@@ -442,19 +443,26 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 
 	// Step 3: Still under pressure after available remediation -> rate-limited urgent notification.
 	shouldNotify := true
-	if lastNotify, notifyErr := parseUTC(state.LastNotifyAt); notifyErr == nil && now.Sub(lastNotify) < defaultWatchdogNotifyGap {
-		shouldNotify = false
+	if lastNotify, notifyErr := parseUTC(state.LastNotifyAt); notifyErr == nil {
+		if gap := now.Sub(lastNotify); gap >= 0 && gap < defaultWatchdogNotifyGap {
+			shouldNotify = false
+		}
 	}
 	if shouldNotify && deps.driver != nil {
 		msg := fmt.Sprintf("vm_pressure=%d swap=%dMB comp=%dMB; close or offload heavy sessions.", mem.VMPressureLevel, mem.SwapUsedMB, mem.CompressorMB)
-		_ = deps.driver.Notify(ctx, "High Memory Pressure Alert", msg, "urgent", "agy-swap-watchdog")
-		state.LastNotifyAt = isoTime(now)
-		rep.Actions = append(rep.Actions, watchdogAction{
+		notifyErr := deps.driver.Notify(ctx, "High Memory Pressure Alert", msg, "urgent", "agy-swap-watchdog")
+		act := watchdogAction{
 			Kind:     "notify_pressure",
 			Target:   "owner",
-			Executed: true,
+			Executed: notifyErr == nil,
 			Detail:   msg,
-		})
+		}
+		if notifyErr == nil {
+			state.LastNotifyAt = isoTime(now)
+		} else {
+			act.Detail += " (" + notifyErr.Error() + ")"
+		}
+		rep.Actions = append(rep.Actions, act)
 	}
 	_ = writeWatchdogState(deps.paths, state)
 	if len(rep.Actions) > 0 && hasExecutedAction(rep.Actions) {
@@ -464,6 +472,40 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 	}
 	rep.State = state
 	return rep
+}
+
+func probeProcessFootprintWithRunners(
+	ctx context.Context,
+	pid int,
+	runTop, runPS func(context.Context, int) ([]byte, error),
+) (int64, string) {
+	if pid <= 0 {
+		return 0, ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if runTop != nil {
+		topCtx, cancelTop := context.WithTimeout(ctx, 750*time.Millisecond)
+		out, err := runTop(topCtx, pid)
+		cancelTop()
+		if err == nil {
+			if mb, ok := parseTopMemMB(string(out), pid); ok {
+				return mb, "phys_footprint"
+			}
+		}
+	}
+	if runPS != nil {
+		psCtx, cancelPS := context.WithTimeout(ctx, 750*time.Millisecond)
+		out, err := runPS(psCtx, pid)
+		cancelPS()
+		if err == nil {
+			if kb, convErr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); convErr == nil && kb > 0 {
+				return kb / 1024, "rss_fallback"
+			}
+		}
+	}
+	return 0, ""
 }
 
 func hasExecutedAction(actions []watchdogAction) bool {
@@ -483,12 +525,16 @@ func collectWatchdogIdleVictims(deps watchdogDeps, idleMin time.Duration, now ti
 	swarmProbe := newSwarmActivityProbe(deps.paths.Home, nil)
 	victims := make([]watchdogVictim, 0, len(checkpoints))
 	for _, cp := range checkpoints {
-		targetPID := cp.ChildPID
-		if targetPID <= 0 {
-			targetPID = cp.PID
+		if !cp.InSysHold || strings.TrimSpace(cp.PaneID) == "" {
+			continue
 		}
-		alive := (targetPID > 0 && deps.isProcessAlive(targetPID)) || (cp.PID > 0 && deps.isProcessAlive(cp.PID))
-		if !alive {
+		var targetPID int
+		switch {
+		case cp.ChildPID > 0 && deps.isProcessAlive(cp.ChildPID):
+			targetPID = cp.ChildPID
+		case cp.PID > 0 && deps.isProcessAlive(cp.PID):
+			targetPID = cp.PID
+		default:
 			continue
 		}
 		if cp.CleanExit || cp.ParkedByRecover || cp.TurnState != "idle" || cp.HasSubagents {
@@ -540,8 +586,11 @@ func parkWatchdogVictim(ctx context.Context, deps watchdogDeps, cp PaneCheckpoin
 	if err := deps.driver.SendText(ctx, cp.PaneID, "/exit", true); err != nil {
 		return false
 	}
-	targetPID := cp.ChildPID
-	if targetPID <= 0 {
+	targetPID := 0
+	switch {
+	case cp.ChildPID > 0 && deps.isProcessAlive(cp.ChildPID):
+		targetPID = cp.ChildPID
+	case cp.PID > 0 && deps.isProcessAlive(cp.PID):
 		targetPID = cp.PID
 	}
 	rDeps := recoverDeps{

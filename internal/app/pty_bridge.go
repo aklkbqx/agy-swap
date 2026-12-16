@@ -222,9 +222,10 @@ func (b *ptyBridge) readyToType(idle time.Duration) bool {
 }
 
 func (b *ptyBridge) typeAndSubmit(ctx context.Context, text string, timing injectTiming, overallDeadline time.Time) error {
+	turnState := b.currentTurnState()
 	in := b.input
 	in.mu.Lock()
-	if !in.idleFor(timing.Idle) || in.hasDraft() || b.screen.quietFor() < timing.Idle || !b.screen.promptReadyForTurn(b.currentTurnState()) {
+	if !in.idleFor(timing.Idle) || in.hasDraft() || b.screen.quietFor() < timing.Idle || !b.screen.promptReadyForTurn(turnState) {
 		in.mu.Unlock()
 		return errInjectRaced
 	}
@@ -304,6 +305,7 @@ type ptyInput struct {
 	dst         io.Writer
 	mu          sync.Mutex // serialises every write to dst and the parser state
 	clickFilter *ptyClickFilter
+	nowFn       func() time.Time
 
 	lastUser        atomic.Int64 // unix nanos of the last user keystroke
 	manualCompactAt atomic.Int64 // unix nanos when user submitted /compact
@@ -316,12 +318,20 @@ type ptyInput struct {
 	atLineStart          bool
 	inPaste              bool
 	carry                []byte
+	carryAt              int64
 	slashPrefix          [16]byte // leading /command token only (no prompt text retained)
 	slashLen             int
 	slashOverflow        bool
 	slashHasSpace        bool
 	slashNavigated       bool
 	slashSelectedPending bool
+}
+
+func (in *ptyInput) nowTime() time.Time {
+	if in != nil && in.nowFn != nil {
+		return in.nowFn()
+	}
+	return time.Now()
 }
 
 func newPTYInput(dst io.Writer) *ptyInput {
@@ -597,16 +607,25 @@ func (in *ptyInput) recallHistory() {
 	in.syncDraft()
 }
 
+const staleCarryTimeout = 50 * time.Millisecond
+
 // observe updates the draft estimate from one chunk of user bytes. Caller
 // holds mu.
 func (in *ptyInput) observe(p []byte) {
+	now := in.nowTime()
 	data := p
 	if len(in.carry) > 0 {
-		combined := make([]byte, len(in.carry)+len(p))
-		copy(combined, in.carry)
-		copy(combined[len(in.carry):], p)
-		data = combined
-		in.carry = nil
+		if !in.inPaste && in.carryAt > 0 && now.Sub(time.Unix(0, in.carryAt)) > staleCarryTimeout {
+			in.carry = nil
+			in.carryAt = 0
+		} else {
+			combined := make([]byte, len(in.carry)+len(p))
+			copy(combined, in.carry)
+			copy(combined[len(in.carry):], p)
+			data = combined
+			in.carry = nil
+			in.carryAt = 0
+		}
 	}
 	for i := 0; i < len(data); {
 		if in.inPaste {
@@ -620,6 +639,7 @@ func (in *ptyInput) observe(p []byte) {
 			keep := partialSuffix(rest, pasteEnd)
 			in.insertPasteBytes(rest[:len(rest)-keep])
 			in.carry = append([]byte(nil), rest[len(rest)-keep:]...)
+			in.carryAt = 0
 			return
 		}
 		b := data[i]
@@ -632,6 +652,7 @@ func (in *ptyInput) observe(p []byte) {
 					return
 				}
 				in.carry = append([]byte(nil), data[i:]...)
+				in.carryAt = now.UnixNano()
 				return
 			}
 			in.applyEscape(data[i : i+n])
@@ -799,7 +820,10 @@ func partialSuffix(data, marker []byte) int {
 // ---------------------------------------------------------------------------
 // Screen
 
-const screenTailMax = 32 << 10
+const (
+	screenTailMax            = 32 << 10
+	maxScreenANSIStringBytes = 4096
+)
 
 type ansiState uint8
 
@@ -820,6 +844,7 @@ type screenTracker struct {
 	tail            []byte
 	base            int64
 	state           ansiState
+	ansiStringLen   int
 	csiBuf          []byte
 	altScreen       bool
 	mouse1000       bool
@@ -892,6 +917,7 @@ func (s *screenTracker) writeLocked(p []byte) ([]ptyModeChangeEvent, func(bool, 
 				s.csiBuf = s.csiBuf[:0]
 			case ']', 'P', '_', '^', 'X':
 				s.state = ansiString
+				s.ansiStringLen = 0
 			case '(', ')', '*', '+', '#', '%':
 				s.state = ansiCharset
 			default:
@@ -910,16 +936,33 @@ func (s *screenTracker) writeLocked(p []byte) ([]ptyModeChangeEvent, func(bool, 
 			}
 		case ansiString:
 			switch b {
-			case 0x07:
+			case 0x07, 0x18, 0x1a:
 				s.state = ansiGround
+				s.ansiStringLen = 0
 			case 0x1b:
 				s.state = ansiStringEsc
+			default:
+				s.ansiStringLen++
+				if s.ansiStringLen >= maxScreenANSIStringBytes {
+					s.state = ansiGround
+					s.ansiStringLen = 0
+				}
 			}
 		case ansiStringEsc:
-			if b == '\\' {
+			switch b {
+			case '\\', 0x07, 0x18, 0x1a:
 				s.state = ansiGround
-			} else {
-				s.state = ansiString
+				s.ansiStringLen = 0
+			case 0x1b:
+				// remain in ansiStringEsc in case ST (\x1b\\) immediately follows
+			default:
+				s.ansiStringLen += 2
+				if s.ansiStringLen >= maxScreenANSIStringBytes {
+					s.state = ansiGround
+					s.ansiStringLen = 0
+				} else {
+					s.state = ansiString
+				}
 			}
 		}
 	}

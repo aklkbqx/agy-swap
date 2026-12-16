@@ -393,3 +393,85 @@ func TestPTYClickDebugEventsTraceAllOutcomesWithoutScrollNoise(t *testing.T) {
 		t.Fatalf("expected shift=true on btn=4 event, got %+v", modEv.Data)
 	}
 }
+
+func TestScreenTrackerCSI0KPreservesRowPrefix(t *testing.T) {
+	s := &screenTracker{}
+	s.setTermSize(42, 120)
+	_, _ = s.Write([]byte("\x1b[39;1H● Beta 95%\x1b[K"))
+	if row := s.resolveFleetTargetRow("● Beta 95%", 0); row != 39 {
+		t.Fatalf("CSI 0 K erased prefix text: row=%d, want 39", row)
+	}
+	_, _ = s.Write([]byte("\r\x1b[K"))
+	if row := s.resolveFleetTargetRow("● Beta 95%", -1); row != 0 {
+		t.Fatalf("\\r CSI K should clear row, got row=%d", row)
+	}
+	_, _ = s.Write([]byte("\x1b[39;1H● Beta 95%\x1b[2K"))
+	if row := s.resolveFleetTargetRow("● Beta 95%", -1); row != 0 {
+		t.Fatalf("CSI 2 K should clear row, got row=%d", row)
+	}
+}
+
+func TestScreenTrackerCSI0JClearsRowsBelowCursor(t *testing.T) {
+	s := &screenTracker{}
+	s.setTermSize(42, 120)
+	_, _ = s.Write([]byte("\x1b[39;1H● Beta 95%  FLEET\n"))
+	_, _ = s.Write([]byte("\x1b[34;1H● Beta 95%  FLEET\n\x1b[35;1H\x1b[J"))
+	if row := s.resolveFleetTargetRow("● Beta 95%", 0); row != 34 {
+		t.Fatalf("stale row 39 hijacked click after CSI 0 J: got row=%d, want 34", row)
+	}
+}
+
+func TestPTYClickFilterHandlesLeftDragWhileArmed(t *testing.T) {
+	now := time.Now().UTC()
+	stateDir := t.TempDir()
+	swapDir := t.TempDir()
+	pid := 93932
+	keyBeta := hudipc.AccountKey("beta@example.invalid")
+
+	if err := hudipc.WriteHitMap(stateDir, hudipc.HitMap{
+		PID:          pid,
+		Width:        120,
+		TotalRows:    1,
+		RowSignature: "● Beta 95%",
+		RowSignatures: map[int]string{
+			0: "● Beta 95%",
+		},
+		RowStartCols: map[int]int{0: 0},
+		UpdatedAtMs:  now.UnixMilli(),
+		Targets: []hudipc.HitTarget{
+			{Kind: "account", AccountKey: keyBeta, Alias: "Beta", Status: "ready", RowFromBottom: 0, StartCol: 1, EndCol: 12},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var childOut bytes.Buffer
+	screen := &screenTracker{now: func() time.Time { return now }}
+	screen.setTermSize(42, 120)
+	_, _ = screen.Write([]byte("\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[39;1H● Beta 95%  \n"))
+
+	in := newPTYInput(&childOut)
+	bridge := &ptyBridge{screen: screen, input: in}
+	clickCh := bridge.enableManualClick(stateDir, swapDir, pid)
+	in.clickFilter.now = func() time.Time { return now }
+
+	// Armed press -> 1-cell drag (btn=32) -> release on same chip.
+	_ = in.forwardUser([]byte("\x1b[<0;5;39M\x1b[<32;6;39M\x1b[<0;6;39m"))
+	select {
+	case req := <-clickCh:
+		if req.AccountKey != keyBeta {
+			t.Fatalf("AccountKey = %q, want %q", req.AccountKey, keyBeta)
+		}
+	default:
+		t.Fatal("expected click dispatch after left drag while armed")
+	}
+	if childOut.Len() != 0 {
+		t.Fatalf("armed drag leaked bytes to child: %q", childOut.String())
+	}
+
+	// Unarmed drag still passes through verbatim.
+	_ = in.forwardUser([]byte("\x1b[<32;6;39M"))
+	if childOut.String() != "\x1b[<32;6;39M" {
+		t.Fatalf("unarmed drag = %q, want verbatim passthrough", childOut.String())
+	}
+}

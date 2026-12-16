@@ -441,10 +441,7 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 
 		if !lastLaunchAt.IsZero() {
 			sinceLast := now.Sub(lastLaunchAt)
-			if sinceLast < 0 {
-				sinceLast = 0
-			}
-			if sinceLast < effectiveGap {
+			if sinceLast >= 0 && sinceLast < effectiveGap {
 				_ = lock.Close()
 				lock = nil
 				waitedAny = true
@@ -463,11 +460,13 @@ func AcquireBootGate(ctx context.Context, paths Paths, opts BootGateOptions) (*B
 	}
 
 	bootSeq := 1
-	if !lastLaunchAt.IsZero() && now.Sub(lastLaunchAt) < bootGateBurstWindow && (opts.SwapEpoch == 0 || prevState.LastSwapEpoch == 0 || prevState.LastSwapEpoch == opts.SwapEpoch) {
-		if prevState.BootSeq >= 1 {
-			bootSeq = prevState.BootSeq + 1
-		} else {
-			bootSeq = 2
+	if !lastLaunchAt.IsZero() {
+		if sinceLast := now.Sub(lastLaunchAt); sinceLast >= 0 && sinceLast < bootGateBurstWindow && (opts.SwapEpoch == 0 || prevState.LastSwapEpoch == 0 || prevState.LastSwapEpoch == opts.SwapEpoch) {
+			if prevState.BootSeq >= 1 {
+				bootSeq = prevState.BootSeq + 1
+			} else {
+				bootSeq = 2
+			}
 		}
 	}
 
@@ -689,6 +688,10 @@ func WaitBootGateIdle(ctx context.Context, paths Paths, capDuration time.Duratio
 		if sleepErr := sleepWithContext(waitCtx, jitterDuration(bootGatePollFloor, bootGatePollMax)); sleepErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if lock, err := tryAcquireFileLock(lockPath); err == nil {
+				_ = lock.Close()
+				return nil
 			}
 			return sleepErr
 		}

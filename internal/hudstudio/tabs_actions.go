@@ -83,23 +83,31 @@ func (m *Model) ensureSelectableCursor() {
 }
 
 func (m *Model) ensureCursorVisible() {
+	items := m.masterVisibleItems()
 	bh := m.listViewportHeight()
-	if len(m.items) <= bh {
+	if len(items) <= bh {
 		m.scrolls[m.activeTab] = 0
 		return
 	}
 	cur := m.cursors[m.activeTab]
+	curPos := 0
+	for p, entry := range items {
+		if entry.idx == cur {
+			curPos = p
+			break
+		}
+	}
 	scroll := m.scrolls[m.activeTab]
-	if cur < scroll {
-		scroll = cur
+	if curPos < scroll {
+		scroll = curPos
 		// Keep preceding section header in view when scrolling to top of a group.
-		if scroll > 0 && m.items[scroll-1].kind == itemHeader {
+		if scroll > 0 && items[scroll-1].item.kind == itemHeader {
 			scroll--
 		}
-	} else if cur >= scroll+bh {
-		scroll = cur - bh + 1
+	} else if curPos >= scroll+bh {
+		scroll = curPos - bh + 1
 	}
-	maxScroll := len(m.items) - bh
+	maxScroll := maxInt(0, len(items)-bh)
 	if scroll > maxScroll {
 		scroll = maxScroll
 	}

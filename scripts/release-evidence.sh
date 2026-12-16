@@ -33,7 +33,7 @@ if [ "$draft" != false ] || [ "$prerelease" != false ] || [ ! -s "$tmp/checksums
 else
   mismatched=""
   while read -r sha name; do
-    grep -qx "$name sha256:$sha" "$tmp/digests" || mismatched="$mismatched $name"
+    grep -Fqx "$name sha256:$sha" "$tmp/digests" || mismatched="$mismatched $name"
   done < "$tmp/checksums.txt"
   if [ -z "$mismatched" ]; then
     ok "Release $tag published $published with $assets assets; GitHub asset digests match \`checksums.txt\`."
@@ -62,7 +62,14 @@ esac
 installed_path=$(command -v agy-swap 2>/dev/null)
 installed=$(agy-swap --version 2>/dev/null)
 host_sha=$(awk -v name="agy-swap_${tag}_$host" '$2 == name {print $1}' "$tmp/checksums.txt" 2>/dev/null)
-actual_sha=$(shasum -a 256 "$installed_path" 2>/dev/null | cut -d' ' -f1)
+actual_sha=
+if [ -n "$installed_path" ]; then
+  if command -v shasum >/dev/null 2>&1; then
+    actual_sha=$(shasum -a 256 "$installed_path" 2>/dev/null | cut -d' ' -f1)
+  elif command -v sha256sum >/dev/null 2>&1; then
+    actual_sha=$(sha256sum "$installed_path" 2>/dev/null | cut -d' ' -f1)
+  fi
+fi
 if [ "$installed" = "agy-swap $tag" ] && [ -n "$host_sha" ] && [ "$actual_sha" = "$host_sha" ]; then
   ok "Installed \`$installed_path\` reports \`$tag\`; SHA-256 equals the ${host} asset."
 else

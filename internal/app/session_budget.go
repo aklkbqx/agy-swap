@@ -153,6 +153,16 @@ func evaluateLocalSessionBudget(agyCount, claudeCount int, compMB, swapMB int64,
 }
 
 func evaluateLocalSessionBudgetWithMemory(agyCount, claudeCount int, mem HostMemorySnapshot, maxSessions int, maxCompMB int64) LocalSessionBudget {
+	if !mem.Supported {
+		return LocalSessionBudget{
+			AgySessions:      agyCount,
+			ClaudeSessions:   claudeCount,
+			TotalSessions:    agyCount + claudeCount,
+			MaxLocalSessions: maxSessions,
+			MaxCompressorMB:  maxCompMB,
+			Supported:        false,
+		}
+	}
 	effectiveMaxComp := maxCompMB
 	if mem.TotalMemMB > 0 {
 		dynCeiling := dynamicCompressorCeilingMB(mem.TotalMemMB)
@@ -652,21 +662,37 @@ func parseSessionStatePID(name string) (int, bool) {
 	return pid, true
 }
 
+type sessionStateLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 var (
 	sessionStateLocksMu sync.Mutex
-	sessionStateLocks   = make(map[string]*sync.Mutex)
+	sessionStateLocks   = make(map[string]*sessionStateLockEntry)
 )
 
-func sessionStateLockFor(paths Paths, pid int) *sync.Mutex {
+func lockSessionState(paths Paths, pid int) func() {
 	key := paths.SessionsDirPath() + ":" + strconv.Itoa(pid)
 	sessionStateLocksMu.Lock()
-	defer sessionStateLocksMu.Unlock()
-	mu := sessionStateLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		sessionStateLocks[key] = mu
+	entry := sessionStateLocks[key]
+	if entry == nil {
+		entry = &sessionStateLockEntry{}
+		sessionStateLocks[key] = entry
 	}
-	return mu
+	entry.refs++
+	sessionStateLocksMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		sessionStateLocksMu.Lock()
+		entry.refs--
+		if entry.refs <= 0 {
+			delete(sessionStateLocks, key)
+		}
+		sessionStateLocksMu.Unlock()
+	}
 }
 
 // WriteSessionStateFile atomically writes a non-secret supervisor state file to
@@ -675,9 +701,8 @@ func WriteSessionStateFile(paths Paths, state SessionStateRecord) error {
 	if state.PID <= 0 {
 		return errors.New("session state PID must be positive")
 	}
-	mu := sessionStateLockFor(paths, state.PID)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := lockSessionState(paths, state.PID)
+	defer unlock()
 	return writeSessionStateFileLocked(paths, state)
 }
 
@@ -704,9 +729,8 @@ func UpdateSessionStateFields(paths Paths, pid int, mutate func(*SessionStateRec
 	if pid <= 0 || mutate == nil {
 		return nil
 	}
-	mu := sessionStateLockFor(paths, pid)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := lockSessionState(paths, pid)
+	defer unlock()
 	rec, ok := readSessionStateRecordForPID(paths, pid)
 	if !ok {
 		rec = SessionStateRecord{
@@ -732,6 +756,8 @@ func RemoveSessionStateFile(paths Paths, pid int) error {
 	if dir == "" {
 		return nil
 	}
+	unlock := lockSessionState(paths, pid)
+	defer unlock()
 	err := os.Remove(filepath.Join(dir, strconv.Itoa(pid)+".json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

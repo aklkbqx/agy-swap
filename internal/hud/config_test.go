@@ -307,3 +307,13 @@ func TestGitRefreshProfilesAndReadOnlyPreviews(t *testing.T) {
 		t.Fatalf("overflow HardTruncateANSI got %q", got)
 	}
 }
+
+func TestLowQuotaAlertPctNegativeClampsToZero(t *testing.T) {
+	got := (UserConfig{LowQuotaAlertPct: -5}).Normalize()
+	if got.LowQuotaAlertPct != 0 {
+		t.Fatalf("Normalize(-5).LowQuotaAlertPct = %d, want 0", got.LowQuotaAlertPct)
+	}
+	if low := (UserConfig{LowQuotaAlertPct: 5}).Normalize().LowQuotaAlertPct; low != 10 {
+		t.Fatalf("Normalize(5).LowQuotaAlertPct = %d, want 10", low)
+	}
+}

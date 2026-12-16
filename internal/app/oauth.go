@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -64,9 +65,9 @@ func NewHTTPService(errOut io.Writer) *HTTPService {
 	insecureTransport := transport.Clone()
 	insecureTransport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // explicit user opt-in only
 	return &HTTPService{
-		client:      &http.Client{Transport: transport},
-		dohClient:   &http.Client{Transport: dohTransport},
-		insecure:    &http.Client{Transport: insecureTransport},
+		client:      &http.Client{Transport: transport, CheckRedirect: enforceHTTPSReleaseRedirects},
+		dohClient:   &http.Client{Transport: dohTransport, CheckRedirect: enforceHTTPSReleaseRedirects},
+		insecure:    &http.Client{Transport: insecureTransport, CheckRedirect: enforceHTTPSReleaseRedirects},
 		accountPool: accountTransportPool{maxEntries: defaultAccountTransportPoolCap},
 		errOut:      errOut,
 		oauthURL:    oauthTokenURL,
@@ -137,7 +138,67 @@ func (h *HTTPService) withIsolatedAccount(ctx context.Context) (context.Context,
 	return context.WithValue(ctx, isolatedAccountTransportKey{}, entry), entry.closeIdle
 }
 
+func disallowHTTPRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func isLoopbackRedirectHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func enforceHTTPSReleaseRedirects(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req != nil && req.URL != nil {
+		scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+		if scheme != "https" && !(scheme == "http" && isLoopbackRedirectHost(req.URL.Hostname())) {
+			return fmt.Errorf("refusing non-https redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
+			prev := via[len(via)-1].URL
+			if !strings.EqualFold(req.URL.Scheme, prev.Scheme) || !strings.EqualFold(req.URL.Host, prev.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+		}
+	}
+	return nil
+}
+
+func clientWithRedirectPolicy(base *http.Client, noRedirect bool) *http.Client {
+	if base == nil {
+		return nil
+	}
+	if noRedirect {
+		copied := *base
+		copied.CheckRedirect = disallowHTTPRedirects
+		return &copied
+	}
+	if base.CheckRedirect != nil {
+		return base
+	}
+	copied := *base
+	copied.CheckRedirect = enforceHTTPSReleaseRedirects
+	return &copied
+}
+
 func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
+	return h.doWithRedirectPolicy(request, false)
+}
+
+func (h *HTTPService) doNoRedirect(request *http.Request) (*http.Response, error) {
+	return h.doWithRedirectPolicy(request, true)
+}
+
+func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect bool) (*http.Response, error) {
 	iso := h.activeAccountTransportFor(request)
 	primary := h.client
 	dohClient := h.dohClient
@@ -149,6 +210,8 @@ func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
 			dohClient = nil
 		}
 	}
+	primary = clientWithRedirectPolicy(primary, noRedirect)
+	dohClient = clientWithRedirectPolicy(dohClient, noRedirect)
 	response, err := primary.Do(request)
 	if err == nil {
 		return response, nil
@@ -171,6 +234,7 @@ func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
 	if iso != nil {
 		insecureClient = iso.insecureClient()
 	}
+	insecureClient = clientWithRedirectPolicy(insecureClient, noRedirect)
 	if insecureClient == nil {
 		return response, err
 	}
@@ -287,7 +351,7 @@ func (h *HTTPService) jsonRequest(ctx context.Context, method, endpoint string, 
 	requestCtx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
 	request = request.WithContext(requestCtx)
-	response, err := h.do(request)
+	response, err := h.doNoRedirect(request)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -515,7 +579,7 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 	request.Header.Set("User-Agent", cloudUserAgent())
 	requestCtx, cancel := context.WithTimeout(request.Context(), 15*time.Second)
 	defer cancel()
-	response, err := h.do(request.WithContext(requestCtx))
+	response, err := h.doNoRedirect(request.WithContext(requestCtx))
 	if err != nil {
 		return "", tokenData, fmt.Errorf("OAuth refresh failed: %w", err)
 	}

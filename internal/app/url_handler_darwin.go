@@ -15,6 +15,16 @@ const (
 	darwinLSRegisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 )
 
+func validateDarwinHandlerBinPath(binPath string) error {
+	if strings.TrimSpace(binPath) == "" {
+		return fmt.Errorf("click handler binary path is empty")
+	}
+	if strings.ContainsAny(binPath, "\r\n\x00") {
+		return fmt.Errorf("click handler binary path contains forbidden control characters")
+	}
+	return nil
+}
+
 func darwinHandlerObjCSource(binPath string) string {
 	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(binPath)
 	return darwinHandlerObjCDebugPrelude() + darwinHandlerObjCAppendHelper() + darwinHandlerObjCDelegateSource(escaped)
@@ -287,6 +297,9 @@ func darwinHandlerBundlePath() (string, error) {
 }
 
 func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
+	if err := validateDarwinHandlerBinPath(binPath); err != nil {
+		return ClickHandlerInfo{}, err
+	}
 	appPath, err := darwinHandlerBundlePath()
 	if err != nil {
 		return ClickHandlerInfo{}, err
@@ -304,8 +317,13 @@ func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
 	if clangErr != nil || clangPath == "" {
 		return installAppleScriptHandlerFallback(appPath, plistPath, binPath, clangErr)
 	}
-	if err := compileCocoaHandlerBinary(clangPath, execPath, binPath); err != nil {
-		return ClickHandlerInfo{}, err
+	if compErr := compileCocoaHandlerBinary(clangPath, execPath, binPath); compErr != nil {
+		// On fresh macOS machines /usr/bin/clang is an Xcode CLT shim that fails
+		// without CLT installed; fall back to osacompile automatically.
+		if info, osaErr := installAppleScriptHandlerFallback(appPath, plistPath, binPath, compErr); osaErr == nil {
+			return info, nil
+		}
+		return ClickHandlerInfo{}, compErr
 	}
 	if err := os.WriteFile(plistPath, []byte(darwinHandlerInfoPlistForExecutable("AgySwapHandler")), 0o644); err != nil {
 		return ClickHandlerInfo{}, fmt.Errorf("write Info.plist: %w", err)
@@ -355,7 +373,22 @@ func finalizeDarwinHandlerBundle(appPath string) error {
 	return nil
 }
 
+func darwinAppleScriptHandlerSource(binPath string) string {
+	escapedBin := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(binPath)
+	return fmt.Sprintf(
+		"on open location this_URL\n"+
+			"\tif (length of this_URL) > 0 and (length of this_URL) <= 512 and this_URL starts with \"agy-swap://\" then\n"+
+			"\t\tdo shell script quoted form of \"%s\" & \" _open-url \" & quoted form of this_URL\n"+
+			"\tend if\n"+
+			"end open location\n",
+		escapedBin,
+	)
+}
+
 func installAppleScriptHandlerFallback(appPath, plistPath, binPath string, clangErr error) (ClickHandlerInfo, error) {
+	if err := validateDarwinHandlerBinPath(binPath); err != nil {
+		return ClickHandlerInfo{}, err
+	}
 	osacompilePath, osaErr := exec.LookPath("osacompile")
 	if osaErr != nil || osacompilePath == "" {
 		return ClickHandlerInfo{}, fmt.Errorf("neither clang nor osacompile is available (%w)", clangErr)
@@ -366,8 +399,7 @@ func installAppleScriptHandlerFallback(appPath, plistPath, binPath string, clang
 	}
 	defer func() { _ = os.RemoveAll(tmpSrcDir) }()
 	// Fall back to osacompile applet if Xcode/CLT clang is unavailable.
-	escapedBin := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(binPath)
-	script := fmt.Sprintf("on open location this_URL\n\tdo shell script quoted form of \"%s\" & \" _open-url \" & quoted form of this_URL\nend open location\n", escapedBin)
+	script := darwinAppleScriptHandlerSource(binPath)
 	scpt := filepath.Join(tmpSrcDir, "handler.applescript")
 	if err := os.WriteFile(scpt, []byte(script), 0o600); err != nil {
 		return ClickHandlerInfo{}, err

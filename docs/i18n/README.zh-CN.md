@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.1: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (简体中文)

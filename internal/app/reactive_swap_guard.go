@@ -147,6 +147,7 @@ type reactiveGuardKey struct {
 // reactiveGuardCache throttles repeated feasibility checks when the same error
 // class/family/model is already known to have no viable backup account.
 type reactiveGuardCache struct {
+	mu      sync.Mutex
 	blocked map[reactiveGuardKey]time.Time
 }
 
@@ -155,7 +156,12 @@ func newReactiveGuardCache() *reactiveGuardCache {
 }
 
 func (c *reactiveGuardCache) isBlocked(k reactiveGuardKey, now time.Time) bool {
-	if c == nil || len(c.blocked) == 0 {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.blocked) == 0 {
 		return false
 	}
 	if now.IsZero() {
@@ -177,14 +183,18 @@ func (c *reactiveGuardCache) block(k reactiveGuardKey, now time.Time) {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	c.mu.Lock()
 	c.blocked[k] = now.Add(reactiveGuardNegativeCooldown)
+	c.mu.Unlock()
 }
 
 func (c *reactiveGuardCache) clear(k reactiveGuardKey) {
-	if c == nil || len(c.blocked) == 0 {
+	if c == nil {
 		return
 	}
+	c.mu.Lock()
 	delete(c.blocked, k)
+	c.mu.Unlock()
 }
 
 // reactiveBlockedNotifier reports, rate-limited and deduplicated, why auto-swap
@@ -535,7 +545,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	if diskActive != "" && sessionEmail != "" && strings.EqualFold(diskActive, sessionEmail) {
 		_, manualSavedSession = accounts.Get(diskActive)
 	}
-	diskHijacked := !manualSavedSession && isDiskTokenHijackedForSession(accounts, state, diskToken, diskActive, a.credentials.StoredActiveEmail())
+	diskHijacked := !manualSavedSession && isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, a.credentials.StoredActiveEmail(), now)
 	if !diskHijacked {
 		if res, handled := a.resolveManualOrDiskAdoption(ctx, settings, accounts, state, sessionEmail, diskActive, profileName, need, now); handled {
 			if res.Swapped {
@@ -544,9 +554,9 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			return reactiveSwapDecision{Status: res.Status, Reason: res.Reason}
 		}
 	}
-	if !manualSavedSession && !diskHijacked && !isManualSwitchActiveOnDisk(state, diskActive) {
+	if !manualSavedSession && !diskHijacked && !isManualSwitchActiveOnDiskAt(state, diskActive, now) && !isManualSwitchSupersedingLastSwap(state, diskActive) {
 		if lastEmail := normalizeEmail(state.LastSwapEmail); lastEmail != "" && !strings.EqualFold(lastEmail, sessionEmail) && !strings.EqualFold(diskActive, lastEmail) {
-			if a.isAdoptableAccountForSession(ctx, settings, accounts, lastEmail, sessionEmail, profileName, need, false, now) {
+			if a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, lastEmail, sessionEmail, profileName, need, false, adoptFloorLowWater, true, now) {
 				return reactiveSwapDecision{Feasible: true}
 			}
 		}
@@ -602,11 +612,6 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	} else if bReason != "" {
 		breakerReason = bReason
 	}
-	if !stopped && !diskHijacked && need.allowsLowWaterFallback() &&
-		sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
-		a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, adoptFloorLowWater, checkNow) {
-		return reactiveSwapDecision{Feasible: true}
-	}
 	if waitSec := cooldownWaitSecondsForMax(pool.shortestCooldown, maxWait); waitSec > 0 && waitSec <= maxWait {
 		if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, "", errClass, checkNow); !tripped {
 			return reactiveSwapDecision{Feasible: true}
@@ -636,13 +641,13 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			}
 		}
 		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
-			a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
+			a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorLowWater, true, now) {
 			return reactiveSwapDecision{Feasible: true}
 		}
-		if !manualSavedSession && !diskHijacked && !isManualSwitchActiveOnDisk(state, diskActive) {
+		if !manualSavedSession && !diskHijacked && !isManualSwitchActiveOnDiskAt(state, diskActive, now) && !isManualSwitchSupersedingLastSwap(state, diskActive) {
 			if lastEmail := normalizeEmail(state.LastSwapEmail); lastEmail != "" &&
 				!strings.EqualFold(lastEmail, sessionEmail) && !strings.EqualFold(diskActive, lastEmail) &&
-				a.isAdoptableAccountForSession(ctx, settings, accounts, lastEmail, sessionEmail, profileName, need, true, now) {
+				a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, lastEmail, sessionEmail, profileName, need, true, adoptFloorLowWater, true, now) {
 				return reactiveSwapDecision{Feasible: true}
 			}
 		}
@@ -672,7 +677,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			}
 		}
 		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
-			a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
+			a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorSwitchIn, true, now) {
 			return reactiveSwapDecision{Feasible: true}
 		}
 	}

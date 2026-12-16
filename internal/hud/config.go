@@ -305,7 +305,9 @@ func (c UserConfig) Normalize() UserConfig {
 	if c.ClickSwitch == ClickSwitchAuto {
 		c.ClickSwitch = ""
 	}
-	if c.LowQuotaAlertPct != 0 {
+	if c.LowQuotaAlertPct < 0 {
+		c.LowQuotaAlertPct = 0
+	} else if c.LowQuotaAlertPct > 0 {
 		if c.LowQuotaAlertPct < 10 {
 			c.LowQuotaAlertPct = 10
 		} else if c.LowQuotaAlertPct > 50 {

@@ -28,3 +28,16 @@ func TestDarwinHandlerObjCSourceIncludesClickDebug(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinHandlerRejectsNewlinesInBinPathAndGuardsAppleScriptScheme(t *testing.T) {
+	if err := validateDarwinHandlerBinPath("/usr/local/bin/agy-swap\nrm -rf /"); err == nil {
+		t.Fatal("expected newline in binPath to be rejected")
+	}
+	if err := validateDarwinHandlerBinPath("/usr/local/bin/agy-swap"); err != nil {
+		t.Fatalf("valid binPath rejected: %v", err)
+	}
+	script := darwinAppleScriptHandlerSource("/usr/local/bin/agy-swap")
+	if !strings.Contains(script, "agy-swap://") || !strings.Contains(script, "512") {
+		t.Fatalf("AppleScript fallback must validate agy-swap:// prefix and length <= 512:\n%s", script)
+	}
+}

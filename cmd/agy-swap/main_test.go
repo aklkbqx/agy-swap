@@ -68,3 +68,44 @@ func TestFastPathBypassForStatuslineSwitch(t *testing.T) {
 		t.Fatalf("expected _refresh-git fast path to return (0, true), got (%d, %v)", code, handled)
 	}
 }
+
+func TestFastPathHandlesColabFallbackHelpAndVersionConsistently(t *testing.T) {
+	// --colab must bypass tryHUDFastPath so app.Run handles GPU statusline rendering.
+	for _, argv := range [][]string{
+		{"agy-swap", "statusline", "render", "--colab"},
+		{"/usr/local/bin/agy-statusline", "render", "--colab"},
+		{"/usr/local/bin/agy-statusline", "render", "--json"},
+		{"/usr/local/bin/agy-statusline", "render", "--legacy"},
+		{"/usr/local/bin/agy-statusline", "render", "--plain"},
+	} {
+		if code, handled := tryHUDFastPathWithPipe(argv, true); handled {
+			t.Fatalf("%v must bypass tryHUDFastPath (got code=%d handled=true)", argv, code)
+		}
+	}
+
+	// Unpiped `agy-swap statusline render` without flags must bypass fast-path stdin read so TTY renders active account immediately.
+	if _, handled := tryHUDFastPathWithPipe([]string{"agy-swap", "statusline", "render"}, false); handled {
+		t.Fatal("unpiped statusline render without flags must not block on stdin fast path")
+	}
+
+	// Piped `agy-swap statusline render` with no flags uses fast path.
+	if code, handled := tryHUDFastPathWithPipe([]string{"agy-swap", "statusline", "render"}, true); !handled || code != 0 {
+		t.Fatalf("piped statusline render should run fast path cleanly: code=%d handled=%v", code, handled)
+	}
+
+	// `render --help` must never block reading stdin; `version` works for both binaries.
+	for _, argv := range [][]string{
+		{"agy-swap", "statusline", "render", "--help"},
+		{"agy-statusline", "render", "-h"},
+		{"agy-swap", "statusline", "version"},
+	} {
+		if code, handled := tryHUDFastPathWithPipe(argv, false); !handled || code != 0 {
+			t.Fatalf("%v expected (0, true), got (%d, %v)", argv, code, handled)
+		}
+	}
+
+	// Unknown flags on `statusline render` must fail instead of hanging on stdin.
+	if code, handled := tryHUDFastPathWithPipe([]string{"agy-swap", "statusline", "render", "--bogus-flag"}, false); !handled || code != 2 {
+		t.Fatalf("unknown flag on statusline render expected (2, true), got (%d, %v)", code, handled)
+	}
+}

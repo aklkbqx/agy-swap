@@ -21,8 +21,8 @@ func TestAutoSwapMultiTerminalStaleSessionDoesNotTripRapidCircuit(t *testing.T) 
 	accs := NewAccounts()
 	// acct-a is the stale session account on Terminal B, even if its stale cached snapshot still claims 95%.
 	accs.Set("acct-a@example.invalid", seedFamilyQuotaAccount("acct-a@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now))
-	// acct-b was just activated by Terminal A 15s ago, and is now at 10% (< SwitchInPct=25) so adopt declines it.
-	accs.Set("acct-b@example.invalid", seedFamilyQuotaAccount("acct-b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 10, 10, now))
+	// acct-b was just activated by Terminal A 15s ago, and is now at 4% (<= SwitchOutPct=5) so adopt declines it.
+	accs.Set("acct-b@example.invalid", seedFamilyQuotaAccount("acct-b@example.invalid", "g1-ultra-tier", "Google AI Ultra", 4, 4, now))
 	// acct-c is the healthy backup.
 	accs.Set("acct-c@example.invalid", seedFamilyQuotaAccount("acct-c@example.invalid", "g1-ultra-tier", "Google AI Ultra", 70, 70, now))
 	if err := a.store.Save(accs); err != nil {

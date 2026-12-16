@@ -301,9 +301,18 @@ type DoctorReport struct {
 // CommandRunner abstracts subprocess execution for deterministic testing of live probes.
 type CommandRunner func(ctx context.Context, name string, args []string, env []string) (stdout string, stderr string, exitCode int, err error)
 
-// ScrubSecrets recursively removes forbidden secret keys from generic maps/slices.
+// ScrubSecrets recursively removes forbidden secret keys and inline secret
+// patterns from generic maps, slices, and strings.
 func ScrubSecrets(val any) any {
 	switch typed := val.(type) {
+	case string:
+		return scrubInlineSecrets(typed)
+	case []string:
+		out := make([]string, len(typed))
+		for i, item := range typed {
+			out[i] = scrubInlineSecrets(item)
+		}
+		return out
 	case map[string]any:
 		cleaned := make(map[string]any, len(typed))
 		for k, v := range typed {
@@ -319,7 +328,7 @@ func ScrubSecrets(val any) any {
 			if forbiddenSecretKeys[strings.ToLower(strings.TrimSpace(k))] {
 				continue
 			}
-			cleaned[k] = v
+			cleaned[k] = scrubInlineSecrets(v)
 		}
 		return cleaned
 	case []any:
@@ -331,6 +340,50 @@ func ScrubSecrets(val any) any {
 	default:
 		return val
 	}
+}
+
+// Scrubbed returns a copy of Snapshot with inline secrets redacted from string fields.
+func (s Snapshot) Scrubbed() Snapshot {
+	if len(s.Slots) > 0 {
+		slots := make([]SlotInfo, len(s.Slots))
+		for i, slot := range s.Slots {
+			slot.ProbeError = scrubInlineSecrets(slot.ProbeError)
+			if len(slot.GPUs) > 0 {
+				gpus := make([]GPURental, len(slot.GPUs))
+				for j, g := range slot.GPUs {
+					g.LastExecTarget = scrubInlineSecrets(g.LastExecTarget)
+					g.Load.LastActivity = scrubInlineSecrets(g.Load.LastActivity)
+					gpus[j] = g
+				}
+				slot.GPUs = gpus
+			}
+			slots[i] = slot
+		}
+		s.Slots = slots
+	}
+	if len(s.Alerts) > 0 {
+		alerts := make([]AlertItem, len(s.Alerts))
+		for i, alert := range s.Alerts {
+			alert.Message = scrubInlineSecrets(alert.Message)
+			alerts[i] = alert
+		}
+		s.Alerts = alerts
+	}
+	return s
+}
+
+// Scrubbed returns a copy of DoctorReport with inline secrets redacted from messages and snapshot.
+func (r DoctorReport) Scrubbed() DoctorReport {
+	r.Snapshot = r.Snapshot.Scrubbed()
+	if len(r.Checks) > 0 {
+		checks := make([]DoctorCheck, len(r.Checks))
+		for i, chk := range r.Checks {
+			chk.Message = scrubInlineSecrets(chk.Message)
+			checks[i] = chk
+		}
+		r.Checks = checks
+	}
+	return r
 }
 
 func round2(v float64) float64 {

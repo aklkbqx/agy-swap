@@ -9,17 +9,45 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
-	defaultDescendantSweepGrace = 500 * time.Millisecond
 	descendantSweepPollInterval = 25 * time.Millisecond
 )
 
 type managedChildHandle struct {
-	pgidMode bool
+	pgidMode    bool
+	mu          sync.Mutex
+	descendants []int
+}
+
+func (h *managedChildHandle) snapshotDescendants(cmd *exec.Cmd) {
+	if h == nil || cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
+		return
+	}
+	pids := SnapshotDescendantPIDs(cmd.Process.Pid)
+	if len(pids) == 0 {
+		return
+	}
+	h.mu.Lock()
+	h.descendants = append(h.descendants, pids...)
+	h.mu.Unlock()
+}
+
+func (h *managedChildHandle) sweepDescendants(grace time.Duration) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	pids := h.descendants
+	h.descendants = nil
+	h.mu.Unlock()
+	if len(pids) > 0 {
+		SweepDescendantPIDs(pids, grace)
+	}
 }
 
 // configureManagedChild prepares a child command for graceful draining. When

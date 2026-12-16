@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -223,4 +224,63 @@ func TestMaybeTriggerPTYQuotaBanner(t *testing.T) {
 			t.Fatalf("trigger outcome = %+v, want quota / gemini", got)
 		}
 	})
+}
+
+func TestLogTurnTrackerGenerationGuardPreventsStaleCheckpointClear(t *testing.T) {
+	home := t.TempDir()
+	conv1 := "conv-gen-1"
+	conv2 := "conv-gen-2"
+	logPath := filepath.Join(t.TempDir(), "cli-gen.log")
+	t0 := time.Date(2026, 12, 3, 19, 0, 0, 0, time.UTC)
+
+	if err := os.WriteFile(logPath, []byte(
+		"I1203 19:00:01.000000 100 server.go:1887] Sending user message to conversation "+conv1+"\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscriptFixture(t, home, conv1, "transcript_full.jsonl", []string{
+		`{"type":"CHECKPOINT","source":"SYSTEM","status":"DONE","step_index":1,"created_at":"2026-12-03T19:00:05Z","content":"done"}`,
+	})
+	writeTranscriptFixture(t, home, conv2, "transcript_full.jsonl", []string{
+		`{"type":"USER_MESSAGE","content":"second turn"}`,
+	})
+
+	tracker := newLogTurnTrackerWithSignals(logPath, 0, nil, home)
+	tracker.now = func() time.Time { return t0 }
+	if got := tracker.state(); got != ptyTurnActive {
+		t.Fatalf("initial conv1 state = %v, want ptyTurnActive", got)
+	}
+
+	// Simulate newer open turn bumping seq concurrently after checkpoint read starts.
+	tracker.mu.Lock()
+	tracker.seq++
+	tracker.openStreams[conv2] = tracker.seq
+	tracker.latestConvID = conv2
+	tracker.latestOpenAt = t0.Add(10 * time.Second)
+	tracker.mu.Unlock()
+
+	tracker.now = func() time.Time { return t0.Add(12 * time.Second) }
+	if got := tracker.state(); got != ptyTurnActive {
+		t.Fatalf("state with open newer conv2 = %v, want ptyTurnActive", got)
+	}
+
+	// Stress concurrent state() polls while new sends arrive under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = tracker.state()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			tracker.mu.Lock()
+			tracker.seq++
+			tracker.openStreams[conv2] = tracker.seq
+			tracker.mu.Unlock()
+		}
+	}()
+	wg.Wait()
 }

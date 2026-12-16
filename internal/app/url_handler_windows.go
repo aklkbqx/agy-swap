@@ -33,8 +33,13 @@ func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
 }
 
 func uninstallClickHandlerOS() error {
-	out, err := exec.Command("reg", "delete", winSchemeKey, "/f").CombinedOutput()
-	if err != nil && !strings.Contains(strings.ToLower(string(out)), "unable to find") {
+	if _, qErr := exec.Command("reg", "query", winSchemeKey).CombinedOutput(); qErr != nil {
+		return nil
+	}
+	if _, err := exec.Command("reg", "delete", winSchemeKey, "/f").CombinedOutput(); err != nil {
+		if _, checkErr := exec.Command("reg", "query", winSchemeKey).CombinedOutput(); checkErr != nil {
+			return nil
+		}
 		return fmt.Errorf("delete protocol key: %w", err)
 	}
 	return nil

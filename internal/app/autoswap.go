@@ -49,6 +49,7 @@ const (
 	cascadeDistinctFailureLimit  = 3
 	zeroProgressMinChildLifetime = 90 * time.Second
 	zeroProgressConsecutiveLimit = 2
+	zeroProgressCrossTermDedupe  = 5 * time.Second
 )
 
 // autoSwapPaceSleep is overridden in unit tests to keep test runs instant.
@@ -395,7 +396,7 @@ func (s *AutoSwapState) recordZeroProgressSwapForAccount(email string, completed
 	if s.AccountLastZeroProgressAt != nil {
 		if lastAt, err := parseUTC(s.AccountLastZeroProgressAt[norm]); err == nil {
 			age := now.Sub(lastAt)
-			if age >= 0 && age < zeroProgressMinChildLifetime {
+			if age >= 0 && age <= zeroProgressCrossTermDedupe {
 				return false
 			}
 		}
@@ -859,6 +860,7 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 	if snap == nil {
 		return false
 	}
+	snapObs, snapObsErr := parseUTC(getString(snap, "observed_at"))
 	family = strings.ToLower(strings.TrimSpace(family))
 	for _, rawGroup := range getSlice(snap["groups"]) {
 		group := getMap(rawGroup)
@@ -874,8 +876,28 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 			if bucket == nil {
 				continue
 			}
-			if resetAt, err := parseUTC(getString(bucket, "reset_at")); err == nil && resetAt.After(since) && !resetAt.After(now) {
+			resetAt, err := parseUTC(getString(bucket, "reset_at"))
+			if err != nil {
+				continue
+			}
+			if resetAt.After(since) && !resetAt.After(now) {
 				return true
+			}
+			if frac, hasFrac := getFloat(bucket["remaining_fraction"]); hasFrac && !isPoolFractionUsedUp(frac) &&
+				snapObsErr == nil && snapObs.After(since) && resetAt.After(now) {
+				var windowDur time.Duration
+				switch strings.ToLower(strings.TrimSpace(getString(bucket, "window"))) {
+				case "5h":
+					windowDur = 5 * time.Hour
+				case "weekly":
+					windowDur = 7 * 24 * time.Hour
+				}
+				if windowDur > 0 {
+					prevReset := resetAt.Add(-windowDur)
+					if prevReset.After(since) && !prevReset.After(now) {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -1158,6 +1180,9 @@ func (a *Application) cmdAutoSwapReset(opts extendedOptions, suspendedEmails []s
 	state.LastZeroProgressAt = ""
 	state.LastManualSwitchAt = ""
 	state.LastManualSwitchEmail = ""
+	state.AccountCooldowns = nil
+	state.AccountZeroProgress = nil
+	state.AccountLastZeroProgressAt = nil
 	state.RecentTransitions = nil
 	a.saveAutoSwapState(state)
 	var warnings []string

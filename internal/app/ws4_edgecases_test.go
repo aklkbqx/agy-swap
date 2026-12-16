@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -832,4 +833,169 @@ func TestTier2StandbyPreWarmChecksModelCapabilityAndActiveDrainingFamily(t *test
 	if len(got) != 1 || got[0] != "stale-ultra@example.invalid" {
 		t.Fatalf("expected pre-warm to pick stale-ultra@ for active draining Gemini pool (ignoring restricted pro73@), got %v", got)
 	}
+}
+
+func TestWS4Step2EdgeCases(t *testing.T) {
+	t.Run("blockedTriggerTTL expires from firstAt despite repeated refreshes", func(t *testing.T) {
+		trig := &childTrigger{}
+		t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+		trig.setBlockedTrigger(agyErrorInfo{Class: agyErrClassQuota}, "Gemini 4 Neon", "gemini", "no_candidate", "none", t0)
+		refreshAt := t0.Add(blockedTriggerTTL - 10*time.Second)
+		trig.setBlockedTrigger(agyErrorInfo{Class: agyErrClassQuota}, "Gemini 4 Neon", "gemini", "no_candidate", "none", refreshAt)
+		blk, ok := trig.blockedSnapshot()
+		if !ok {
+			t.Fatal("expected blocked trigger snapshot")
+		}
+		if !blk.firstAt.Equal(t0) {
+			t.Fatalf("firstAt = %v, want preserved initial %v", blk.firstAt, t0)
+		}
+		if !blk.at.Equal(refreshAt) {
+			t.Fatalf("at = %v, want latest refresh %v", blk.at, refreshAt)
+		}
+		if refreshAt.Add(15*time.Second).Sub(blk.firstAt) < blockedTriggerTTL {
+			t.Fatal("expected TTL measured from firstAt to have expired")
+		}
+	})
+
+	t.Run("zeroProgressCrossTermDedupe vs second rapid failure cooling account", func(t *testing.T) {
+		st := AutoSwapState{}
+		t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+		if cooled := st.recordZeroProgressSwapForAccount("a@example.invalid", 0, 30*time.Second, false, t0); cooled {
+			t.Fatal("first zero-progress swap should not hit consecutive limit")
+		}
+		if cooled := st.recordZeroProgressSwapForAccount("a@example.invalid", 0, 30*time.Second, false, t0.Add(3*time.Second)); cooled {
+			t.Fatal("within 5s cross-term dedupe must not cool")
+		}
+		if st.AccountZeroProgress["a@example.invalid"] != 1 {
+			t.Fatalf("count = %d, want 1 after dedupe", st.AccountZeroProgress["a@example.invalid"])
+		}
+		if cooled := st.recordZeroProgressSwapForAccount("a@example.invalid", 0, 30*time.Second, false, t0.Add(10*time.Second)); cooled {
+			t.Fatal("per-account zero-progress cooldown must not trip global CircuitOpen")
+		}
+		if st.CircuitOpen {
+			t.Fatal("global CircuitOpen must remain false")
+		}
+		if st.AccountZeroProgress["a@example.invalid"] != 2 {
+			t.Fatalf("count = %d, want 2", st.AccountZeroProgress["a@example.invalid"])
+		}
+		if rem := st.accountCooldownRemaining("a@example.invalid", t0.Add(11*time.Second)); rem <= 0 {
+			t.Fatal("expected AccountCooldowns entry on second rapid zero-progress failure")
+		}
+	})
+
+	t.Run("accountHadPoolResetSince detects rolled-forward future reset_at", func(t *testing.T) {
+		since := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+		now := since.Add(2 * time.Hour)
+		obs := since.Add(time.Hour)
+		acc5h := Account{
+			"quota_snapshot": map[string]any{
+				"observed_at": isoTime(obs),
+				"groups": []any{
+					map[string]any{
+						"id": "gemini",
+						"buckets": []any{
+							map[string]any{
+								"window":             "5h",
+								"remaining_fraction": 0.9,
+								"reset_at":           isoTime(since.Add(6 * time.Hour)),
+							},
+						},
+					},
+				},
+			},
+		}
+		if !accountHadPoolResetSince(acc5h, "gemini", since, now) {
+			t.Fatal("expected rolled-forward 5h reset_at to be detected as pool reset since")
+		}
+		accWeekly := Account{
+			"quota_snapshot": map[string]any{
+				"observed_at": isoTime(obs),
+				"groups": []any{
+					map[string]any{
+						"id": "third_party",
+						"buckets": []any{
+							map[string]any{
+								"window":             "weekly",
+								"remaining_fraction": 1.0,
+								"reset_at":           isoTime(since.Add(7*24*time.Hour + 30*time.Minute)),
+							},
+						},
+					},
+				},
+			},
+		}
+		if !accountHadPoolResetSince(accWeekly, "claude", since, now) {
+			t.Fatal("expected rolled-forward weekly reset_at to be detected as pool reset since")
+		}
+	})
+
+	t.Run("verifyCandidateAccount respects HaltOnTosViolation=false", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "loadCodeAssist") {
+				_, _ = w.Write([]byte(`{"ineligibleTiers":[{"reasonCode":"ACCOUNT_SUSPENDED","reasonMessage":"suspended"}]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		a, _, _ := newWS4TestApp(t)
+		a.http.cloudAPI = srv.URL + "/"
+		a.http.oauthURL = srv.URL + "/oauth"
+		now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+		accs := NewAccounts()
+		susp := seedFamilyQuotaAccount("susp@example.invalid", "g1-pro-tier", "Google AI Pro", 80, 80, now.Add(-2*time.Hour))
+		susp["token_data"] = tokenBlob(t, "susp@example.invalid", true, "rt-susp", now.Add(time.Hour))
+		accs.Set("susp@example.invalid", susp)
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		cfg := defaultSettings().AutoSwap
+		cfg.HaltOnTosViolation = false
+		st := AutoSwapState{}
+		failures := 0
+		cand, ok, out := a.verifyCandidateAccount(context.Background(), cfg, accs, nil, &st, 0, "susp@example.invalid", true, false, &failures, now)
+		if ok || cand != nil || out != nil {
+			t.Fatalf("expected (nil, false, nil) when HaltOnTosViolation=false, got ok=%v out=%+v", ok, out)
+		}
+		if st.CircuitOpen || a.loadAutoSwapState().CircuitOpen {
+			t.Fatal("HaltOnTosViolation=false must not trip circuit breaker")
+		}
+	})
+
+	t.Run("prepareSameAccountCrossPoolSummaryWithProfile scopes backup peek to profile", func(t *testing.T) {
+		a, _, _ := newWS4TestApp(t)
+		a.quota = nil
+		now := time.Now().UTC()
+		accs := NewAccounts()
+		active := seedFamilyQuotaAccount("active@example.invalid", "g1-ultra-tier", "Google AI Ultra", 0, 90, now)
+		seedModelCatalog(active, []string{"gemini-4-neon", "claude-opus-5-5"}, nil, now)
+		inProf := seedFamilyQuotaAccount("inprof@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 80, now)
+		seedModelCatalog(inProf, []string{"gemini-4-neon", "claude-opus-5-5"}, nil, now)
+		outProf := seedFamilyQuotaAccount("outprof@example.invalid", "g1-ultra-tier", "Google AI Ultra", 95, 95, now)
+		seedModelCatalog(outProf, []string{"gemini-4-neon", "claude-opus-5-5"}, nil, now)
+		accs.Set("active@example.invalid", active)
+		accs.Set("inprof@example.invalid", inProf)
+		accs.Set("outprof@example.invalid", outProf)
+		if err := a.store.Save(accs); err != nil {
+			t.Fatal(err)
+		}
+		settings := defaultSettings()
+		settings.Quota.CandidateStaleSeconds = 3600
+		settings.Profiles = map[string]Profile{
+			"work": {Account: "active@example.invalid", ReserveAccounts: []string{"inprof@example.invalid"}},
+			"solo": {Account: "active@example.invalid"},
+		}
+		need := autoSwapNeed{Family: "gemini", ActiveModelFamily: "gemini", Model: "Gemini 4 Neon"}
+		sum, ok := a.prepareSameAccountCrossPoolSummaryWithProfile(context.Background(), accs, settings, "active@example.invalid", "work", need, nil, now)
+		if !ok || !sum.BackupReady || !strings.Contains(sum.BackupHint, "inprof@example.invalid") {
+			t.Fatalf("expected backup scoped to work profile (inprof@), got ok=%v ready=%v hint=%q", ok, sum.BackupReady, sum.BackupHint)
+		}
+		sumSolo, okSolo := a.prepareSameAccountCrossPoolSummaryWithProfile(context.Background(), accs, settings, "active@example.invalid", "solo", need, nil, now)
+		if !okSolo || sumSolo.BackupReady {
+			t.Fatalf("expected BackupReady=false for solo profile, got ok=%v ready=%v hint=%q", okSolo, sumSolo.BackupReady, sumSolo.BackupHint)
+		}
+		_ = slices.Contains([]string{sum.BackupHint}, "")
+	})
 }

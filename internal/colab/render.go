@@ -290,6 +290,8 @@ func isWideRune(r rune) bool {
 		return true
 	case r >= 0xffe0 && r <= 0xffe6:
 		return true
+	case r >= 0x1f300 && r <= 0x1faff:
+		return true
 	case r >= 0x20000 && r <= 0x3fffd:
 		return true
 	default:
@@ -1239,7 +1241,7 @@ func renderSlotHeaderLine(s SlotInfo, layout fleetLayout, width int, pal oledPal
 	}
 	maxLeft := width - displayWidth(right) - 2
 	if maxLeft >= 2+layout.col1W+2+8 {
-		return truncateWidth(left, maxLeft) + "  " + right
+		return padRight(left, maxLeft) + "  " + right
 	}
 	return truncateWidth(left+"  "+right, width)
 }

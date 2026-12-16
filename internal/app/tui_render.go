@@ -384,7 +384,7 @@ func (a *Application) tuiFrameLines(state *tuiState, width, height int) ([]strin
 				a.tuiDialogHits(state, g, len(content))
 			}
 		case tuiPalette:
-			content := a.tuiPaletteLines(state, g.innerWidth)
+			content := a.tuiPaletteContent(state, g.innerWidth, maxInt(8, g.frameHeight-4))
 			lines = a.tuiOverlayOpening(lines, content, g.innerWidth, g.frameHeight, open)
 			overlayDrawn = true
 			if open >= 1 {

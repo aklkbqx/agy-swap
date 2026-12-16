@@ -121,18 +121,22 @@ func startPTYChildWithRelay(cmd *exec.Cmd, stdin *os.File, out io.Writer, relay 
 		if relay != nil {
 			relay.clearTarget(input)
 		}
-		if ownedRelay != nil {
-			ownedRelay.close()
-		}
 		signal.Stop(winch)
 		close(winchStop)
 		<-winchDone
-		_ = term.Restore(fd, oldState)
 		select {
 		case <-copyDone:
 		case <-time.After(ptyOutputDrainWait):
 		}
 		_ = ptmx.Close()
+		select {
+		case <-copyDone:
+		case <-time.After(50 * time.Millisecond):
+		}
+		if ownedRelay != nil {
+			ownedRelay.close()
+		}
+		_ = term.Restore(fd, oldState)
 	}
 	return b, &managedChildHandle{pgidMode: true}, nil
 }
@@ -271,12 +275,12 @@ func (r *stdinRelay) run() {
 		}
 		r.targetMu.Lock()
 		cur := r.target.Load()
+		r.targetMu.Unlock()
 		if cur != nil {
 			if cur.forwardUser(buf[:read]) != nil {
 				r.target.CompareAndSwap(cur, nil)
 			}
 		}
-		r.targetMu.Unlock()
 	}
 }
 

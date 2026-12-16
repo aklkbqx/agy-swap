@@ -37,6 +37,8 @@ type extendedOptions struct {
 	AutoSwap        bool
 	Live            bool
 	Colab           bool
+	Legacy          bool
+	Plain           bool
 	IntervalSet     bool
 	NoColor         bool
 	Verbose         bool
@@ -54,12 +56,12 @@ type extendedOptions struct {
 	Clear           bool
 }
 
-func isExtendedCommand(argv []string) bool {
+func extendedCommandName(argv []string) string {
 	argv = expandFlagEquals(argv)
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" {
-			return false
+			return ""
 		}
 		if strings.HasPrefix(arg, "-") {
 			if extendedOptionTakesValue(arg) {
@@ -67,20 +69,31 @@ func isExtendedCommand(argv []string) bool {
 			}
 			continue
 		}
-		switch arg {
-		case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "colab", "donate", "sponsor":
-			return true
-		default:
-			return false
-		}
+		return arg
 	}
-	return false
+	return ""
+}
+
+func extendedCommandExcludesInterrupt(argv []string) bool {
+	return extendedCommandName(argv) == "run"
+}
+
+func isExtendedCommand(argv []string) bool {
+	switch extendedCommandName(argv) {
+	case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "colab", "donate", "sponsor":
+		return true
+	default:
+		return false
+	}
 }
 
 func isRunOwnFlag(arg string) bool {
-	switch arg {
-	case "-h", "--help", "--json", "--force", "--account", "--target", "--profile", "--family", "--auto-swap", "--handoff", "--":
+	name, _, hasEq := strings.Cut(arg, "=")
+	switch name {
+	case "-h", "--help", "--json", "--force", "--auto-swap":
 		return true
+	case "--account", "--target", "--profile", "--family", "--handoff", "--":
+		return !hasEq
 	default:
 		return false
 	}
@@ -104,14 +117,24 @@ func applyExtendedBoolFlag(arg string, opts *extendedOptions) bool {
 		"--clear":            &opts.Clear,
 		"--live":             &opts.Live,
 		"--colab":            &opts.Colab,
+		"--legacy":           &opts.Legacy,
+		"--plain":            &opts.Plain,
 		"--no-color":         &opts.NoColor,
 		"-v":                 &opts.Verbose,
 		"--verbose":          &opts.Verbose,
 		"--events-only":      &opts.EventsOnly,
 	}
-	if ptr, ok := targets[arg]; ok {
-		*ptr = true
-		return true
+	name, rawVal, hasEq := strings.Cut(arg, "=")
+	if ptr, ok := targets[name]; ok {
+		if !hasEq {
+			*ptr = true
+			return true
+		}
+		if b, parsed := parseCLIInlineBool(rawVal); parsed {
+			*ptr = b
+			return true
+		}
+		return false
 	}
 	return false
 }

@@ -184,6 +184,7 @@ func (m *Model) renderListViewport(items []indexedItem, width, height, leftCol, 
 	} else if curPos >= scroll+height {
 		scroll = curPos - height + 1
 	}
+	m.scrolls[m.activeTab] = scroll
 
 	showScroll := len(items) > height && width >= 28
 	rowW := width
@@ -472,7 +473,10 @@ func (m *Model) overlayHelpModal(base []string, cols int, st hud.ThemeStyles) []
 		"  " + formatKeycap("s / ^S", "Save config", true, st) + "   " + formatKeycap("r", "Reset", false, st) + "   " + formatKeycap("u", "Undo", false, st) + "   " + formatKeycap("q", "Quit", false, st),
 	}
 
-	boxW := minInt(74, maxInt(36, cols-6))
+	boxW := minInt(74, maxInt(18, cols-4))
+	if boxW > cols {
+		boxW = cols
+	}
 	boxH := len(rows) + 4
 	if boxH > len(base) {
 		boxH = len(base)
@@ -491,7 +495,10 @@ func (m *Model) overlayQuitModal(base []string, cols int, st hud.ThemeStyles) []
 		"",
 		formatKeycap("s", "Save & Quit", true, st) + "   " + formatKeycap("q", "Discard & Quit", false, st) + "   " + formatKeycap("Esc", "Stay", false, st),
 	}
-	boxW := minInt(66, maxInt(36, cols-6))
+	boxW := minInt(66, maxInt(18, cols-4))
+	if boxW > cols {
+		boxW = cols
+	}
 	dialog := renderCard("UNSAVED CHANGES", st.AmberBold+"CONFIRM"+st.Reset, body, boxW, len(body)+2, true, st)
 	return overlayCenteredDialog(base, dialog, cols, st)
 }

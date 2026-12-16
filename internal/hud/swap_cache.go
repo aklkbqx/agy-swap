@@ -2,6 +2,7 @@ package hud
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -93,8 +94,8 @@ func loadCompiledSwapIndex(stateDir, swapDir string) (*compiledSwapIndex, bool) 
 		}
 	}
 
-	idx := buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath, cfgSig, accSig, qcSig)
-	if cachePath != "" {
+	idx, cacheable := buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath, cfgSig, accSig, qcSig)
+	if cachePath != "" && cacheable {
 		_ = writeBytesAtomic(stateDir, cachePath, encodeCompiledSwapIndex(idx), false)
 	}
 	return idx, true
@@ -112,11 +113,14 @@ func readCachedSwapIndex(cachePath, swapDir string, cfgSig, accSig, qcSig fileSt
 	return idx, true
 }
 
-func buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath string, cfgSig, accSig, qcSig fileStatSig) *compiledSwapIndex {
+func buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath string, cfgSig, accSig, qcSig fileStatSig) (*compiledSwapIndex, bool) {
+	cacheable := true
 	var cfg agySwapConfig
 	if cfgSig.Exists {
-		if rawCfg, err := os.ReadFile(cfgPath); err == nil {
-			_ = json.Unmarshal(rawCfg, &cfg)
+		if rawCfg, err := os.ReadFile(cfgPath); err != nil {
+			cacheable = false
+		} else if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+			cacheable = false
 		}
 	}
 	minPct := cfg.Policy.MinRemainingPct
@@ -126,15 +130,19 @@ func buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath string, cf
 
 	var accounts map[string]agySwapAccount
 	if accSig.Exists {
-		if rawAcc, err := os.ReadFile(accPath); err == nil {
-			_ = json.Unmarshal(rawAcc, &accounts)
+		if rawAcc, err := os.ReadFile(accPath); err != nil {
+			cacheable = false
+		} else if err := json.Unmarshal(rawAcc, &accounts); err != nil {
+			cacheable = false
 		}
 	}
 
 	var quotaCache agySwapQuotaCache
 	if qcSig.Exists {
-		if rawQC, err := os.ReadFile(quotaCachePath); err == nil {
-			_ = json.Unmarshal(rawQC, &quotaCache)
+		if rawQC, err := os.ReadFile(quotaCachePath); err != nil {
+			cacheable = false
+		} else if err := json.Unmarshal(rawQC, &quotaCache); err != nil {
+			cacheable = false
 		}
 	}
 	qcByEmail := make(map[string]agySwapQuotaCacheEntry, len(quotaCache.Accounts))
@@ -156,7 +164,7 @@ func buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath string, cf
 		Accounts:        make([]compiledSwapAccount, 0, len(accounts)),
 	}
 	if len(accounts) == 0 {
-		return idx
+		return idx, cacheable
 	}
 
 	accKeys := make([]string, 0, len(accounts))
@@ -180,7 +188,7 @@ func buildCompiledSwapIndex(swapDir, cfgPath, accPath, quotaCachePath string, cf
 		}
 		idx.Accounts = append(idx.Accounts, ca)
 	}
-	return idx
+	return idx, cacheable
 }
 
 func resolvedActiveTierFromIndex(idx *compiledSwapIndex, email string) string {
@@ -489,10 +497,21 @@ func evalCompiledBucket(b compiledBucket, hasObs bool, obsNano, nowNano int64) (
 			}
 			resetSec = 0
 		} else {
-			resetSec = (b.ResetUnixNano - nowNano) / int64(time.Second)
+			resetSec = ceilSecondsRemaining(b.ResetUnixNano - nowNano)
 		}
 	}
 	return clamp(frac*100.0, 0, 100), resetSec, hasReset
+}
+
+func ceilSecondsRemaining(diffNano int64) int64 {
+	if diffNano <= 0 {
+		return 0
+	}
+	const sec = int64(time.Second)
+	if diffNano > math.MaxInt64-(sec-1) {
+		return diffNano / sec
+	}
+	return (diffNano + sec - 1) / sec
 }
 
 func evalCompiledBucketsMap(acc *compiledSwapAccount, nowNano int64) map[string]QuotaBucket {
@@ -514,7 +533,7 @@ func evalCompiledBucketsMap(acc *compiledSwapAccount, nowNano int64) map[string]
 				zero := int64(0)
 				resetInPtr = &zero
 			} else {
-				sec := (b.ResetUnixNano - nowNano) / int64(time.Second)
+				sec := ceilSecondsRemaining(b.ResetUnixNano - nowNano)
 				resetInPtr = &sec
 			}
 		}

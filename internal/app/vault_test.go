@@ -332,3 +332,22 @@ func TestMigrateVaultAccountsKeepsNonceWhenSetOrSaveFails(t *testing.T) {
 		}
 	})
 }
+
+func TestSaveAccountSecretFailsClosedWhenVaultWriteFails(t *testing.T) {
+	ctx := context.Background()
+	acc := Account{
+		"email":      "user@example.com",
+		"secret_ref": "account:user@example.com",
+	}
+	v := failSetVault{newMemoryVault()}
+	oldRef, ok := saveAccountSecretWithVault(ctx, v, acc, `{"access_token":"at-new","refresh_token":"1//rt"}`)
+	if ok || oldRef != "" {
+		t.Fatalf("expected saveAccountSecretWithVault failure, got ok=%v oldRef=%q", ok, oldRef)
+	}
+	if got := getString(acc, "token_data"); got != "" {
+		t.Fatalf("plaintext token_data leaked on vault failure: %q", got)
+	}
+	if got := getString(acc, "secret_ref"); got != "account:user@example.com" {
+		t.Fatalf("existing secret_ref was clobbered: %q", got)
+	}
+}

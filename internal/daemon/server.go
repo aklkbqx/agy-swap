@@ -1,11 +1,13 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -51,12 +53,16 @@ type Server struct {
 	supervisor *Supervisor
 	hub        *WSHub
 
-	mu           sync.RWMutex
-	listener     net.Listener
-	httpSrv      *http.Server
-	lastSnap     *Snapshot
-	snapFlightMu sync.Mutex
-	snapFlight   *snapshotCall
+	mu              sync.RWMutex
+	listener        net.Listener
+	httpSrv         *http.Server
+	instanceLock    store.FileLock
+	lifecycleCtx    context.Context
+	lifecycleCancel context.CancelFunc
+	pollWG          sync.WaitGroup
+	lastSnap        *Snapshot
+	snapFlightMu    sync.Mutex
+	snapFlight      *snapshotCall
 }
 
 type snapshotCall struct {
@@ -189,14 +195,33 @@ func (s *Server) Addr() string {
 // Start binds the loopback TCP listener, writes atomic 0600 discovery + token
 // files, and starts serving HTTP+WS plus the periodic supervisor loop.
 func (s *Server) Start(ctx context.Context) (DiscoveryInfo, error) {
+	var instLock store.FileLock
+	if strings.TrimSpace(s.cfg.ConfigDir) != "" {
+		lockPath := filepath.Join(s.cfg.ConfigDir, "swapd.lock")
+		lck, lerr := store.TryAcquireFileLock(lockPath)
+		if lerr != nil {
+			if errors.Is(lerr, store.ErrLockBusy) {
+				return DiscoveryInfo{}, errors.New("another agy-swap serve instance is already running")
+			}
+			return DiscoveryInfo{}, fmt.Errorf("acquire daemon lock: %w", lerr)
+		}
+		instLock = lck
+	}
+
 	addr := net.JoinHostPort(s.cfg.Host, fmt.Sprintf("%d", s.cfg.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
+		if instLock != nil {
+			_ = instLock.Close()
+		}
 		return DiscoveryInfo{}, fmt.Errorf("listen %s: %w", addr, err)
 	}
 	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = ln.Close()
+		if instLock != nil {
+			_ = instLock.Close()
+		}
 		return DiscoveryInfo{}, errors.New("unexpected non-TCP listener")
 	}
 
@@ -210,24 +235,36 @@ func (s *Server) Start(ctx context.Context) (DiscoveryInfo, error) {
 	}
 	if err := s.writeDiscoveryFiles(info); err != nil {
 		_ = ln.Close()
+		if instLock != nil {
+			_ = instLock.Close()
+		}
 		return DiscoveryInfo{}, err
 	}
 
 	mux := s.routes()
 	srv := &http.Server{
 		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
+	lifecycleCtx, lifecycleCancel := context.WithCancel(ctx)
 	s.mu.Lock()
 	s.listener = ln
 	s.httpSrv = srv
+	s.instanceLock = instLock
+	s.lifecycleCtx = lifecycleCtx
+	s.lifecycleCancel = lifecycleCancel
 	s.mu.Unlock()
 
 	go func() {
 		_ = srv.Serve(ln)
 	}()
-	go s.runPollLoop(ctx)
+	s.pollWG.Add(1)
+	go func() {
+		defer s.pollWG.Done()
+		s.runPollLoop(lifecycleCtx)
+	}()
 
 	return info, nil
 }
@@ -239,13 +276,35 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	srv := s.httpSrv
 	s.httpSrv = nil
 	s.listener = nil
+	cancel := s.lifecycleCancel
+	s.lifecycleCancel = nil
+	instLock := s.instanceLock
+	s.instanceLock = nil
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 
 	var err error
 	if srv != nil {
 		err = srv.Shutdown(ctx)
 	}
+
+	pollDone := make(chan struct{})
+	go func() {
+		s.pollWG.Wait()
+		close(pollDone)
+	}()
+	select {
+	case <-pollDone:
+	case <-ctx.Done():
+	}
+
 	s.cleanupDiscoveryFiles()
+	if instLock != nil {
+		_ = instLock.Close()
+	}
 	return err
 }
 
@@ -268,6 +327,12 @@ func (s *Server) writeDiscoveryFiles(info DiscoveryInfo) error {
 
 func (s *Server) cleanupDiscoveryFiles() {
 	if s.discPath != "" {
+		if raw, err := os.ReadFile(s.discPath); err == nil {
+			var info DiscoveryInfo
+			if json.Unmarshal(raw, &info) == nil && info.PID > 0 && info.PID != os.Getpid() {
+				return
+			}
+		}
 		_ = os.Remove(s.discPath) // best-effort shutdown cleanup; file may already be removed
 	}
 	if s.tokenPath != "" {
@@ -331,9 +396,18 @@ func (s *Server) collectSnapshotWithTerms(ctx context.Context) (Snapshot, []HCTe
 		close(call.done)
 	}()
 
-	// Use context.WithoutCancel so a single cancelled caller does not abort a
-	// shared flight for other waiters, while still respecting caller cancel above.
-	flightCtx := context.WithoutCancel(ctx)
+	// Derive from server lifecycle with a bounded timeout instead of stripping
+	// deadline/cancellation via WithoutCancel, so a cancelled HTTP client does
+	// not abort shared collection for other waiters, while stuck subprocesses
+	// still time out and Shutdown aborts in-flight collection promptly.
+	s.mu.RLock()
+	baseCtx := s.lifecycleCtx
+	s.mu.RUnlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	flightCtx, cancel := context.WithTimeout(baseCtx, 25*time.Second)
+	defer cancel()
 	provs, warnings := s.cfg.Registry.CollectAll(flightCtx)
 	globalAgyAuto := false
 	for _, p := range provs {
@@ -623,7 +697,7 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
 		return
 	}
-	if err := s.gov.CheckSwapAllowed(req.TargetProvider, false); err != nil {
+	if err := s.gov.CheckSwapAllowed(req.TargetProvider, req.Force); err != nil {
 		writeEnvelope(w, http.StatusConflict, APIEnvelope{OK: false, Error: err.Error()})
 		return
 	}
@@ -762,6 +836,12 @@ func writeEnvelope(w http.ResponseWriter, status int, env APIEnvelope) {
 	_ = enc.Encode(env)
 }
 
+func escapeXMLText(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 // GenerateLaunchAgentPlist emits a ready-to-install macOS LaunchAgent plist XML
 // for `agy-swap serve` (prints to stdout only — never loads via launchctl).
 func GenerateLaunchAgentPlist(binaryPath, homeDir string, port int) string {
@@ -772,6 +852,9 @@ func GenerateLaunchAgentPlist(binaryPath, homeDir string, port int) string {
 		port = DefaultPort
 	}
 	logDir := filepath.Join(homeDir, ".gemini", "agy-swap", "logs")
+	escBin := escapeXMLText(binaryPath)
+	escHome := escapeXMLText(homeDir)
+	escLogDir := escapeXMLText(logDir)
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -802,5 +885,5 @@ func GenerateLaunchAgentPlist(binaryPath, homeDir string, port int) string {
   <string>%s/swapd.err.log</string>
 </dict>
 </plist>
-`, binaryPath, port, homeDir, logDir, logDir)
+`, escBin, port, escHome, escLogDir, escLogDir)
 }

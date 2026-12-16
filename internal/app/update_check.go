@@ -143,7 +143,7 @@ func (a *Application) fetchRemoteVersion(ctx context.Context) (string, bool) {
 	req.Header.Set("User-Agent", updateCheckUserAgent(a.Version, a.BuildID))
 	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: updateCheckTimeout}
+	client := &http.Client{Timeout: updateCheckTimeout, CheckRedirect: enforceHTTPSReleaseRedirects}
 	if a.http != nil && a.http.client != nil {
 		client.Transport = a.http.client.Transport
 	}

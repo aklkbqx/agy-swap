@@ -951,3 +951,83 @@ func TestKeyboard100PercentNavigationAcrossAllSixViewsAndModals(t *testing.T) {
 	}
 	ctrl.handleKeyEvent("esc", "esc", noopArm)
 }
+
+func TestHorizonTabularHeaderMatchesScrolledRowWidth(t *testing.T) {
+	accounts := NewAccounts()
+	for i := 0; i < 12; i++ {
+		email := string(rune('a'+i)) + "@studio.dev"
+		acc := namedPoolAccount("Acct "+string(rune('A'+i)),
+			poolGroup("gemini", "Gemini models", poolBucket("weekly", 0.9, 48*time.Hour)),
+			poolGroup("third_party", "Claude and GPT models", poolBucket("5h", 0.8, 3*time.Hour)))
+		acc["email"] = email
+		accounts.Set(email, acc)
+	}
+	a := &Application{
+		Version:     "3.0.0",
+		p:           makePalette(false),
+		color:       false,
+		renderClock: func() time.Time { return poolNow },
+	}
+	if aAcc, ok := accounts.Get("a@studio.dev"); ok {
+		aAcc["eligibility"] = map[string]any{
+			"state":  "verify_required",
+			"reason": "verification",
+			"url":    "https://accounts.google.com/verify",
+		}
+		accounts.Set("a@studio.dev", aAcc)
+	}
+	state := newTUIState(accounts, "")
+	state.active = "a@studio.dev"
+	state.selectedEmail = "a@studio.dev"
+	state.doctorChecks = []doctorCheck{{Name: "auth", Status: "warning", Message: "Needs check"}}
+
+	rows, hits, rowW := a.tuiHorizonTabularRowsHitsWidth(state, 90, 4, true)
+	if len(rows) != 4 || len(hits) != 4 || rowW != 88 {
+		t.Fatalf("scrolled ledger rows=%d hits=%d rowW=%d, want 4/4/88", len(rows), len(hits), rowW)
+	}
+	hdr := stripEscapes(a.tuiHorizonLedgerColumnHeaders("en", rowW, tuiLedgerLongestEmail(state), tuiLedgerHasWideTier(state)))
+	if visibleWidth(hdr) > rowW {
+		t.Fatalf("ledger header width = %d > rowW=%d: %q", visibleWidth(hdr), rowW, hdr)
+	}
+
+	// Form truncation with long value/help fits inside narrow rowW.
+	state.form = &tuiFormState{
+		Title: "Long Form",
+		Fields: []tuiFormField{{
+			Key:   "very_long_field_key",
+			Label: "Very Long Field Label",
+			Value: strings.Repeat("x", 90),
+			Help:  strings.Repeat("h", 90),
+		}},
+	}
+	formLines, _ := a.tuiFormContent(state, 46, 12)
+	maxFormW := maxInt(16, minInt(64, maxInt(18, 46-8))-2)
+	for i, ln := range formLines {
+		if w := visibleWidth(stripEscapes(ln)); w > maxFormW {
+			t.Fatalf("form line %d width=%d > %d: %q", i, w, maxFormW, ln)
+		}
+	}
+
+	// Palette overlay fits within maxRows cleanly.
+	palLines := a.tuiPaletteContent(state, 80, 10)
+	if len(palLines) > 10 {
+		t.Fatalf("palette len=%d > maxRows=10", len(palLines))
+	}
+
+	// Compact bay and Doctor view respect border subtraction when PanelBg == "".
+	bay := a.tuiHorizonCompactBay(state, 48, 6)
+	if len(bay) > 6 {
+		t.Fatalf("compact bay height=%d > 6", len(bay))
+	}
+	for i, ln := range bay {
+		if w := visibleWidth(stripEscapes(ln)); w > 48 {
+			t.Fatalf("compact bay line %d width=%d > 48: %q", i, w, ln)
+		}
+	}
+	docLines, _ := a.tuiDoctorViewContent(state, 90, 24)
+	for i, ln := range docLines {
+		if w := visibleWidth(stripEscapes(ln)); w > 90 {
+			t.Fatalf("doctor line %d width=%d > 90: %q", i, w, ln)
+		}
+	}
+}

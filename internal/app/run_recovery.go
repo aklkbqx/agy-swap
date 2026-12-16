@@ -168,7 +168,7 @@ func (a *Application) tokenBelongsToAccount(ctx context.Context, accounts *Accou
 }
 
 func (a *Application) resolveLaunchSessionEmail(ctx context.Context, s *runNowSession, currentArgs []string, launchTime time.Time) string {
-	if !s.autoSwapActive {
+	if s == nil || (!s.autoSwapActive && !s.isAgyTarget) {
 		return ""
 	}
 	var sessionEmail string
@@ -187,16 +187,51 @@ func (a *Application) reconcileBootGateTargetDrift(s *runNowSession, currentArgs
 	if bootHintEmail == "" || sessionEmail == "" || strings.EqualFold(bootHintEmail, sessionEmail) {
 		return currentArgs, ""
 	}
-	if modelVal := extractModelFlagValue(currentArgs); modelVal != "" && a != nil && a.store != nil {
-		if accs, err := a.store.Load(false); err == nil && accs != nil {
-			if targetAcc, ok := accs.Get(sessionEmail); ok && targetAcc != nil && modelCatalogFresh(targetAcc, now) {
-				match := accountModelMatch(targetAcc, modelVal)
-				if match == modelMatchDisabled || match == modelMatchAbsent {
-					currentArgs = stripModelFlag(currentArgs)
-					if s != nil {
-						s.activeModelOverride = ""
-					}
+	var accs *Accounts
+	if a != nil && a.store != nil {
+		if loaded, err := a.store.Load(false); err == nil {
+			accs = loaded
+		}
+	}
+	if modelVal := extractModelFlagValue(currentArgs); modelVal != "" && accs != nil {
+		if targetAcc, ok := accs.Get(sessionEmail); ok && targetAcc != nil && modelCatalogFresh(targetAcc, now) {
+			match := accountModelMatch(targetAcc, modelVal)
+			if match == modelMatchDisabled || match == modelMatchAbsent {
+				currentArgs = stripModelFlag(currentArgs)
+				if s != nil {
+					s.activeModelOverride = ""
 				}
+			}
+		}
+	}
+	if convID := extractConversationArg(currentArgs); convID != "" {
+		owner := ""
+		if a != nil {
+			owner = a.conversationOwner(convID)
+		}
+		if owner == "" {
+			owner = bootHintEmail
+		}
+		if !strings.EqualFold(owner, sessionEmail) {
+			handoffMode := ""
+			allowCross := false
+			if s != nil {
+				handoffMode = firstString(s.handoffMode, s.settings.AutoSwap.HandoffMode)
+				allowCross = s.settings.AutoSwap.AllowCrossAccountResume
+			}
+			var resolved string
+			if a != nil {
+				resolved = a.resolveSessionRelaunchHandoffMode(accs, handoffMode, owner, sessionEmail, convID, allowCross)
+			} else {
+				resolved = resolveRelaunchHandoffModeForSession(relaunchHandoffPolicy{
+					Mode:              handoffMode,
+					OwnerEmail:        owner,
+					TargetEmail:       sessionEmail,
+					AllowCrossAccount: allowCross,
+				})
+			}
+			if resolved != "resume" {
+				currentArgs = stripConversationFlags(currentArgs)
 			}
 		}
 	}
@@ -375,6 +410,9 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 				if norm, normErr := normalizeSettings(freshSettings); normErr == nil {
 					s.settings = norm
 					a.applyQuotaSettings(norm)
+					if s.compactor != nil {
+						s.compactor.UpdateConfig(norm.AutoSwap)
+					}
 				}
 			}
 		}
@@ -491,8 +529,10 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			},
 		})
 		ensureCookedTerminal(a.In, a.Err)
+		resetChildTerminalModes(a.Err)
 		if a.Out != nil && a.Out != a.Err {
 			ensureCookedTerminal(nil, a.Out)
+			resetChildTerminalModes(a.Out)
 		}
 		if bootLease != nil {
 			bootLease.Release()
@@ -570,7 +610,7 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 // file agy-swap made and should remove if agy never wrote to it.
 func (a *Application) prepareSessionLog(s *runNowSession, args []string, attempt int, launchTime time.Time) (childArgs []string, logPath string, created bool) {
 	childArgs = append([]string(nil), args...)
-	if !s.autoSwapActive || !s.isAgyTarget {
+	if !s.isAgyTarget {
 		return childArgs, "", false
 	}
 	if explicit, has := hasLogFileFlag(childArgs); has && explicit != "" {
@@ -750,7 +790,7 @@ func (a *Application) recoverRunNowWithContext(ctx context.Context, s *runNowSes
 
 	var briefCh <-chan handoffBriefMsg
 	if !skipHandoff {
-		briefCh = a.startRecoveryHandoffBrief(s, accounts, step, convID, sessionEmail, seedCheckpoint)
+		briefCh = a.startRecoveryHandoffBrief(ctx, s, accounts, step, convID, sessionEmail, seedCheckpoint)
 	}
 	if step == recoveryRetry {
 		// Upstream errors usually clear within seconds; give them that
@@ -1034,7 +1074,7 @@ func (a *Application) shouldCheckSameAccountSwitchBeforeSwap(ctx context.Context
 	return true
 }
 
-func (a *Application) startRecoveryHandoffBrief(s *runNowSession, accounts *Accounts, step recoveryStep, convID, sessionEmail, seedCheckpoint string) <-chan handoffBriefMsg {
+func (a *Application) startRecoveryHandoffBrief(ctx context.Context, s *runNowSession, accounts *Accounts, step recoveryStep, convID, sessionEmail, seedCheckpoint string) <-chan handoffBriefMsg {
 	existingOwner := a.conversationOwner(convID)
 	sameAccountResume := (step == recoveryRetry || step == recoveryRefresh) &&
 		strings.TrimSpace(convID) != "" &&
@@ -1045,7 +1085,7 @@ func (a *Application) startRecoveryHandoffBrief(s *runNowSession, accounts *Acco
 	}
 	redactionSet := a.buildHandoffRedactionSet(accounts, convID, sessionEmail)
 	speculativePaid := a.hasConfirmedPaidBackup(accounts, sessionEmail)
-	return a.startHandoffBriefWithSet(s, convID, seedCheckpoint, redactionSet, speculativePaid)
+	return a.startHandoffBriefWithSet(ctx, s, convID, seedCheckpoint, redactionSet, speculativePaid)
 }
 
 func (a *Application) buildHandoffRedactionSet(accounts *Accounts, convID string, extraEmails ...string) HandoffRedactionSet {
@@ -1120,7 +1160,7 @@ func (a *Application) applyRecovery429Cooldown(s *runNowSession, child runChildO
 	fallback := time.Duration(s.settings.AutoSwap.AccountCooldownAfter429Seconds) * time.Second
 	resetIn := child.ResetIn
 	coolFamily := firstString(child.Family, activeModelFamilyForChild(child, s.opts.RunArgs, s.activeModelOverride))
-	_ = a.cool429AccountWithReset(sessionEmail, coolFamily, firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel), fallback, resetIn)
+	_ = a.cool429AccountWithResetAt(sessionEmail, coolFamily, firstNonEmpty(child.Label, child.Model, child.ActiveModelLabel), fallback, resetIn, child.ExitedAt)
 }
 
 func (a *Application) lookupRecoveryTargetAccount(accounts *Accounts, targetEmail string) Account {
@@ -1228,6 +1268,7 @@ func (a *Application) finishRecoveryRelaunch(ctx context.Context, s *runNowSessi
 	if crossAccount && s.compactor != nil {
 		// Defense-in-depth: never run /compact on Account B when resuming Account A's trajectory.
 		s.compactor.markAttempted(spec.targetEmail)
+		s.compactor.markAttemptedForNextAttempt(spec.targetEmail)
 	}
 	targetConfirmedPaid := isConfirmedPaidAccount(spec.targetAccount)
 	if !targetConfirmedPaid && spec.targetAccount == nil {
@@ -1396,8 +1437,12 @@ func hasPaidOnlySlashModes(st handoffModeState) bool {
 // startHandoffBriefWithSet builds the 2-Tier clean-summary handoff in the
 // background while the swap runs (including under opt-in cross-account resume
 // so the 1-shot clean fallback ladder has 0ms latency).
-func (a *Application) startHandoffBriefWithSet(s *runNowSession, convID, seedCheckpoint string, baseSet HandoffRedactionSet, speculativePaid bool) <-chan handoffBriefMsg {
+func (a *Application) startHandoffBriefWithSet(ctx context.Context, s *runNowSession, convID, seedCheckpoint string, baseSet HandoffRedactionSet, speculativePaid bool) <-chan handoffBriefMsg {
 	ch := make(chan handoffBriefMsg, 1)
+	if ctx != nil && ctx.Err() != nil {
+		ch <- handoffBriefMsg{err: ctx.Err(), convID: convID, speculativePaid: speculativePaid}
+		return ch
+	}
 	budget := s.settings.AutoSwap.HandoffMaxBytes
 	if budget <= 0 {
 		budget = defaultHandoffMaxBytes
@@ -1413,6 +1458,10 @@ func (a *Application) startHandoffBriefWithSet(s *runNowSession, convID, seedChe
 	modeSnapshot := s.modeState.clone()
 	chainSnapshot := cloneHandoffChainSnapshot(s.chain)
 	go func(home, cwd string) {
+		if ctx != nil && ctx.Err() != nil {
+			ch <- handoffBriefMsg{err: ctx.Err(), convID: convID, speculativePaid: speculativePaid}
+			return
+		}
 		redactionSet := baseSet.Merge(HandoffRedactionSet{})
 		var orch SessionOrchestrationResult
 		if strings.TrimSpace(convID) != "" {
@@ -1447,6 +1496,10 @@ func (a *Application) startHandoffBriefWithSet(s *runNowSession, convID, seedChe
 			ExtraStagedFiles:    orch.StagedPatches,
 			TargetConfirmedPaid: speculativePaid,
 			UnfinishedWorkers:   len(orch.Hints.UnfinishedWorkers),
+		}
+		if ctx != nil && ctx.Err() != nil {
+			ch <- handoffBriefMsg{err: ctx.Err(), convID: convID, speculativePaid: speculativePaid}
+			return
 		}
 		res, err := buildCleanHandoffBriefWithChain(home, convID, cwd, opts, extra)
 		ch <- handoffBriefMsg{
@@ -2325,6 +2378,9 @@ func (a *Application) probePostResetWake(
 				return next, true, false
 			}
 		}
+		if retry >= maxRetries {
+			break
+		}
 		delay, ok := clockSkewRetryDelay(retry)
 		if !ok {
 			break
@@ -2369,25 +2425,28 @@ func (a *Application) activeSessionMovedOffForProfile(ctx context.Context, setti
 	if err != nil || accs == nil {
 		return false
 	}
-	nowEmail := a.activeEmail(ctx, accs, a.credentials.Current(ctx))
+	diskToken := a.credentials.Current(ctx)
+	nowEmail := a.activeEmail(ctx, accs, diskToken)
 	if nowEmail == "" || strings.EqualFold(nowEmail, sessionEmail) {
 		return false
 	}
 	if _, saved := accs.Get(nowEmail); !saved {
 		return false
 	}
+	now := autoSwapNow()
 	state := a.loadAutoSwapState()
-	if storedActive := a.credentials.StoredActiveEmail(); storedActive != "" && !strings.EqualFold(nowEmail, storedActive) && !isManualSwitchActiveOnDisk(state, nowEmail) {
+	storedActive := a.credentials.StoredActiveEmail()
+	if isDiskTokenHijackedForSessionAt(accs, state, diskToken, nowEmail, storedActive, now) {
 		return false
 	}
 	if norm, normErr := normalizeSettings(settings); normErr == nil {
 		settings = norm
 	}
-	floor := adoptFloorSwitchIn
-	if isManualSwitchActiveOnDisk(state, nowEmail) {
+	floor := adoptFloorLowWater
+	if isManualSwitchActiveOnDiskAt(state, nowEmail, now) {
 		floor = adoptFloorPositive
 	}
-	return a.isAdoptableAccountForSessionWithFloor(ctx, settings, accs, nowEmail, sessionEmail, profileName, need, false, floor, autoSwapNow())
+	return a.isAdoptableAccountForSessionWithOptions(ctx, settings, accs, &state, nowEmail, sessionEmail, profileName, need, false, floor, true, now)
 }
 
 // targetQuotaSummary is the tier and remaining quota shown for the account a

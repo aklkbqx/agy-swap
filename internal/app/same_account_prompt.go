@@ -334,7 +334,7 @@ func (a *Application) resolveSameAccountModelSwitchInteractive(
 	if a == nil || s == nil || !sameAccountPolicyAllowsCrossPool(s.settings.AutoSwap, s.interactiveTTY, need.LockedFamily) {
 		return sameAccountModelChoice{}, false, false
 	}
-	summary, ok := a.prepareSameAccountCrossPoolSummary(ctx, nil, s.settings, sessionEmail, need, nil, autoSwapNow())
+	summary, ok := a.prepareSameAccountCrossPoolSummaryWithProfile(ctx, nil, s.settings, sessionEmail, s.opts.Profile, need, nil, autoSwapNow())
 	if !ok || len(summary.Options) == 0 {
 		return sameAccountModelChoice{}, false, false
 	}
@@ -362,7 +362,7 @@ func (a *Application) resolveSameAccountModelSwitchInteractive(
 			return ch, true, false
 		case "refresh":
 			a.refreshSameAccountModelCatalog(ctx, nil, sessionEmail, true)
-			nextSummary, stillOK := a.prepareSameAccountCrossPoolSummary(ctx, nil, s.settings, sessionEmail, need, nil, autoSwapNow())
+			nextSummary, stillOK := a.prepareSameAccountCrossPoolSummaryWithProfile(ctx, nil, s.settings, sessionEmail, s.opts.Profile, need, nil, autoSwapNow())
 			if !stillOK || len(nextSummary.Options) == 0 {
 				a.emitRuntimeNotice(s, runToneInfo, "No alternate model pool remaining on this account; checking backup accounts.", "")
 				return sameAccountModelChoice{Action: "swap_account"}, false, false

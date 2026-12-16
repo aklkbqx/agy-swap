@@ -7,15 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
 type Store struct {
-	paths       Paths
-	scanner     *LogScanner
-	cacheMu     sync.Mutex
-	hydratedObs map[string]string
+	paths   Paths
+	scanner *LogScanner
 }
 
 func NewStore(paths Paths) *Store {

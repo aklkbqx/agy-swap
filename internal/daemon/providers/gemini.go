@@ -213,6 +213,7 @@ func (g *GeminiAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 		NoRestartIDE: req.NoRestartIDE,
 		Force:        req.Force,
 		DryRun:       req.DryRun,
+		Automated:    req.Automated,
 	})
 	if err != nil {
 		return SwapResult{}, err

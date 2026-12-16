@@ -289,6 +289,10 @@ func sameAccountActiveModelAffected(acc Account, need autoSwapNeed, failingFamil
 }
 
 func (a *Application) peekBackupAccountSummaryWithReason(settings AppSettings, accounts *Accounts, sessionEmail string, need autoSwapNeed, now time.Time) (bool, string, string) {
+	return a.peekBackupAccountSummaryWithReasonForProfile(settings, accounts, sessionEmail, "", need, now)
+}
+
+func (a *Application) peekBackupAccountSummaryWithReasonForProfile(settings AppSettings, accounts *Accounts, sessionEmail, profileName string, need autoSwapNeed, now time.Time) (bool, string, string) {
 	if accounts == nil {
 		return false, "", "no backup accounts"
 	}
@@ -303,7 +307,7 @@ func (a *Application) peekBackupAccountSummaryWithReason(settings AppSettings, a
 		}
 		return false, "", reason
 	}
-	pool := a.collectAutoSwapCandidatesWithState(settings.AutoSwap, accounts, settings, &state, sessionEmail, "", "", need, now)
+	pool := a.collectAutoSwapCandidatesWithState(settings.AutoSwap, accounts, settings, &state, sessionEmail, "", profileName, need, now)
 	checkModel := need.checksModel(accounts)
 	strictModel := checkModel && settings.AutoSwap.ModelPolicy != "allow-fallback"
 	staleWindow := candidateStaleWindow(settings)
@@ -378,6 +382,19 @@ func (a *Application) prepareSameAccountCrossPoolSummary(
 	liveSnap map[string]any,
 	now time.Time,
 ) (sameAccountModelSummary, bool) {
+	return a.prepareSameAccountCrossPoolSummaryWithProfile(ctx, accounts, settings, sessionEmail, "", need, liveSnap, now)
+}
+
+func (a *Application) prepareSameAccountCrossPoolSummaryWithProfile(
+	ctx context.Context,
+	accounts *Accounts,
+	settings AppSettings,
+	sessionEmail string,
+	profileName string,
+	need autoSwapNeed,
+	liveSnap map[string]any,
+	now time.Time,
+) (sameAccountModelSummary, bool) {
 	if a == nil || strings.TrimSpace(sessionEmail) == "" || need.LockedFamily {
 		return sameAccountModelSummary{}, false
 	}
@@ -435,7 +452,7 @@ func (a *Application) prepareSameAccountCrossPoolSummary(
 
 	failingPct, failingKnown := accountFamilyRemainingPctAt(effectiveAcc, failingFamily, now)
 	failingWindow, failingResetIn := sameAccountFailingWindowMeta(effectiveAcc, failingFamily, now)
-	backupReady, backupHint, backupReason := a.peekBackupAccountSummaryWithReason(settings, accounts, sessionEmail, need, now)
+	backupReady, backupHint, backupReason := a.peekBackupAccountSummaryWithReasonForProfile(settings, accounts, sessionEmail, profileName, need, now)
 	return sameAccountModelSummary{
 		AccountEmail:   sessionEmail,
 		AccountTier:    accountTierDisplayLabel(effectiveAcc),

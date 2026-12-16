@@ -269,3 +269,34 @@ func TestDarwinHandlerInfoPlistVariants(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveStableBrewOrSymlinkExecutablePath(t *testing.T) {
+	root := t.TempDir()
+	cellarBinDir := filepath.Join(root, "Cellar", "agy-swap", "3.1.0", "bin")
+	brewBinDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(cellarBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(brewBinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	realSwap := filepath.Join(cellarBinDir, "agy-swap")
+	if err := os.WriteFile(realSwap, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stableSwap := filepath.Join(brewBinDir, "agy-swap")
+	if err := os.Symlink(realSwap, stableSwap); err != nil {
+		t.Fatal(err)
+	}
+	stableStatusline := filepath.Join(brewBinDir, "agy-statusline")
+	if err := os.Symlink("agy-swap", stableStatusline); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := resolveStableBinaryFromExe(stableStatusline); got != stableSwap {
+		t.Fatalf("resolveStableBinaryFromExe(%q) = %q, want %q", stableStatusline, got, stableSwap)
+	}
+	if got := resolveStableBinaryFromExe(realSwap); got != stableSwap {
+		t.Fatalf("resolveStableBinaryFromExe(%q) = %q, want %q", realSwap, got, stableSwap)
+	}
+}

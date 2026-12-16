@@ -414,7 +414,7 @@ func (m *Model) cycleView() {
 
 func (m *Model) listViewportHeight() int {
 	g := m.computeGeom()
-	if g.compact {
+	if g.bodyH <= 2 {
 		return maxInt(1, g.bodyH)
 	}
 	// Master card consumes top + bottom rounded borders (2 rows).

@@ -20,8 +20,14 @@ func ActiveFamily(model *ModelInfo) string {
 		return "gemini"
 	}
 	combined := strings.ToLower(model.ID + " " + model.DisplayName)
-	for _, tok := range []string{"claude", "opus", "sonnet", "haiku", "gpt", "o1", "o3", "o4", "3p"} {
+	for _, tok := range []string{"claude", "opus", "sonnet", "haiku", "gpt"} {
 		if strings.Contains(combined, tok) {
+			return "3p"
+		}
+	}
+	for _, word := range hudModelWords(combined) {
+		switch word {
+		case "o1", "o3", "o4", "3p":
 			return "3p"
 		}
 	}
@@ -298,6 +304,11 @@ func hudCatalogSupportsModel(available, disabled []string, modelID, displayName 
 				return true
 			}
 		}
+		for _, dis := range disabled {
+			if dis == idClean {
+				return false
+			}
+		}
 	}
 	combined := strings.TrimSpace(idClean + " " + nameClean)
 	words := hudModelWords(combined)
@@ -425,7 +436,7 @@ func maxCompiledCooldown(cooldowns []compiledCooldown, family string, nowNano in
 			continue
 		}
 		if limitMatchesFamily(cd.Family, family) {
-			sec := (cd.ResetUnixNano - nowNano) / int64(time.Second)
+			sec := ceilSecondsRemaining(cd.ResetUnixNano - nowNano)
 			if sec > maxSec {
 				maxSec = sec
 			}

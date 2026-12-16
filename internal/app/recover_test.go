@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type sentPaneText struct {
@@ -42,6 +43,7 @@ type fakeRecoverDriver struct {
 	statuses []statusCall
 	notifies []notifyCall
 	onSend   func(sentPaneText)
+	onNotify func() error
 }
 
 func (f *fakeRecoverDriver) ListPanes(_ context.Context) ([]sysHoldPaneInfo, error) {
@@ -85,6 +87,11 @@ func (f *fakeRecoverDriver) SetPaneStatus(_ context.Context, paneID, status, age
 func (f *fakeRecoverDriver) Notify(_ context.Context, title, body, level, group string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.onNotify != nil {
+		if err := f.onNotify(); err != nil {
+			return err
+		}
+	}
 	f.notifies = append(f.notifies, notifyCall{
 		Title: title, Body: body, Level: level, Group: group,
 	})
@@ -652,11 +659,249 @@ func TestRecoverControlCharInjectionGuardAndExitVerification(t *testing.T) {
 	if parkRecoveredSlot(context.Background(), deps, slot, cp, sum) {
 		t.Fatal("expected parkRecoveredSlot to return false when process stays alive past exitWaitTimeout")
 	}
-	if sum.Parked != 0 || len(drv.statuses) != 0 {
-		t.Fatalf("must not record parked or set done status on exit timeout: sum=%+v statuses=%+v", sum, drv.statuses)
+	if sum.Parked != 0 || len(drv.statuses) != 0 || len(drv.notifies) != 0 {
+		t.Fatalf("must not record parked, notify, or set done status on exit timeout: sum=%+v statuses=%+v notifies=%+v", sum, drv.statuses, drv.notifies)
 	}
 	after, _ := ReadPaneCheckpoint(paths, "stubborn")
 	if after.CleanExit || after.ParkedByRecover {
 		t.Fatalf("must not mark CleanExit/ParkedByRecover on exit timeout: %+v", after)
+	}
+}
+
+func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testing.T) {
+	t.Run("waiting_user returns alive without fallback text", func(t *testing.T) {
+		paths := testPaths(t)
+		now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+		if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+			PaneID:    "p-wait",
+			InSysHold: true,
+			TurnState: "waiting_user",
+			UpdatedAt: isoTime(now),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		drv := &fakeRecoverDriver{}
+		deps := recoverDeps{
+			paths:            paths,
+			driver:           drv,
+			now:              func() time.Time { return now },
+			sleep:            func(context.Context, time.Duration) error { return nil },
+			isProcessAlive:   func(int) bool { return false },
+			readinessTimeout: 50 * time.Millisecond,
+			readinessPoll:    10 * time.Millisecond,
+			fallbackAfter:    20 * time.Millisecond,
+		}
+		slot, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-wait", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()})
+		if !ok || slot == nil || len(drv.sent) != 1 {
+			t.Fatalf("expected immediate alive without fallback SendText, ok=%v sent=%+v", ok, drv.sent)
+		}
+	})
+
+	t.Run("fresh CleanExit returns false without fallback text", func(t *testing.T) {
+		paths := testPaths(t)
+		now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+		if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+			PaneID:    "p-clean",
+			InSysHold: true,
+			CleanExit: true,
+			TurnState: "idle",
+			UpdatedAt: isoTime(now.Add(time.Second)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		drv := &fakeRecoverDriver{}
+		deps := recoverDeps{
+			paths:            paths,
+			driver:           drv,
+			now:              func() time.Time { return now },
+			sleep:            func(context.Context, time.Duration) error { return nil },
+			isProcessAlive:   func(int) bool { return true },
+			readinessTimeout: 50 * time.Millisecond,
+			readinessPoll:    10 * time.Millisecond,
+			fallbackAfter:    20 * time.Millisecond,
+		}
+		if slot, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-clean", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); ok || slot != nil || len(drv.sent) != 1 {
+			t.Fatalf("CleanExit must fail launch without fallback, ok=%v sent=%+v", ok, drv.sent)
+		}
+	})
+
+	t.Run("stale pre-launch checkpoint PID never triggers fallback", func(t *testing.T) {
+		paths := testPaths(t)
+		now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+		if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+			PaneID:    "p-stale",
+			InSysHold: true,
+			PID:       99999,
+			TurnState: "idle",
+			UpdatedAt: isoTime(now.Add(-time.Hour)),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{{PaneID: "p-stale", FgName: "zsh"}}}
+		var mu sync.Mutex
+		deps := recoverDeps{
+			paths:            paths,
+			driver:           drv,
+			now:              func() time.Time { mu.Lock(); defer mu.Unlock(); return now },
+			sleep:            func(_ context.Context, d time.Duration) error { mu.Lock(); now = now.Add(d); mu.Unlock(); return nil },
+			isProcessAlive:   func(pid int) bool { return pid == 99999 },
+			readinessTimeout: 40 * time.Millisecond,
+			readinessPoll:    20 * time.Millisecond,
+			fallbackAfter:    20 * time.Millisecond,
+		}
+		if _, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-stale", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); ok || len(drv.sent) != 1 {
+			t.Fatalf("stale checkpoint PID must not inject fallback prompt, ok=%v sent=%+v", ok, drv.sent)
+		}
+	})
+}
+
+func TestRecoverWaveLoopExitsCleanlyWhenIdleParkDisabled(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	cwd := t.TempDir()
+	if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+		PaneID:         "p-idlepark-off",
+		InSysHold:      true,
+		ConversationID: "11111111-1111-1111-1111-111111111111",
+		CWD:            cwd,
+		TurnState:      "working",
+		PID:            7777,
+		UpdatedAt:      isoTime(now.Add(-time.Minute)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drv := &fakeRecoverDriver{
+		panes: []sysHoldPaneInfo{{PaneID: "p-idlepark-off", FgName: "agy"}},
+		onSend: func(s sentPaneText) {
+			_ = WritePaneCheckpoint(paths, PaneCheckpoint{
+				PaneID:         s.PaneID,
+				InSysHold:      true,
+				ConversationID: "11111111-1111-1111-1111-111111111111",
+				CWD:            cwd,
+				TurnState:      "idle",
+				PID:            7778,
+				UpdatedAt:      isoTime(now.Add(time.Second)),
+			})
+		},
+	}
+	var mu sync.Mutex
+	a, _, errOut := newPhaseTestApp(t)
+	a.paths = paths
+	a.store = NewStore(paths)
+	if err := a.store.Save(NewAccounts()); err != nil {
+		t.Fatal(err)
+	}
+	deps := a.defaultRecoverDeps("")
+	deps.paths = paths
+	deps.driver = drv
+	deps.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	deps.sleep = func(_ context.Context, d time.Duration) error { mu.Lock(); now = now.Add(d); mu.Unlock(); return nil }
+	deps.bootID = func() string { return "boot-idle-0" }
+	deps.isProcessAlive = func(int) bool { return false }
+	deps.acquireBootGate = nil
+	deps.probeBudget = func(maxS int, maxC int64) LocalSessionBudget {
+		return LocalSessionBudget{Supported: true, MaxLocalSessions: maxS, MaxCompressorMB: maxC}
+	}
+	deps.readinessTimeout = 50 * time.Millisecond
+	deps.readinessPoll = 10 * time.Millisecond
+	deps.fallbackAfter = 20 * time.Millisecond
+	deps.pollInterval = 10 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if code := a.runRecover(ctx, recoverOptions{Auto: true, MaxSlots: 2, MaxAge: 24 * time.Hour, IdlePark: 0}, deps); code != 0 {
+		t.Fatalf("runRecover failed: %d stderr=%q", code, errOut.String())
+	}
+	ledger, _ := readRecoveryLedger(paths)
+	if ledger.LastCompletedBootID != "boot-idle-0" {
+		t.Fatalf("expected LastCompletedBootID=boot-idle-0, got %+v", ledger)
+	}
+}
+
+func TestRecoverDeferredResourcePressureDoesNotMarkBootCompleted(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	cwd := t.TempDir()
+	if err := WritePaneCheckpoint(paths, PaneCheckpoint{
+		PaneID:         "p-pressure",
+		InSysHold:      true,
+		ConversationID: "11111111-1111-1111-1111-111111111111",
+		CWD:            cwd,
+		TurnState:      "working",
+		UpdatedAt:      isoTime(now.Add(-time.Minute)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{{PaneID: "p-pressure", FgName: "zsh"}}}
+	a, _, errOut := newPhaseTestApp(t)
+	a.paths = paths
+	a.store = NewStore(paths)
+	if err := a.store.Save(NewAccounts()); err != nil {
+		t.Fatal(err)
+	}
+	deps := a.defaultRecoverDeps("")
+	deps.paths = paths
+	deps.driver = drv
+	deps.now = func() time.Time { return now }
+	deps.sleep = func(context.Context, time.Duration) error { return nil }
+	deps.bootID = func() string { return "boot-deferred" }
+	deps.isProcessAlive = func(int) bool { return false }
+	deps.acquireBootGate = nil
+	deps.probeBudget = func(int, int64) LocalSessionBudget {
+		return LocalSessionBudget{Supported: true, VMPressureLevel: vmPressureWarn, OverBudget: true, Reasons: []string{"swap"}}
+	}
+	deps.sleep = func(_ context.Context, d time.Duration) error { now = now.Add(d); return nil }
+	deps.readinessTimeout = 20 * time.Millisecond
+	deps.readinessPoll = 10 * time.Millisecond
+	deps.fallbackAfter = 10 * time.Millisecond
+	deps.pollInterval = time.Millisecond
+	if code := a.runRecover(context.Background(), recoverOptions{Auto: true, MaxSlots: 2, MaxAge: 24 * time.Hour, IdlePark: time.Minute}, deps); code != 0 {
+		t.Fatalf("code = %d stderr=%q", code, errOut.String())
+	}
+	ledger, _ := readRecoveryLedger(paths)
+	if ledger.LastCompletedBootID != "" {
+		t.Fatalf("deferred_resource_pressure must not mark boot completed: %+v", ledger)
+	}
+	for _, n := range drv.notifies {
+		if n.Title == "Session Recovery Complete" {
+			t.Fatalf("must not notify Session Recovery Complete when deferred: %+v", drv.notifies)
+		}
+	}
+}
+
+func TestWaitExitForPaneChecksAtDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	exited := false
+	drv := &fakeRecoverDriver{}
+	drv.panes = []sysHoldPaneInfo{{PaneID: "p-dead", FgName: "agy"}}
+	deps := recoverDeps{
+		driver: drv,
+		now:    func() time.Time { return now },
+		sleep: func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			exited = true
+			drv.mu.Lock()
+			drv.panes = []sysHoldPaneInfo{{PaneID: "p-dead", FgName: "zsh"}}
+			drv.mu.Unlock()
+			return nil
+		},
+		isProcessAlive:   func(int) bool { return !exited },
+		exitWaitTimeout:  50 * time.Millisecond,
+		exitPollInterval: 50 * time.Millisecond,
+	}
+	if !waitExitForPane(context.Background(), deps, "p-dead", 9001) {
+		t.Fatal("waitExitForPane must observe exit completed at deadline")
+	}
+}
+
+func TestExtractTailSummaryUTF8AndSmallMaxChars(t *testing.T) {
+	in := "บรรทัดภาษาไทยยาวมากเลยนะครับ"
+	for _, m := range []int{1, 2, 3, 10} {
+		out := extractTailSummary(in, m)
+		if !utf8.ValidString(out) {
+			t.Fatalf("maxChars=%d produced invalid UTF-8: %q", m, out)
+		}
+		if len([]rune(out)) > m {
+			t.Fatalf("maxChars=%d rune length=%d exceeds limit: %q", m, len([]rune(out)), out)
+		}
 	}
 }

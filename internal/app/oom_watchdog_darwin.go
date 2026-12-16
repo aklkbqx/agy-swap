@@ -6,27 +6,20 @@ import (
 	"context"
 	"os/exec"
 	"strconv"
-	"strings"
 	"time"
 )
 
 func probeProcessFootprintMB(pid int) (int64, string) {
-	if pid <= 0 {
-		return 0, ""
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 750*time.Millisecond)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "top", "-l", "1", "-stats", "pid,mem", "-pid", strconv.Itoa(pid)).Output(); err == nil {
-		if mb, ok := parseTopMemMB(string(out), pid); ok {
-			return mb, "phys_footprint"
-		}
-	}
-	if out, err := exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output(); err == nil {
-		if kb, convErr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64); convErr == nil && kb > 0 {
-			return kb / 1024, "rss_fallback"
-		}
-	}
-	return 0, ""
+	return probeProcessFootprintWithRunners(
+		context.Background(),
+		pid,
+		func(ctx context.Context, p int) ([]byte, error) {
+			return exec.CommandContext(ctx, "top", "-l", "1", "-stats", "pid,mem", "-pid", strconv.Itoa(p)).Output()
+		},
+		func(ctx context.Context, p int) ([]byte, error) {
+			return exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(p)).Output()
+		},
+	)
 }
 
 func listBootedSimulators(ctx context.Context) ([]bootedSimulatorDevice, error) {
@@ -40,11 +33,19 @@ func listBootedSimulators(ctx context.Context) ([]bootedSimulatorDevice, error) 
 }
 
 func shutdownBootedSimulators(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	err := exec.CommandContext(runCtx, "xcrun", "simctl", "shutdown", "all").Run()
-	if exec.CommandContext(runCtx, "pgrep", "-x", "Simulator").Run() == nil {
-		_ = exec.CommandContext(runCtx, "pkill", "-x", "Simulator").Run()
+	cancel()
+	if ctx.Err() != nil {
+		return err
+	}
+	cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cleanupCancel()
+	if exec.CommandContext(cleanupCtx, "pgrep", "-x", "Simulator").Run() == nil {
+		_ = exec.CommandContext(cleanupCtx, "pkill", "-x", "Simulator").Run()
 	}
 	return err
 }

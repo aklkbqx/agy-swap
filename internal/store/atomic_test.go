@@ -76,3 +76,23 @@ func TestTryAcquireFileLockReturnsErrLockBusy(t *testing.T) {
 	}
 	_ = lock3.Close()
 }
+
+func TestAtomicWriteAppliesModeViaTempFileBeforeRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission mode test")
+	}
+	target := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(target, []byte(`old`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := AtomicWrite(target, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("AtomicWrite failed: %v", err)
+	}
+	info, err := os.Lstat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 on replaced target from temp file mode, got %o", info.Mode().Perm())
+	}
+}

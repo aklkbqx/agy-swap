@@ -18,6 +18,8 @@ const (
 	wsAuthTimeout         = 5 * time.Second
 	wsWriteTimeout        = 3 * time.Second
 	wsClientQueueCap      = 4 // keeps well under QuickJS INCOMING_QUEUE_LIMIT = 8
+	maxWSPendingAuth      = 8
+	maxWSClients          = 32
 )
 
 type wsClient struct {
@@ -31,10 +33,12 @@ type WSHub struct {
 	token          string
 	coalesceWindow time.Duration
 
-	mu            sync.Mutex
-	clients       map[*wsClient]struct{}
-	clientsClosed bool
-	seq           atomic.Uint64
+	mu             sync.Mutex
+	clients        map[*wsClient]struct{}
+	clientsClosed  bool
+	seq            atomic.Uint64
+	broadcastMu    sync.Mutex
+	pendingAuthSem chan struct{}
 
 	pendingMu  sync.Mutex
 	pendingEvt *Event
@@ -50,6 +54,7 @@ func NewWSHub(token string, coalesceWindow time.Duration) *WSHub {
 		token:          token,
 		coalesceWindow: coalesceWindow,
 		clients:        map[*wsClient]struct{}{},
+		pendingAuthSem: make(chan struct{}, maxWSPendingAuth),
 	}
 }
 
@@ -65,7 +70,6 @@ func (h *WSHub) tokensMatch(candidate string) bool {
 // Snapshot/delta updates collapse inside the >=250ms debounce window; alert and
 // swap_event messages flush immediately so urgent state transitions aren't delayed.
 func (h *WSHub) Publish(evt Event) {
-	evt.Seq = h.seq.Add(1)
 	if evt.Type == "alert" || evt.Type == "swap_event" {
 		h.broadcastNow(evt)
 		return
@@ -97,6 +101,9 @@ func (h *WSHub) flushPending() {
 }
 
 func (h *WSHub) broadcastNow(evt Event) {
+	h.broadcastMu.Lock()
+	defer h.broadcastMu.Unlock()
+	evt.Seq = h.seq.Add(1)
 	payload, err := json.Marshal(evt)
 	if err != nil {
 		return
@@ -154,8 +161,21 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 		http.Error(w, "forbidden cross-origin websocket", http.StatusForbidden)
 		return
 	}
+	if h.ClientCount() >= maxWSClients {
+		http.Error(w, "too many websocket clients", http.StatusServiceUnavailable)
+		return
+	}
 
 	headerAuthed := h.tokensMatch(r.Header.Get("X-Swap-Token"))
+	if !headerAuthed && h.pendingAuthSem != nil {
+		select {
+		case h.pendingAuthSem <- struct{}{}:
+			defer func() { <-h.pendingAuthSem }()
+		default:
+			http.Error(w, "too many pending websocket handshakes", http.StatusServiceUnavailable)
+			return
+		}
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin explicitly verified by isLoopbackOrigin above
 	})
@@ -177,6 +197,11 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 	if h.clientsClosed {
 		h.mu.Unlock()
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+		return
+	}
+	if len(h.clients) >= maxWSClients {
+		h.mu.Unlock()
+		_ = conn.Close(websocket.StatusTryAgainLater, "too many websocket clients")
 		return
 	}
 	h.clients[client] = struct{}{}

@@ -159,10 +159,16 @@ func (c *Credentials) reloadRunningIDEHubsTargeted(home string) {
 		return
 	}
 	if hubs := discoverRunningIDEHubs(home); len(hubs) > 0 {
+		signaled := false
 		for _, hub := range hubs {
-			_ = signalProcessTerm(hub.PID)
+			if isIDEHubProcess(hub.PID) {
+				_ = signalProcessTerm(hub.PID)
+				signaled = true
+			}
 		}
-		return
+		if signaled {
+			return
+		}
 	}
 	signalRunningIDEHubs()
 }

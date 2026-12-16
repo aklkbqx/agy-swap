@@ -586,3 +586,40 @@ func TestColabWidthColumnsFallbackAndOverride(t *testing.T) {
 		t.Fatalf("expected default 104-col hairline on invalid COLUMNS:\n%s", f.out.String())
 	}
 }
+
+func TestColabJSONOutputsScrubInlineSecrets(t *testing.T) {
+	t.Setenv("AGY_SWAP_COLAB_FALLBACK_PROXY", "")
+	env := setupIsolatedColabEnv(t)
+	seedColabFixtureSlots(t, env)
+
+	f := newCLIFixture(t, "alpha@example.com")
+	f.a.vault = colabFailVault{t: t}
+	t.Setenv("AGY_SWAP_COLAB_FALLBACK_PROXY", "https://alice:topsecretpw@127.0.0.1:8888/badpath")
+
+	if code := f.run("", "colab", "doctor", "--json"); code == 0 {
+		t.Fatalf("expected invalid fallback proxy doctor --json to return non-zero")
+	}
+	out := f.out.String()
+	if strings.Contains(out, "topsecretpw") {
+		t.Fatalf("colab doctor --json leaked proxy password:\n%s", out)
+	}
+}
+
+func TestColabWatchEventsOnlySkipsAltScreen(t *testing.T) {
+	env := setupIsolatedColabEnv(t)
+	seedColabFixtureSlots(t, env)
+	f := newCLIFixture(t, "alpha@example.com")
+	f.a.vault = colabFailVault{t: t}
+	f.a.stdoutTTY = true
+	f.a.renderClock = func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	code := f.a.cmdColabWatch(ctx, extendedOptions{EventsOnly: true, IntervalSet: true, Interval: time.Millisecond}, nil)
+	if code != 0 {
+		t.Fatalf("cmdColabWatch --events returned %d, err=%s", code, f.errOut.String())
+	}
+	if strings.Contains(f.out.String(), "\x1b[?1049h") || strings.Contains(f.out.String(), "\x1b[2J") {
+		t.Fatalf("colab watch --events unexpectedly emitted alt-screen clear sequences:\n%q", f.out.String())
+	}
+}

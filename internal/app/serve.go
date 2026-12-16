@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -225,11 +226,14 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 			Eligible:     !isIneligible && !suspended && !reauth,
 			Health:       providers.HealthUnknown,
 		}
-		if qSnap := getMap(acc["quota_snapshot"]); qSnap != nil {
-			entry.ObservedAt = getString(qSnap, "observed_at")
-			entry.Pools = buildDaemonPoolsFromGroups(quotaGroups(acc))
-			entry.RemainingPct, entry.EarliestResetAt = providers.FinalizePools(entry.Pools)
-			if usablePct, ok := bestUsableSharedPoolRemainingPctAt(acc, time.Now().UTC()); ok {
+		qSnap := getMap(acc["quota_snapshot"])
+		hasLimits := len(activeLimits(acc, now.UTC())) > 0
+		if qSnap != nil || hasLimits {
+			if qSnap != nil {
+				entry.ObservedAt = getString(qSnap, "observed_at")
+			}
+			entry.Pools, entry.RemainingPct, entry.EarliestResetAt = buildDaemonPoolsForAccount(acc, now.UTC())
+			if usablePct, ok := bestUsableSharedPoolRemainingPctAt(acc, now.UTC()); ok && (entry.RemainingPct == nil || *entry.RemainingPct > 0 || usablePct > 0) {
 				u := usablePct
 				entry.UsableRemainingPct = &u
 			}
@@ -303,8 +307,89 @@ func buildDaemonPoolsFromGroups(rawGroups []any) []providers.PoolSnapshot {
 	return pools
 }
 
+func buildDaemonPoolsForAccount(acc Account, now time.Time) ([]providers.PoolSnapshot, *float64, string) {
+	states := effectivePoolResetStates(acc, now)
+	pools := make([]providers.PoolSnapshot, 0, len(states)+1)
+	if len(states) > 0 {
+		for _, st := range states {
+			lim := st.Limiting
+			expiredReset := !st.CooldownActive && !st.Paused && isPoolFractionUsedUp(lim.fraction) &&
+				((st.LimitingWindow == "5h" && st.FiveHourResetPassed) ||
+					(st.LimitingWindow == "weekly" && st.WeeklyResetPassed) ||
+					(!st.FiveHour.present && !st.Weekly.present && !lim.resetAt.IsZero() && now.After(lim.resetAt.Add(quotaResetReboundSlack))))
+			var remPtr, usedPtr *float64
+			if !expiredReset {
+				rem, used := providers.RemainingFromFraction(lim.fraction)
+				remPtr = providers.FloatPtr(rem)
+				usedPtr = providers.FloatPtr(used)
+			}
+			resetAt := ""
+			if !lim.resetAt.IsZero() {
+				resetAt = isoTime(lim.resetAt.UTC())
+			}
+			pools = append(pools, providers.PoolSnapshot{
+				ID:           st.ID,
+				Label:        st.Label,
+				Window:       st.LimitingWindow,
+				RemainingPct: remPtr,
+				UsedPct:      usedPtr,
+				ResetAt:      resetAt,
+			})
+		}
+	} else {
+		pools = buildDaemonPoolsFromGroups(quotaGroups(acc))
+	}
+	var snapObs time.Time
+	if qSnap := getMap(acc["quota_snapshot"]); qSnap != nil {
+		snapObs, _ = parseUTC(getString(qSnap, "observed_at"))
+	}
+	for _, al := range activeLimits(acc, now) {
+		if isLogLimitSupersededByRawSnapshot(acc, al.Limit) {
+			continue
+		}
+		limitObs, obsErr := parseUTC(getString(al.Limit, "observed_at"))
+		isAuto429 := getString(al.Limit, "source") == cooldown429Source
+		if len(states) > 0 && !isAuto429 && !snapObs.IsZero() && (obsErr != nil || limitObs.Before(snapObs)) {
+			continue
+		}
+		fam := firstNonEmpty(getString(al.Limit, "family"), getString(al.Limit, "model"), "cooldown")
+		covered := false
+		for i := range pools {
+			if poolInFamily(acc, pools[i].ID, fam) {
+				if pools[i].RemainingPct == nil || *pools[i].RemainingPct > 0 {
+					pools[i].RemainingPct = providers.FloatPtr(0)
+					pools[i].UsedPct = providers.FloatPtr(100)
+					pools[i].ResetAt = isoTime(now.Add(al.Remaining).UTC())
+				}
+				covered = true
+			}
+		}
+		if !covered {
+			pools = append(pools, providers.PoolSnapshot{
+				ID:           fam,
+				Label:        fam,
+				Window:       "cooldown",
+				RemainingPct: providers.FloatPtr(0),
+				UsedPct:      providers.FloatPtr(100),
+				ResetAt:      isoTime(now.Add(al.Remaining).UTC()),
+			})
+		}
+	}
+	remPct, earliestReset := providers.FinalizePools(pools)
+	return pools, remPct, earliestReset
+}
+
 func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (providers.SwapResult, error) {
 	a := b.app
+	if !req.DryRun {
+		if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
+			if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
+				if lock, lErr := acquireFileLock(lockPath); lErr == nil {
+					defer func() { _ = lock.Close() }()
+				}
+			}
+		}
+	}
 	accounts, err := a.store.Load(true)
 	if err != nil {
 		return providers.SwapResult{}, err
@@ -344,6 +429,17 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 	if !a.applyAccountWithModeManual(ctx, token, email, reloadMode, !req.Automated) {
 		return providers.SwapResult{Provider: "agy", Mode: "global", From: from, To: email, Switched: false}, errors.New("credential apply failed")
 	}
+	if req.Automated {
+		now := a.renderTime().UTC()
+		st := a.loadAutoSwapState()
+		ts := isoTime(now)
+		st.LastSwapAt = ts
+		st.LastSwapEmail = email
+		st.LastSwapFamily = req.Family
+		kept, _, _ := pruneRollingTimestamps(st.SwapTimestamps, now)
+		st.SwapTimestamps = append(kept, ts)
+		a.saveAutoSwapState(st)
+	}
 	return providers.SwapResult{
 		Provider:     "agy",
 		Switched:     true,
@@ -364,12 +460,24 @@ func (b *appAgyBridge) ToggleAutoSwap(_ context.Context, enabled bool) error {
 }
 
 func (b *appAgyBridge) ResetBreaker(_ context.Context) error {
+	if lockPath := autoSwapLockPath(b.app.paths.ConfigDir); lockPath != "" {
+		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
+			if lock, err := acquireFileLock(lockPath); err == nil {
+				defer func() { _ = lock.Close() }()
+			}
+		}
+	}
 	st := b.app.loadAutoSwapState()
 	st.CircuitOpen = false
 	st.CircuitReason = ""
 	st.CircuitTrippedAt = ""
 	st.ConsecutiveFailures = 0
 	st.ConsecutiveZeroProgress = 0
+	st.LastZeroProgressEmail = ""
+	st.LastZeroProgressAt = ""
+	st.AccountCooldowns = nil
+	st.AccountZeroProgress = nil
+	st.AccountLastZeroProgressAt = nil
 	st.RecentTransitions = nil
 	b.app.saveAutoSwapState(st)
 	return nil

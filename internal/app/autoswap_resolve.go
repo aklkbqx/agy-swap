@@ -11,15 +11,16 @@ import (
 )
 
 func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEmail, profileName string, need autoSwapNeed, now time.Time) autoSwapOutcome {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	callerProvidedNow := !now.IsZero()
 	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
 		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
 			if lock, err := acquireFileLock(lockPath); err == nil {
 				defer func() { _ = lock.Close() }()
 			}
 		}
+	}
+	if !callerProvidedNow {
+		now = autoSwapNow().UTC()
 	}
 	settings, err := a.loadSettings()
 	if err != nil {
@@ -64,7 +65,7 @@ func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEm
 	if diskActive != "" && sessionEmail != "" && strings.EqualFold(diskActive, sessionEmail) {
 		_, sessionMatchesSavedDisk = accounts.Get(diskActive)
 	}
-	diskHijacked := !sessionMatchesSavedDisk && isDiskTokenHijackedForSession(accounts, state, diskToken, diskActive, storedActive)
+	diskHijacked := !sessionMatchesSavedDisk && isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, storedActive, now)
 	skipDwell := !sessionMatchesSavedDisk && isDiskAccountUnsavedOrHijacked(accounts, state, diskToken, diskActive, sessionEmail)
 	triggerEmail := firstString(sessionEmail, diskActive)
 	// Do not silently bypass rapidPostSwap429Window on skipDwell or diskActive
@@ -78,19 +79,8 @@ func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEm
 	default:
 		outcome = a.attemptGuardrailedAutoSwapWithOptions(ctx, triggerEmail, "", profileName, need, now, true, false)
 	}
-	if !outcome.Swapped && oneOf(outcome.Status, "no_candidate", "model_mismatch", "dwell_wait", "hourly_budget_exceeded", "daily_budget_exceeded") && need.allowsLowWaterFallback() && !diskHijacked &&
-		sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
-		a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, adoptFloorLowWater, now) {
-		return autoSwapOutcome{
-			Swapped:     true,
-			Adopted:     true,
-			TargetEmail: diskActive,
-			Status:      "adopted",
-			Reason:      fmt.Sprintf("adopted low-water active account %s (already switched from %s)", diskActive, sessionEmail),
-		}
-	}
 	if !outcome.Swapped && (outcome.Status == "no_candidate" || outcome.Status == "dwell_wait") && settings.AutoSwap.ModelPolicy == "allow-fallback" && need.checksModel(accounts) {
-		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) && a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, now) {
+		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) && a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorLowWater, true, now) {
 			return autoSwapOutcome{
 				Swapped:     true,
 				Adopted:     true,
@@ -180,12 +170,33 @@ func isManualSwitchActiveOnDiskAt(state AutoSwapState, diskActive string, now ti
 		return false
 	}
 	manualAt, errManual := parseUTC(state.LastManualSwitchAt)
-	if errManual == nil && !now.IsZero() && now.Sub(manualAt) >= manualSwitchLockTTL {
+	if errManual != nil {
+		return false
+	}
+	if !now.IsZero() && now.Sub(manualAt) >= manualSwitchLockTTL {
 		return false
 	}
 	if strings.TrimSpace(state.LastSwapAt) != "" {
 		swapAt, errSwap := parseUTC(state.LastSwapAt)
-		if errManual == nil && errSwap == nil && swapAt.After(manualAt) {
+		if errSwap == nil && swapAt.After(manualAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func isManualSwitchSupersedingLastSwap(state AutoSwapState, diskActive string) bool {
+	manualEmail := normalizeEmail(state.LastManualSwitchEmail)
+	if manualEmail == "" || !strings.EqualFold(normalizeEmail(diskActive), manualEmail) {
+		return false
+	}
+	manualAt, errManual := parseUTC(state.LastManualSwitchAt)
+	if errManual != nil {
+		return false
+	}
+	if strings.TrimSpace(state.LastSwapAt) != "" {
+		swapAt, errSwap := parseUTC(state.LastSwapAt)
+		if errSwap == nil && swapAt.After(manualAt) {
 			return false
 		}
 	}
@@ -212,8 +223,16 @@ func (a *Application) resolveManualOrDiskAdoption(
 	if sessionEmail == "" || diskActive == "" || strings.EqualFold(diskActive, sessionEmail) {
 		return autoSwapOutcome{}, false
 	}
+	var diskToken, storedActive string
+	if a != nil && a.credentials != nil {
+		diskToken = a.credentials.Current(ctx)
+		storedActive = a.credentials.StoredActiveEmail()
+	}
+	if isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, storedActive, now) {
+		return autoSwapOutcome{}, false
+	}
 	if isManualSwitchActiveOnDiskAt(state, diskActive, now) {
-		if a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, adoptFloorPositive, now) {
+		if a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, false, adoptFloorPositive, true, now) {
 			return autoSwapOutcome{
 				Swapped:     true,
 				Adopted:     true,
@@ -223,7 +242,7 @@ func (a *Application) resolveManualOrDiskAdoption(
 			}, true
 		}
 		if settings.AutoSwap.ModelPolicy == "allow-fallback" && need.checksModel(accounts) &&
-			a.isAdoptableAccountForSessionWithFloor(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, true, adoptFloorPositive, now) {
+			a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorPositive, true, now) {
 			return autoSwapOutcome{
 				Swapped:     true,
 				Adopted:     true,
@@ -239,12 +258,7 @@ func (a *Application) resolveManualOrDiskAdoption(
 			Reason:  fmt.Sprintf("disk account %s was manually selected and is not usable; pausing without overwriting disk", diskActive),
 		}, true
 	}
-	if a != nil && a.credentials != nil {
-		if storedActive := a.credentials.StoredActiveEmail(); storedActive != "" && !strings.EqualFold(diskActive, storedActive) {
-			return autoSwapOutcome{}, false
-		}
-	}
-	if a.isAdoptableAccountForSession(ctx, settings, accounts, diskActive, sessionEmail, profileName, need, false, now) {
+	if a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, false, adoptFloorLowWater, true, now) {
 		return autoSwapOutcome{
 			Swapped:     true,
 			Adopted:     true,
@@ -269,6 +283,10 @@ func (a *Application) isAdoptableAccountForSession(ctx context.Context, settings
 }
 
 func (a *Application) isAdoptableAccountForSessionWithFloor(ctx context.Context, settings AppSettings, accounts *Accounts, email, sessionEmail, profileName string, need autoSwapNeed, allowModelFallback bool, floor adoptFloorMode, now time.Time) bool {
+	return a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, nil, email, sessionEmail, profileName, need, allowModelFallback, floor, true, now)
+}
+
+func (a *Application) isAdoptableAccountForSessionWithOptions(ctx context.Context, settings AppSettings, accounts *Accounts, state *AutoSwapState, email, sessionEmail, profileName string, need autoSwapNeed, allowModelFallback bool, floor adoptFloorMode, allowRefresh bool, now time.Time) bool {
 	if accounts == nil || strings.TrimSpace(email) == "" {
 		return false
 	}
@@ -293,6 +311,9 @@ func (a *Application) isAdoptableAccountForSessionWithFloor(ctx context.Context,
 	if _, inelig := accountEligibility(acc); inelig {
 		return false
 	}
+	if state != nil && state.accountCooldownRemaining(email, now) > 0 {
+		return false
+	}
 	sessionTierRank := -1
 	if sessionEmail != "" {
 		if sessAcc, sessOK := accounts.Get(sessionEmail); sessOK && sessAcc != nil {
@@ -307,22 +328,41 @@ func (a *Application) isAdoptableAccountForSessionWithFloor(ctx context.Context,
 			return false
 		}
 	}
-	needsCatalog := checkModel && !allowModelFallback && !modelCatalogFresh(acc, now)
-	if (!hasSnap || age > staleWindow || needsCatalog) && a.quota != nil {
-		refreshed, failure := a.refreshReactiveCandidateLocked(ctx, accounts, email, checkModel && !allowModelFallback, staleWindow, now)
-		if failure != "" || refreshed == nil {
+	if !allowRefresh {
+		if wait, hasWait := accountCooldown(acc, now, need.Family); hasWait && wait > 0 {
 			return false
 		}
-		acc = refreshed
-	}
-	if checkModel && !allowModelFallback {
-		match := accountModelMatch(acc, need.Model)
-		if settings.AutoSwap.ModelPolicy != "allow-fallback" {
-			if match != modelMatchAvailable {
+		if checkModel && !allowModelFallback {
+			match := accountModelMatch(acc, need.Model)
+			if match == modelMatchDisabled || match == modelMatchAbsent {
+				if modelCatalogFresh(acc, now) {
+					return false
+				}
+			} else if settings.AutoSwap.ModelPolicy != "allow-fallback" && match != modelMatchAvailable && modelCatalogFresh(acc, now) {
 				return false
 			}
-		} else if match == modelMatchDisabled || match == modelMatchAbsent {
-			return false
+		}
+		if !hasSnap || age > staleWindow {
+			return true
+		}
+	} else {
+		needsCatalog := checkModel && !allowModelFallback && !modelCatalogFresh(acc, now)
+		if (!hasSnap || age > staleWindow || needsCatalog) && a.quota != nil {
+			refreshed, failure := a.refreshReactiveCandidateLocked(ctx, accounts, email, checkModel && !allowModelFallback, staleWindow, now)
+			if failure != "" || refreshed == nil {
+				return false
+			}
+			acc = refreshed
+		}
+		if checkModel && !allowModelFallback {
+			match := accountModelMatch(acc, need.Model)
+			if settings.AutoSwap.ModelPolicy != "allow-fallback" {
+				if match != modelMatchAvailable {
+					return false
+				}
+			} else if match == modelMatchDisabled || match == modelMatchAbsent {
+				return false
+			}
 		}
 	}
 	if accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
@@ -335,6 +375,9 @@ func (a *Application) isAdoptableAccountForSessionWithFloor(ctx context.Context,
 		return false
 	}
 	if settings.AutoSwap.TierPolicy == "same-tier-only" && sessionTierRank >= 0 && accountTierRank(acc) != sessionTierRank {
+		return false
+	}
+	if state != nil && state.accountCooldownRemaining(email, now) > 0 {
 		return false
 	}
 	wait, hasWait := accountCooldown(acc, now, need.Family)
@@ -364,7 +407,7 @@ func (a *Application) tryRestoreLastSwapEmailForSession(ctx context.Context, set
 	if lastEmail == "" || strings.EqualFold(lastEmail, sessionEmail) || strings.EqualFold(diskActive, lastEmail) {
 		return autoSwapOutcome{}, false
 	}
-	if diskActive != "" && isManualSwitchActiveOnDisk(state, diskActive) {
+	if diskActive != "" && (isManualSwitchActiveOnDiskAt(state, diskActive, now) || isManualSwitchSupersedingLastSwap(state, diskActive)) {
 		return autoSwapOutcome{}, false
 	}
 	// If disk and the running session agree on a saved account (e.g. an intentional
@@ -375,7 +418,7 @@ func (a *Application) tryRestoreLastSwapEmailForSession(ctx context.Context, set
 			return autoSwapOutcome{}, false
 		}
 	}
-	if !a.isAdoptableAccountForSession(ctx, settings, accounts, lastEmail, sessionEmail, profileName, need, allowModelFallback, now) {
+	if !a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, lastEmail, sessionEmail, profileName, need, allowModelFallback, adoptFloorLowWater, true, now) {
 		return autoSwapOutcome{}, false
 	}
 	acc, ok := accounts.Get(lastEmail)
@@ -421,6 +464,10 @@ func isDiskTokenHijacked(accounts *Accounts, state AutoSwapState, diskToken, dis
 }
 
 func isDiskTokenHijackedForSession(accounts *Accounts, state AutoSwapState, diskToken, diskActive, storedActive string) bool {
+	return isDiskTokenHijackedForSessionAt(accounts, state, diskToken, diskActive, storedActive, autoSwapNow())
+}
+
+func isDiskTokenHijackedForSessionAt(accounts *Accounts, state AutoSwapState, diskToken, diskActive, storedActive string, now time.Time) bool {
 	if accounts == nil {
 		return false
 	}
@@ -431,14 +478,14 @@ func isDiskTokenHijackedForSession(accounts *Accounts, state AutoSwapState, disk
 	if diskToken != "" && (diskActive == "" || !diskSaved) {
 		return true
 	}
-	if storedActive != "" && diskActive != "" && !strings.EqualFold(diskActive, storedActive) && !isManualSwitchActiveOnDisk(state, diskActive) {
+	if storedActive != "" && diskActive != "" && !strings.EqualFold(diskActive, storedActive) {
 		return true
 	}
-	if state.LastManualSwitchEmail != "" && isManualSwitchActiveOnDisk(state, state.LastManualSwitchEmail) &&
+	if state.LastManualSwitchEmail != "" && isManualSwitchActiveOnDiskAt(state, state.LastManualSwitchEmail, now) &&
 		diskActive != "" && !strings.EqualFold(diskActive, state.LastManualSwitchEmail) {
 		return true
 	}
-	if isManualSwitchActiveOnDisk(state, diskActive) && (storedActive == "" || strings.EqualFold(diskActive, storedActive)) {
+	if (isManualSwitchActiveOnDiskAt(state, diskActive, now) || isManualSwitchSupersedingLastSwap(state, diskActive)) && (storedActive == "" || strings.EqualFold(diskActive, storedActive)) {
 		return false
 	}
 	if state.LastSwapEmail != "" && diskActive != "" {
@@ -760,9 +807,12 @@ func (a *Application) verifyCandidateAccount(
 			failure = failures[email]
 		}
 		if accountIsSuspended(accounts.ByEmail[email]) {
-			reason := "suspended account discovered during candidate check: " + email
-			a.tripAutoSwapCircuit(state, now, reason)
-			return nil, false, &autoSwapOutcome{Status: "circuit_open", Reason: reason}
+			if cfg.HaltOnTosViolation {
+				reason := "suspended account discovered during candidate check: " + email
+				a.tripAutoSwapCircuit(state, now, reason)
+				return nil, false, &autoSwapOutcome{Status: "circuit_open", Reason: reason}
+			}
+			return nil, false, nil
 		}
 		if failure != "" {
 			if a.isAutoSwapFailureTrigger(failure) {
@@ -782,9 +832,12 @@ func (a *Application) verifyCandidateAccount(
 		return nil, false, nil
 	}
 	if accountIsSuspended(acc) {
-		reason := "suspended account detected: " + email
-		a.tripAutoSwapCircuit(state, now, reason)
-		return nil, false, &autoSwapOutcome{Status: "circuit_open", Reason: reason}
+		if cfg.HaltOnTosViolation {
+			reason := "suspended account detected: " + email
+			a.tripAutoSwapCircuit(state, now, reason)
+			return nil, false, &autoSwapOutcome{Status: "circuit_open", Reason: reason}
+		}
+		return nil, false, nil
 	}
 	if accountTokenReauthRequired(acc) {
 		return nil, false, nil
