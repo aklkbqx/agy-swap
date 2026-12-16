@@ -289,8 +289,8 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 		if candidate != "" && !saved {
 			label := "Unknown account"
 			if info := a.http.userInfo(ctx, getString(tokenObject(decodeToken(candidate)), "access_token")); info != nil {
-				email := normalizeEmail(getString(info, "email"))
-				name := firstString(info["name"], "Google User")
+				email := cleanDisplayText(normalizeEmail(getString(info, "email")))
+				name := cleanDisplayText(firstString(info["name"], "Google User"))
 				if email != "" {
 					label = fmt.Sprintf("%s <%s>", name, email)
 				}

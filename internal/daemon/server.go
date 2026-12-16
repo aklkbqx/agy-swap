@@ -157,6 +157,9 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	handoff := NewHandoffEngine(cfg.HomeDir, cfg.ConfigDir)
 	sup := NewSupervisor(cfg.HC, cfg.Registry, gov, handoff, cfg.DryRun)
 	hub := NewWSHub(token, cfg.CoalesceWindow)
+	hub.allowAuthTry = gov.AllowAuthAttempt
+	hub.onAuthFailure = gov.RecordAuthFailure
+	hub.onAuthSuccess = gov.RecordAuthSuccess
 	sup.SetEventSink(hub.Publish)
 
 	s := &Server{
@@ -245,6 +248,7 @@ func (s *Server) Start(ctx context.Context) (DiscoveryInfo, error) {
 	srv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
@@ -481,13 +485,28 @@ func (s *Server) routes() http.Handler {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackOrigin(r.Header.Get("Origin")) {
-			writeEnvelope(w, http.StatusForbidden, APIEnvelope{OK: false, Error: "cross-origin request rejected"})
+		if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
+			writeEnvelope(w, http.StatusForbidden, APIEnvelope{OK: false, Error: "cross-origin or non-loopback host rejected"})
 			return
 		}
+		if s.gov != nil {
+			if ok, wait := s.gov.AllowAuthAttempt(); !ok {
+				writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+					OK:    false,
+					Error: fmt.Sprintf("too many failed auth attempts; retry in %s", wait.Round(time.Second)),
+				})
+				return
+			}
+		}
 		if !s.isAuthorizedRequest(r) {
+			if s.gov != nil {
+				s.gov.RecordAuthFailure()
+			}
 			writeEnvelope(w, http.StatusUnauthorized, APIEnvelope{OK: false, Error: "unauthorized"})
 			return
+		}
+		if s.gov != nil {
+			s.gov.RecordAuthSuccess()
 		}
 		next(w, r)
 	}
@@ -506,9 +525,22 @@ func (s *Server) isAuthorizedRequest(r *http.Request) bool {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
+		writeEnvelope(w, http.StatusForbidden, APIEnvelope{OK: false, Error: "cross-origin or non-loopback host rejected"})
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeEnvelope(w, http.StatusMethodNotAllowed, APIEnvelope{OK: false, Error: "method not allowed"})
 		return
+	}
+	if s.gov != nil {
+		if ok, wait := s.gov.AllowRoute("/v1/health"); !ok {
+			writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("health rate-limited; retry in %s", wait.Round(time.Second)),
+			})
+			return
+		}
 	}
 	uptime := int64(time.Since(s.startedAt).Seconds())
 	if uptime < 0 {
@@ -539,8 +571,8 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req RefreshRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	req.Provider = strings.TrimSpace(req.Provider)
@@ -597,9 +629,18 @@ func (s *Server) handleSwap(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusMethodNotAllowed, APIEnvelope{OK: false, Error: "method not allowed"})
 		return
 	}
+	if s.gov != nil {
+		if ok, wait := s.gov.AllowRoute("/v1/swap"); !ok {
+			writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("swap rate-limited; retry in %s", wait.Round(time.Second)),
+			})
+			return
+		}
+	}
 	var req providers.SwapRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if req.Provider == "" {
@@ -646,9 +687,18 @@ func (s *Server) handleAutoSwap(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusMethodNotAllowed, APIEnvelope{OK: false, Error: "method not allowed"})
 		return
 	}
+	if s.gov != nil {
+		if ok, wait := s.gov.AllowRoute("/v1/auto-swap"); !ok {
+			writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("auto-swap rate-limited; retry in %s", wait.Round(time.Second)),
+			})
+			return
+		}
+	}
 	var req AutoSwapRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	scope := strings.ToLower(strings.TrimSpace(req.Scope))
@@ -692,9 +742,18 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusMethodNotAllowed, APIEnvelope{OK: false, Error: "method not allowed"})
 		return
 	}
+	if s.gov != nil {
+		if ok, wait := s.gov.AllowRoute("/v1/handoff"); !ok {
+			writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("handoff rate-limited; retry in %s", wait.Round(time.Second)),
+			})
+			return
+		}
+	}
 	var req HandoffRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if err := s.gov.CheckSwapAllowed(req.TargetProvider, req.Force); err != nil {
@@ -736,9 +795,18 @@ func (s *Server) handleBreakerReset(w http.ResponseWriter, r *http.Request) {
 		writeEnvelope(w, http.StatusMethodNotAllowed, APIEnvelope{OK: false, Error: "method not allowed"})
 		return
 	}
+	if s.gov != nil {
+		if ok, wait := s.gov.AllowRoute("/v1/breaker/reset"); !ok {
+			writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+				OK:    false,
+				Error: fmt.Sprintf("breaker reset rate-limited; retry in %s", wait.Round(time.Second)),
+			})
+			return
+		}
+	}
 	var req BreakerResetRequest
-	if err := decodeJSONBody(r, &req); err != nil {
-		writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
+	if err := decodeJSONBody(w, r, &req); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	s.gov.Reset(req.Provider)
@@ -812,23 +880,37 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func decodeJSONBody(r *http.Request, dst any) error {
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	if r.Body == nil {
 		return nil
 	}
 	defer func() { _ = r.Body.Close() }()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 256*1024))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024))
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		return fmt.Errorf("invalid JSON body: %w", err)
 	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("invalid JSON body: trailing content disallowed")
+	}
 	return nil
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeEnvelope(w, http.StatusRequestEntityTooLarge, APIEnvelope{OK: false, Error: "request body too large"})
+		return
+	}
+	writeEnvelope(w, http.StatusBadRequest, APIEnvelope{OK: false, Error: err.Error()})
 }
 
 func writeEnvelope(w http.ResponseWriter, status int, env APIEnvelope) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	enc := json.NewEncoder(w)

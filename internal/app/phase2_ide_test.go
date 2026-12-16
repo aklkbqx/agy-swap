@@ -50,6 +50,7 @@ func TestPhase2DiscoverHubAndLocalQuotaFastPathAndRPCFast(t *testing.T) {
 	}
 	// Write a live hub discovery file using current test PID so liveness check passes,
 	// plus a dead PID entry that must be skipped.
+	stubSelfIDEHubProcess(t)
 	liveDesc := map[string]any{
 		"pid":       os.Getpid(),
 		"httpPort":  port,
@@ -265,6 +266,7 @@ func TestPhase2QuotaServiceUsesLocalHubFastPathWithZeroGoogleCalls(t *testing.T)
 	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	stubSelfIDEHubProcess(t)
 	raw, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "httpPort": port, "csrfToken": "tok"})
 	if err := os.WriteFile(filepath.Join(daemonDir, fmt.Sprintf("hub_%d.json", os.Getpid())), raw, 0o600); err != nil {
 		t.Fatal(err)
@@ -385,6 +387,7 @@ func TestPhase2ApplyAccountWithAsyncIDEDoesNotBlockOnIdleWaitAndCompletesDetache
 	}
 
 	// Register a live local hub for our temp home.
+	stubSelfIDEHubProcess(t)
 	daemonDir := filepath.Join(a.paths.Home, ".gemini", "antigravity", "daemon")
 	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
 		t.Fatal(err)

@@ -25,6 +25,7 @@ func TestOpenURLValidationAndDispatch(t *testing.T) {
 		sessionProcessAliveFunc = origAlive
 	})
 
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "1")
 	a, stdout, stderr := newPhaseTestApp(t)
 	accs := NewAccounts()
 	accA := seedFamilyQuotaAccount("alpha@example.invalid", "g1-ultra-tier", "Google AI Ultra", 80, 90, now)
@@ -165,6 +166,12 @@ func TestOpenURLValidationAndDispatch(t *testing.T) {
 	seenURL := make(map[string]hudipc.ClickDebugEvent)
 	for _, ev := range urlEvents {
 		seenURL[ev.Event] = ev
+		if _, hasRawEmail := ev.Data["target_email"]; hasRawEmail {
+			t.Fatalf("click-debug event must not expose raw target_email: %+v", ev.Data)
+		}
+		if _, hasRawSessAcct := ev.Data["session_account"]; hasRawSessAcct {
+			t.Fatalf("click-debug event must not expose raw session_account: %+v", ev.Data)
+		}
 		if ev.Event == "supervisor_check" && ev.Reason == "legacy_supervisor_no_manual_switch" {
 			seenURL["legacy_check"] = ev
 		}
@@ -191,6 +198,7 @@ func TestOpenURLValidationAndDispatch(t *testing.T) {
 }
 
 func TestClickHandlerStatusAndIsolatedLifecycle(t *testing.T) {
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "1")
 	a, stdout, stderr := newPhaseTestApp(t)
 	handlerDir := t.TempDir()
 	t.Setenv("AGY_SWAP_HANDLER_APP_DIR", handlerDir)

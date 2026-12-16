@@ -29,6 +29,9 @@ func quoteDesktopExecArg(s string) string {
 }
 
 func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
+	if strings.TrimSpace(binPath) == "" || strings.ContainsAny(binPath, "\r\n\x00") {
+		return ClickHandlerInfo{}, fmt.Errorf("invalid click handler binary path")
+	}
 	desktopPath, err := linuxDesktopPath()
 	if err != nil {
 		return ClickHandlerInfo{}, err
@@ -40,7 +43,7 @@ func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
 		"[Desktop Entry]",
 		"Type=Application",
 		"Name=agy-swap Click Handler",
-		fmt.Sprintf("Exec=%s _open-url %%u", quoteDesktopExecArg(binPath)),
+		fmt.Sprintf("Exec=%s _open-url -- %%u", quoteDesktopExecArg(binPath)),
 		"NoDisplay=true",
 		"Terminal=false",
 		"MimeType=x-scheme-handler/agy-swap;",

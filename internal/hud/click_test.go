@@ -646,6 +646,7 @@ func TestLegacySupervisorWithoutManualSwitchCapabilityTreatedAsUnsupervised(t *t
 		"AGY_SWAP_DIR":             swapDir,
 		"AGY_STATUSLINE_STATE_DIR": stateDir,
 		"AGY_SWAP_SUPERVISOR_PID":  strconv.Itoa(legacyPID),
+		"AGY_SWAP_CLICK_DEBUG":     "1",
 		"TERM":                     "xterm-256color",
 	})
 	rendered := Render(&dataHealthy, now, env)
@@ -690,13 +691,28 @@ func TestClickDebugLogsHitMapWriteAndSkipsBenchmarkSteadyState(t *testing.T) {
 		t.Fatalf("expected zero click-debug writes without AGY_SWAP_SUPERVISOR_PID, got err=%v", err)
 	}
 
-	// Supervised render with live ancestor writes hitmap_written diagnostic event.
+	// Supervised render with live ancestor and default click-debug OFF produces zero click-debug disk writes.
+	supPIDOff := 71720
 	supPID := 71721
-	stubLiveSupervisorPIDs(t, supPID)
+	stubLiveSupervisorPIDs(t, supPIDOff, supPID)
+	_ = Render(data, now, envMap(map[string]string{
+		"AGY_SWAP_DIR":             swapDir,
+		"AGY_STATUSLINE_STATE_DIR": stateDir,
+		"AGY_SWAP_SUPERVISOR_PID":  strconv.Itoa(supPIDOff),
+		"TERM":                     "xterm-256color",
+		"TERM_PROGRAM":             "SysHold",
+		"COLUMNS":                  "122",
+	}))
+	if _, err := os.Stat(hudipc.ClickDebugLogPath(swapDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected zero click-debug writes when AGY_SWAP_CLICK_DEBUG is unset, got err=%v", err)
+	}
+
+	// Supervised render with AGY_SWAP_CLICK_DEBUG=1 writes hitmap_written diagnostic event.
 	env := envMap(map[string]string{
 		"AGY_SWAP_DIR":             swapDir,
 		"AGY_STATUSLINE_STATE_DIR": stateDir,
 		"AGY_SWAP_SUPERVISOR_PID":  strconv.Itoa(supPID),
+		"AGY_SWAP_CLICK_DEBUG":     "1",
 		"TERM":                     "xterm-256color",
 		"TERM_PROGRAM":             "SysHold",
 		"COLUMNS":                  "122",

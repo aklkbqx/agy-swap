@@ -31,7 +31,11 @@ var (
 		{regexp.MustCompile(`go-keyring-base64:[A-Za-z0-9+/=_\-]{8,}`), "[redacted-secret]"},
 		{regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`), "[redacted-email]"},
 	}
-	handoffSlugSanitizer = regexp.MustCompile(`[^a-z0-9]+`)
+	handoffSlugSanitizer  = regexp.MustCompile(`[^a-z0-9]+`)
+	briefANSICSIRE        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	briefANSIOSCRE        = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	briefBidiRE           = regexp.MustCompile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]")
+	briefTildeFenceLineRE = regexp.MustCompile(`(?m)^([ \t]*)~~~`)
 )
 
 // RedactHandoffText scrubs credentials, tokens, private keys, JWTs, and emails
@@ -44,7 +48,92 @@ func RedactHandoffText(text string) string {
 	return out
 }
 
-// HandoffEngine discovers existing redacted handoff briefs & chains and writes
+// sanitizeBriefControls strips ANSI CSI/OSC sequences, Bidi overrides, CR, and
+// ASCII/C1 control characters except tab/newline from terminal captures.
+func sanitizeBriefControls(s string) string {
+	out := briefANSIOSCRE.ReplaceAllString(s, "")
+	out = briefANSICSIRE.ReplaceAllString(out, "")
+	out = briefBidiRE.ReplaceAllString(out, "")
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	out = strings.ReplaceAll(out, "\r", "\n")
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, out)
+}
+
+func sanitizeBriefInline(s string) string {
+	out := sanitizeBriefControls(s)
+	out = strings.NewReplacer("\n", " ", "\t", " ", "`", "'").Replace(out)
+	return strings.TrimSpace(out)
+}
+
+func sanitizeBriefFenceBody(s string) string {
+	out := sanitizeBriefControls(s)
+	out = strings.ReplaceAll(out, "```", "'''")
+	return briefTildeFenceLineRE.ReplaceAllString(out, "${1}~-~")
+}
+
+// allowedHandoffRoots returns canonical directory roots permitted for pre-built handoff files.
+func (h *HandoffEngine) allowedHandoffRoots() []string {
+	var roots []string
+	if strings.TrimSpace(h.agyConfigDir) != "" {
+		roots = append(roots, filepath.Join(h.agyConfigDir, "handoffs"))
+	}
+	if strings.TrimSpace(h.homeDir) != "" {
+		roots = append(roots,
+			filepath.Join(h.homeDir, ".gemini", "handoffs"),
+			filepath.Join(h.homeDir, ".claude", "claude-swap", "handoffs"),
+			filepath.Join(h.homeDir, ".local", "state", "task-brain", "compact-anchors"),
+		)
+	}
+	return roots
+}
+
+// ValidateHandoffFile ensures an external handoff_file path is a regular non-symlink
+// file contained within one of the trusted handoff roots without control bytes.
+func (h *HandoffEngine) ValidateHandoffFile(candidate string) (string, error) {
+	path := strings.TrimSpace(candidate)
+	if path == "" {
+		return "", nil
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return "", fmt.Errorf("invalid handoff_file: control character disallowed")
+		}
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("invalid handoff_file: absolute path required")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid handoff_file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("invalid handoff_file: must be a regular non-symlink file")
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("invalid handoff_file: %w", err)
+	}
+	for _, root := range h.allowedHandoffRoots() {
+		resolvedRoot, rErr := filepath.EvalSymlinks(root)
+		if rErr != nil {
+			resolvedRoot = filepath.Clean(root)
+		}
+		rel, relErr := filepath.Rel(resolvedRoot, resolved)
+		if relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("invalid handoff_file: outside trusted handoff directories")
+}
+
 // canonical `task-brain.handoff.v5`-compatible briefs for cross-provider swaps.
 type HandoffEngine struct {
 	homeDir      string
@@ -183,14 +272,14 @@ func (h *HandoffEngine) WriteBrief(cwd, sourceProvider, targetProvider, goal, te
 
 	var b strings.Builder
 	b.WriteString("# Session Handoff (task-brain.handoff.v5)\n\n")
-	fmt.Fprintf(&b, "- **Workspace:** `%s`\n", RedactHandoffText(cwd))
-	fmt.Fprintf(&b, "- **From Provider:** `%s`\n", RedactHandoffText(sourceProvider))
-	fmt.Fprintf(&b, "- **To Provider:** `%s`\n", RedactHandoffText(targetProvider))
+	fmt.Fprintf(&b, "- **Workspace:** `%s`\n", sanitizeBriefInline(RedactHandoffText(cwd)))
+	fmt.Fprintf(&b, "- **From Provider:** `%s`\n", sanitizeBriefInline(RedactHandoffText(sourceProvider)))
+	fmt.Fprintf(&b, "- **To Provider:** `%s`\n", sanitizeBriefInline(RedactHandoffText(targetProvider)))
 	fmt.Fprintf(&b, "- **Generated At:** `%s`\n\n", now.Format(time.RFC3339))
 
 	b.WriteString("## Goal\n\n")
 	if strings.TrimSpace(goal) != "" {
-		b.WriteString(RedactHandoffText(strings.TrimSpace(goal)))
+		b.WriteString(sanitizeBriefFenceBody(RedactHandoffText(strings.TrimSpace(goal))))
 		b.WriteString("\n\n")
 	} else {
 		b.WriteString("Continue the active engineering task in this workspace from current git and task-brain state without repeating completed work.\n\n")
@@ -198,8 +287,9 @@ func (h *HandoffEngine) WriteBrief(cwd, sourceProvider, targetProvider, goal, te
 
 	if tail := strings.TrimSpace(terminalTail); tail != "" {
 		tail = truncateTailUTF8(tail, 4096)
+		tail = sanitizeBriefFenceBody(RedactHandoffText(tail))
 		b.WriteString("## Recent Terminal Context (Redacted)\n\n```text\n")
-		b.WriteString(RedactHandoffText(tail))
+		b.WriteString(tail)
 		b.WriteString("\n```\n\n")
 	}
 

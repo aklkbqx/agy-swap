@@ -275,7 +275,7 @@ func probeGitPorcelainInternal(dir string, timeout time.Duration, isWorktree boo
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "git", "-c", "gc.auto=0", "-C", dir, "--no-optional-locks", "status", "--porcelain=v2", "--branch")
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-C", dir, "--no-optional-locks", "status", "--porcelain=v2", "--branch")
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {
@@ -324,7 +324,7 @@ func probeGitPorcelainInternal(dir string, timeout time.Duration, isWorktree boo
 		} else {
 			rctx, rcancel := context.WithTimeout(context.Background(), revTimeout)
 			defer rcancel()
-			rcmd := exec.CommandContext(rctx, "git", "-c", "gc.auto=0", "-C", dir, "--no-optional-locks", "rev-parse", "--short", "HEAD")
+			rcmd := exec.CommandContext(rctx, "git", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-C", dir, "--no-optional-locks", "rev-parse", "--short", "HEAD")
 			rcmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 			if sha, err := rcmd.Output(); err == nil {
 				s := strings.TrimSpace(string(sha))

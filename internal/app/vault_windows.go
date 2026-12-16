@@ -36,14 +36,14 @@ type dataBlob struct {
 }
 
 // protectVaultValue encrypts a vault.json entry for the current Windows user
-// with DPAPI (CryptProtectData). If DPAPI is unavailable (for example under a
-// headless session with no user profile), it falls back to storing plain so
-// headless automation keeps working.
+// with DPAPI (CryptProtectData), failing closed if DPAPI is unavailable so
+// tokens are never silently written in plaintext.
 func protectVaultValue(plain string) string {
 	if plain == "" || strings.HasPrefix(plain, winVaultDPAPIPrefix) {
 		return plain
 	}
 	raw := []byte(plain)
+	defer clear(raw)
 	in := dataBlob{cbData: uint32(len(raw)), pbData: &raw[0]}
 	var out dataBlob
 	ok, _, _ := procCryptProtect.Call(
@@ -56,7 +56,7 @@ func protectVaultValue(plain string) string {
 		uintptr(unsafe.Pointer(&out)),
 	)
 	if ok == 0 || out.pbData == nil || out.cbData == 0 {
-		return plain
+		return ""
 	}
 	defer procLocalFreeVault.Call(uintptr(unsafe.Pointer(out.pbData)))
 	enc := unsafe.Slice(out.pbData, out.cbData)
@@ -74,6 +74,7 @@ func unprotectVaultValue(stored string) (string, bool) {
 	if err != nil || len(raw) == 0 {
 		return "", false
 	}
+	defer clear(raw)
 	in := dataBlob{cbData: uint32(len(raw)), pbData: &raw[0]}
 	var out dataBlob
 	ok, _, _ := procCryptUnprotect.Call(
@@ -90,7 +91,9 @@ func unprotectVaultValue(stored string) (string, bool) {
 	}
 	defer procLocalFreeVault.Call(uintptr(unsafe.Pointer(out.pbData)))
 	dec := unsafe.Slice(out.pbData, out.cbData)
-	return string(dec), len(dec) > 0
+	plain := string(dec)
+	clear(dec)
+	return plain, len(plain) > 0
 }
 
 func encodeWindowsVaultBlob(value string) ([]byte, bool) {

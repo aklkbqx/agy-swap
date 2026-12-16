@@ -159,8 +159,10 @@ func enforceHTTPSReleaseRedirects(req *http.Request, via []*http.Request) error 
 	}
 	if req != nil && req.URL != nil {
 		scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
-		if scheme != "https" && !(scheme == "http" && isLoopbackRedirectHost(req.URL.Hostname())) {
-			return fmt.Errorf("refusing non-https redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		originatedHTTP := len(via) > 0 && via[0] != nil && via[0].URL != nil && strings.EqualFold(via[0].URL.Scheme, "http")
+		allowLoopbackHTTP := originatedHTTP && scheme == "http" && isLoopbackRedirectHost(req.URL.Hostname())
+		if scheme != "https" && !allowLoopbackHTTP {
+			return fmt.Errorf("refusing non-https or downgrade redirect to %s://%s", req.URL.Scheme, req.URL.Host)
 		}
 		if len(via) > 0 && via[len(via)-1] != nil && via[len(via)-1].URL != nil {
 			prev := via[len(via)-1].URL
@@ -173,7 +175,21 @@ func enforceHTTPSReleaseRedirects(req *http.Request, via []*http.Request) error 
 	return nil
 }
 
-func clientWithRedirectPolicy(base *http.Client, noRedirect bool) *http.Client {
+func chainRedirectCheck(base func(*http.Request, []*http.Request) error, extra func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	if extra == nil {
+		return base
+	}
+	return func(req *http.Request, via []*http.Request) error {
+		if base != nil {
+			if err := base(req, via); err != nil {
+				return err
+			}
+		}
+		return extra(req, via)
+	}
+}
+
+func clientWithRedirectPolicy(base *http.Client, noRedirect bool, extraCheck func(*http.Request, []*http.Request) error) *http.Client {
 	if base == nil {
 		return nil
 	}
@@ -183,22 +199,39 @@ func clientWithRedirectPolicy(base *http.Client, noRedirect bool) *http.Client {
 		return &copied
 	}
 	if base.CheckRedirect != nil {
-		return base
+		if extraCheck == nil {
+			return base
+		}
+		copied := *base
+		copied.CheckRedirect = chainRedirectCheck(base.CheckRedirect, extraCheck)
+		return &copied
 	}
 	copied := *base
-	copied.CheckRedirect = enforceHTTPSReleaseRedirects
+	copied.CheckRedirect = chainRedirectCheck(enforceHTTPSReleaseRedirects, extraCheck)
 	return &copied
 }
 
 func (h *HTTPService) do(request *http.Request) (*http.Response, error) {
-	return h.doWithRedirectPolicy(request, false)
+	return h.doWithRedirectPolicyAndTLS(request, false, true, nil)
+}
+
+func (h *HTTPService) doStrictTLS(request *http.Request) (*http.Response, error) {
+	return h.doWithRedirectPolicyAndTLS(request, false, false, nil)
+}
+
+func (h *HTTPService) doStrictTLSWithRedirectCheck(request *http.Request, extraCheck func(*http.Request, []*http.Request) error) (*http.Response, error) {
+	return h.doWithRedirectPolicyAndTLS(request, false, false, extraCheck)
 }
 
 func (h *HTTPService) doNoRedirect(request *http.Request) (*http.Response, error) {
-	return h.doWithRedirectPolicy(request, true)
+	return h.doWithRedirectPolicyAndTLS(request, true, true, nil)
 }
 
 func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect bool) (*http.Response, error) {
+	return h.doWithRedirectPolicyAndTLS(request, noRedirect, true, nil)
+}
+
+func (h *HTTPService) doWithRedirectPolicyAndTLS(request *http.Request, noRedirect, allowInsecure bool, extraCheck func(*http.Request, []*http.Request) error) (*http.Response, error) {
 	iso := h.activeAccountTransportFor(request)
 	primary := h.client
 	dohClient := h.dohClient
@@ -210,8 +243,8 @@ func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect boo
 			dohClient = nil
 		}
 	}
-	primary = clientWithRedirectPolicy(primary, noRedirect)
-	dohClient = clientWithRedirectPolicy(dohClient, noRedirect)
+	primary = clientWithRedirectPolicy(primary, noRedirect, extraCheck)
+	dohClient = clientWithRedirectPolicy(dohClient, noRedirect, extraCheck)
 	response, err := primary.Do(request)
 	if err == nil {
 		return response, nil
@@ -223,7 +256,7 @@ func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect boo
 			}
 		}
 	}
-	if !allowInsecureTLS() || !isTLSVerifyError(err) {
+	if !allowInsecure || !allowInsecureTLS() || !isTLSVerifyError(err) {
 		return response, err
 	}
 	clone, cloneErr := cloneRequestForRetry(request)
@@ -234,7 +267,7 @@ func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect boo
 	if iso != nil {
 		insecureClient = iso.insecureClient()
 	}
-	insecureClient = clientWithRedirectPolicy(insecureClient, noRedirect)
+	insecureClient = clientWithRedirectPolicy(insecureClient, noRedirect, extraCheck)
 	if insecureClient == nil {
 		return response, err
 	}
@@ -477,20 +510,24 @@ func summarizeOAuthErrorBody(body []byte) string {
 	if trimmed == "" {
 		return ""
 	}
+	var out string
 	var parsed map[string]any
 	if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-		errCode := strings.TrimSpace(getString(parsed, "error"))
-		errDesc := strings.TrimSpace(getString(parsed, "error_description"))
+		errCode := cleanDisplayText(getString(parsed, "error"))
+		errDesc := cleanDisplayText(getString(parsed, "error_description"))
 		switch {
 		case errCode != "" && errDesc != "":
-			return errCode + ": " + errDesc
+			out = errCode + ": " + errDesc
 		case errCode != "":
-			return errCode
+			out = errCode
 		case errDesc != "":
-			return errDesc
+			out = errDesc
 		}
 	}
-	collapsed := strings.Join(strings.Fields(trimmed), " ")
+	if out == "" {
+		out = cleanDisplayText(trimmed)
+	}
+	collapsed := strings.Join(strings.Fields(out), " ")
 	if len(collapsed) > 200 {
 		return collapsed[:200]
 	}

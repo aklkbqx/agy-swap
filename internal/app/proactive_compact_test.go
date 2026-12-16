@@ -534,6 +534,7 @@ func TestProactiveQuotaPollerUsesLiveHubThrottledAndFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	stubSelfIDEHubProcess(t)
 	daemonDir := filepath.Join(a.paths.Home, ".gemini", "antigravity", "daemon")
 	if err := os.MkdirAll(daemonDir, 0o700); err != nil {
 		t.Fatal(err)

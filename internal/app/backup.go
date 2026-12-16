@@ -27,6 +27,11 @@ type encryptedBackup struct {
 	Salt       string `json:"salt"`
 	Nonce      string `json:"nonce"`
 	Ciphertext string `json:"ciphertext"`
+	AAD        bool   `json:"aad,omitempty"`
+}
+
+func backupEnvelopeAAD(schema int, kdf, salt string) []byte {
+	return []byte(fmt.Sprintf("agy-backup|v%d|%s|%s", schema, kdf, salt))
 }
 
 func backupKey(passphrase string, salt []byte) []byte {
@@ -52,6 +57,7 @@ func encryptBackup(passphrase string, plaintext []byte) (encryptedBackup, error)
 	if err != nil {
 		return encryptedBackup{}, err
 	}
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return encryptedBackup{}, err
@@ -64,8 +70,10 @@ func encryptBackup(passphrase string, plaintext []byte) (encryptedBackup, error)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return encryptedBackup{}, err
 	}
-	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
-	return encryptedBackup{Schema: 2, Encrypted: true, KDF: "pbkdf2-sha256-600k", Salt: base64.StdEncoding.EncodeToString(salt), Nonce: base64.StdEncoding.EncodeToString(nonce), Ciphertext: base64.StdEncoding.EncodeToString(ciphertext)}, nil
+	saltB64 := base64.StdEncoding.EncodeToString(salt)
+	aad := backupEnvelopeAAD(2, "pbkdf2-sha256-600k", saltB64)
+	ciphertext := gcm.Seal(nil, nonce, plaintext, aad)
+	return encryptedBackup{Schema: 2, Encrypted: true, KDF: "pbkdf2-sha256-600k", Salt: saltB64, Nonce: base64.StdEncoding.EncodeToString(nonce), Ciphertext: base64.StdEncoding.EncodeToString(ciphertext), AAD: true}, nil
 }
 
 func decryptBackup(passphrase string, envelope encryptedBackup) ([]byte, error) {
@@ -96,6 +104,7 @@ func decryptBackup(passphrase string, envelope encryptedBackup) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -104,7 +113,11 @@ func decryptBackup(passphrase string, envelope encryptedBackup) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	aad := backupEnvelopeAAD(envelope.Schema, envelope.KDF, envelope.Salt)
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
+	if err != nil && !envelope.AAD {
+		plaintext, err = gcm.Open(nil, nonce, ciphertext, nil)
+	}
 	if err != nil {
 		return nil, errors.New("wrong passphrase or corrupted backup")
 	}
@@ -157,6 +170,7 @@ func (a *Application) promptBackupPassphrase(confirm bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(first)
 	pass := string(first)
 	if confirm {
 		fmt.Fprint(a.Err, "Confirm passphrase: ")
@@ -165,6 +179,7 @@ func (a *Application) promptBackupPassphrase(confirm bool) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		defer clear(second)
 		if pass != string(second) {
 			return "", errors.New("passphrases do not match")
 		}
@@ -185,12 +200,16 @@ func isEncryptedBackupFile(path string) bool {
 
 func (a *Application) backupPassphrase(opts extendedOptions) (string, error) {
 	if !opts.PassphraseStdin {
+		if strings.TrimSpace(opts.Passphrase) != "" && a != nil && a.Err != nil && !opts.JSON {
+			fmt.Fprintln(a.Err, "Warning: passing --passphrase on the command line may expose secrets in process listings; prefer --passphrase-stdin or interactive prompt.")
+		}
 		return opts.Passphrase, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(a.In, maxTokenBytes+1))
 	if err != nil {
 		return "", err
 	}
+	defer clear(data)
 	if len(data) > maxTokenBytes {
 		return "", errors.New("passphrase input exceeds limit")
 	}
@@ -257,6 +276,9 @@ func (a *Application) cmdBackup(ctx context.Context, opts extendedOptions, posit
 			}
 			fmt.Fprintln(a.Out, string(output))
 			return 0
+		}
+		if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return a.extendedError("backup export", opts, errors.New("refusing to write backup through symlink"))
 		}
 		if err := atomicWrite(target, append(output, '\n'), 0o600); err != nil {
 			return a.extendedError("backup export", opts, err)

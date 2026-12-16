@@ -141,9 +141,23 @@ func (g *GenericAdapter) Swap(_ context.Context, req SwapRequest) (SwapResult, e
 }
 
 func (g *GenericAdapter) BuildIsolatedLaunch(account string, extraArgs []string) ([]string, map[string]string, error) {
+	if _, err := ValidateCLIArg("provider binary", g.spec.Binary, true); err != nil {
+		return nil, nil, err
+	}
 	argv := []string{g.spec.Binary}
-	if g.spec.ProfileArg != "" && strings.TrimSpace(account) != "" && account != "default" {
-		argv = append(argv, g.spec.ProfileArg, strings.TrimSpace(account))
+	acct := strings.TrimSpace(account)
+	if g.spec.ProfileArg != "" && acct != "" && acct != "default" {
+		cleanAcct, err := ValidateCLIArg("profile", acct, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		cleanFlag, flagErr := ValidateCLIArg("profile_arg", g.spec.ProfileArg, false)
+		if flagErr != nil {
+			return nil, nil, flagErr
+		}
+		argv = append(argv, cleanFlag, cleanAcct)
+	} else if err := RejectControlChars("account", acct); err != nil {
+		return nil, nil, err
 	}
 	argv = append(argv, extraArgs...)
 	return argv, nil, nil
@@ -190,6 +204,9 @@ func LoadGenericSpecs(homeDir, agyConfigDir string) []GenericProviderSpec {
 				continue
 			}
 			spec.ID = id
+			if !isValidGenericSpec(&spec) {
+				continue
+			}
 			seen[id] = true
 			out = append(out, spec)
 		}
@@ -206,6 +223,43 @@ func LoadGenericSpecs(homeDir, agyConfigDir string) []GenericProviderSpec {
 		}
 	}
 	return out
+}
+
+// isValidGenericSpec validates declarative provider config entries against flag/env/control injection.
+func isValidGenericSpec(spec *GenericProviderSpec) bool {
+	if spec == nil {
+		return false
+	}
+	if strings.TrimSpace(spec.Binary) == "" {
+		spec.Binary = spec.ID
+	}
+	if strings.ContainsAny(spec.Binary, " \t") {
+		return false
+	}
+	if _, err := ValidateCLIArg("binary", spec.Binary, true); err != nil {
+		return false
+	}
+	if strings.TrimSpace(spec.ProfileArg) != "" {
+		if strings.ContainsAny(spec.ProfileArg, " \t") || RejectControlChars("profile_arg", spec.ProfileArg) != nil {
+			return false
+		}
+	}
+	if strings.TrimSpace(spec.EnvKey) != "" && !ValidateEnvKey(strings.TrimSpace(spec.EnvKey)) {
+		return false
+	}
+	for _, rarg := range spec.ResumeArgs {
+		if RejectControlChars("resume_arg", rarg) != nil {
+			return false
+		}
+	}
+	cleanProfiles := make([]string, 0, len(spec.Profiles))
+	for _, prof := range spec.Profiles {
+		if clean, err := ValidateCLIArg("profile", prof, true); err == nil {
+			cleanProfiles = append(cleanProfiles, clean)
+		}
+	}
+	spec.Profiles = cleanProfiles
+	return true
 }
 
 // ErrProviderNotFound is returned when an unknown provider ID is requested.

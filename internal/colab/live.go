@@ -374,14 +374,36 @@ func ParseSessionsOutput(output string) ([]GPURental, bool) {
 	return rentals, true
 }
 
+const maxColabCommandOutputBytes = 2 << 20
+
+type cappedOutputBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedOutputBuffer) Write(p []byte) (int, error) {
+	if c.max <= 0 {
+		return len(p), nil
+	}
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 func invokeRunner(ctx context.Context, cfg Config, args []string, env []string, runner CommandRunner) (string, string, int, error) {
 	if runner != nil {
 		return runner(ctx, cfg.ColabBin, args, env)
 	}
 	cmd := exec.CommandContext(ctx, cfg.ColabBin, args...)
 	cmd.Env = env
-	var stdoutBuf bytes.Buffer
-	var stderrBuf bytes.Buffer
+	stdoutBuf := cappedOutputBuffer{max: maxColabCommandOutputBytes}
+	stderrBuf := cappedOutputBuffer{max: maxColabCommandOutputBytes}
 	cmd.Stdout = &stdoutBuf
 	cmd.Stderr = &stderrBuf
 
@@ -398,7 +420,7 @@ func invokeRunner(ctx context.Context, cfg Config, args []string, env []string, 
 			runErr = fmt.Errorf("%w (%w)", ctxErr, runErr)
 		}
 	}
-	return stdoutBuf.String(), stderrBuf.String(), exitCode, runErr
+	return stdoutBuf.buf.String(), stderrBuf.buf.String(), exitCode, runErr
 }
 
 func envKeyMatch(have string, wants ...string) bool {

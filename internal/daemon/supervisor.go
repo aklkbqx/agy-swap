@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -179,9 +180,9 @@ func (s *Supervisor) TogglePaneAutoSwap(ctx context.Context, req AutoSwapRequest
 	if s.hc == nil || !s.hc.Available() {
 		return errors.New("herdr-core (hc) is unavailable")
 	}
-	tid := strings.TrimSpace(req.TerminalID)
-	if tid == "" {
-		return errors.New("terminal_id is required for pane-scoped auto-swap toggle")
+	tid, err := providers.ValidateCLIArg("terminal_id", req.TerminalID, true)
+	if err != nil {
+		return errors.New("terminal_id is required and must be valid for pane-scoped auto-swap toggle")
 	}
 	val := "off"
 	if req.Enabled {
@@ -192,6 +193,9 @@ func (s *Supervisor) TogglePaneAutoSwap(ctx context.Context, req AutoSwapRequest
 		cleaned := make([]string, 0, len(req.FailoverChain))
 		for _, p := range req.FailoverChain {
 			if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+				if err := providers.RejectControlChars("failover_chain", p); err != nil {
+					return err
+				}
 				cleaned = append(cleaned, p)
 			}
 		}
@@ -240,6 +244,9 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		return HandoffResult{}, err
 	}
 	targetAccount := resolveHandoffTargetAccount(ctx, adapter, req.TargetAccount)
+	if err := providers.RejectControlChars("target_account", targetAccount); err != nil {
+		return HandoffResult{}, err
+	}
 
 	prompt := fmt.Sprintf("Read %s immediately and continue the active task from current workspace state without repeating completed work.", handoffFile)
 	argv, env, err := buildProviderHandoffArgv(adapter, targetProvider, targetAccount, prompt)
@@ -312,8 +319,21 @@ func (s *Supervisor) resolveHandoffSource(ctx context.Context, req HandoffReques
 
 func (s *Supervisor) ensureHandoffBrief(cwd, sourceProvider, targetProvider, existingFile, goal, terminalTail string) (string, error) {
 	handoffFile := strings.TrimSpace(existingFile)
-	if handoffFile != "" || s.handoff == nil {
+	if handoffFile != "" {
+		if err := providers.RejectControlChars("handoff_file", handoffFile); err != nil {
+			return "", err
+		}
+		if s.handoff != nil {
+			return s.handoff.ValidateHandoffFile(handoffFile)
+		}
+		info, err := os.Lstat(handoffFile)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", errors.New("invalid handoff_file: must be a regular non-symlink file")
+		}
 		return handoffFile, nil
+	}
+	if s.handoff == nil {
+		return "", nil
 	}
 	written, err := s.handoff.WriteBrief(cwd, sourceProvider, targetProvider, goal, terminalTail)
 	if err != nil {
@@ -415,7 +435,11 @@ func (s *Supervisor) executeInPlaceHandoff(ctx context.Context, terminalID strin
 	if err := s.hc.SetLabels(ctx, terminalID, labels); err != nil {
 		return err
 	}
-	return s.hc.Send(ctx, terminalID, formatShellCommand(argv))
+	cmdLine, err := formatCheckedShellCommand(argv)
+	if err != nil {
+		return err
+	}
+	return s.hc.Send(ctx, terminalID, cmdLine)
 }
 
 func (s *Supervisor) waitForIdleShell(ctx context.Context, terminalID string) error {
@@ -808,7 +832,11 @@ func withLaunchEnv(argv []string, env map[string]string) []string {
 		i := 1
 		for i < len(argv) {
 			if eq := strings.IndexByte(argv[i], '='); eq > 0 {
-				merged[argv[i][:eq]] = argv[i][eq+1:]
+				k := argv[i][:eq]
+				v := argv[i][eq+1:]
+				if providers.ValidateEnvKey(k) && providers.RejectControlChars("env value", v) == nil {
+					merged[k] = v
+				}
 				i++
 				continue
 			}
@@ -817,7 +845,7 @@ func withLaunchEnv(argv []string, env map[string]string) []string {
 		rest = argv[i:]
 	}
 	for k, v := range env {
-		if strings.TrimSpace(k) != "" {
+		if providers.ValidateEnvKey(k) && providers.RejectControlChars("env value", v) == nil {
 			merged[k] = v
 		}
 	}
@@ -836,6 +864,17 @@ func withLaunchEnv(argv []string, env map[string]string) []string {
 	}
 	out = append(out, rest...)
 	return out
+}
+
+func formatCheckedShellCommand(argv []string) (string, error) {
+	quoted := make([]string, len(argv))
+	for i, arg := range argv {
+		if err := providers.RejectControlChars("launch argv", arg); err != nil {
+			return "", err
+		}
+		quoted[i] = shQuote(arg)
+	}
+	return strings.Join(quoted, " "), nil
 }
 
 func formatShellCommand(argv []string) string {

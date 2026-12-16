@@ -22,7 +22,13 @@ func startSession(ctx context.Context, binary, tempRoot string) (*session, error
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, binary)
-	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TERM=xterm-256color", "LANG=C.UTF-8"}
+	cmd.Env = []string{
+		"HOME=" + home,
+		"PATH=/usr/bin:/bin",
+		"TERM=xterm-256color",
+		"LANG=C.UTF-8",
+		"AGY_SWAP_NO_UPDATE_CHECK=1",
+	}
 	cmd.Dir = home
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 80})
 	if err != nil {
@@ -40,7 +46,7 @@ func (s *session) Close() {
 	s.once.Do(func() {
 		_ = s.ptmx.Close()
 		if s.cmd.Process != nil {
-			_ = s.cmd.Process.Kill()
+			killSessionProcessGroup(s.cmd)
 			_ = s.cmd.Wait()
 		}
 		_ = os.RemoveAll(s.home)

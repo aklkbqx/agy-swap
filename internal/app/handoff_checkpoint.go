@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -8,6 +9,41 @@ import (
 	"strings"
 	"time"
 )
+
+const maxGitCommandOutputBytes = 2 << 20 // 2 MiB hard stdout cap per git call
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.max <= 0 {
+		return len(p), nil
+	}
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runGitBounded(ctx context.Context, gitBin, dir string, maxBytes int, args ...string) (string, error) {
+	fullArgs := make([]string, 0, len(args)+5)
+	fullArgs = append(fullArgs, "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", dir)
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, gitBin, fullArgs...)
+	out := limitedBuffer{max: maxBytes}
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	return out.buf.String(), nil
+}
 
 func isCheckpointTopHeading(trimmed string) bool {
 	return strings.HasPrefix(trimmed, "# ") || strings.HasPrefix(trimmed, "## ")
@@ -281,22 +317,22 @@ func collectCompactGitStateForFiles(cwd string, editedFiles []string) compactGit
 	runGit := func(args ...string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		out, cmdErr := exec.CommandContext(ctx, gitBin, append([]string{"-C", cwd}, args...)...).Output()
+		out, cmdErr := runGitBounded(ctx, gitBin, cwd, maxGitCommandOutputBytes, args...)
 		if cmdErr != nil {
 			return ""
 		}
-		return strings.TrimSpace(string(out))
+		return strings.TrimSpace(out)
 	}
 
 	branch := runGit("branch", "--show-current")
-	recentLog := runGit("log", "-n", "3", "--oneline")
-	stagedStat := runGit("diff", "--cached", "--stat")
-	diffStat := runGit("diff", "--stat")
+	recentLog := runGit("log", "-n", "3", "--oneline", "--no-ext-diff", "--no-textconv")
+	stagedStat := runGit("diff", "--cached", "--stat", "--no-ext-diff", "--no-textconv")
+	diffStat := runGit("diff", "--stat", "--no-ext-diff", "--no-textconv")
 	statusShort := runGit("status", "--short")
 
 	var parts []string
 	if recentLog != "" {
-		parts = append(parts, "Recent commits (`git log -n 3 --oneline`):\n```text\n"+recentLog+"\n```")
+		parts = append(parts, "Recent commits (`git log -n 3 --oneline`):\n```text\n"+sanitizeMarkdownFenceBody(recentLog)+"\n```")
 	}
 	if stagedStat != "" {
 		parts = append(parts, formatCappedGitBlock("Staged diff stat (`git diff --cached --stat`):", stagedStat, 20, true))
@@ -310,18 +346,18 @@ func collectCompactGitStateForFiles(cwd string, editedFiles []string) compactGit
 
 	var scopedDiff string
 	if safePaths := filterRepoRelativeGitPaths(cwd, editedFiles); len(safePaths) > 0 {
-		diffArgs := append([]string{"diff", "-U2", "--"}, safePaths...)
+		diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "-U2", "--"}, safePaths...)
 		if rawDiff := runGit(diffArgs...); rawDiff != "" {
 			scopedDiff = truncateUTF8(rawDiff, maxHandoffContextDiffBytes)
 			preview := truncateUTF8(rawDiff, maxHandoffDiffBytes)
-			parts = append(parts, "Scoped diff (`git diff -U2 -- <edited-files>`):\n```diff\n"+preview+"\n```")
+			parts = append(parts, "Scoped diff (`git diff -U2 -- <edited-files>`):\n```diff\n"+sanitizeMarkdownFenceBody(preview)+"\n```")
 		}
 	}
 	return compactGitState{branch: branch, body: strings.Join(parts, "\n\n"), scopedDiff: scopedDiff}
 }
 
 func formatCappedGitBlock(title, content string, maxLines int, keepLastSummary bool) string {
-	lines := strings.Split(content, "\n")
+	lines := strings.Split(sanitizeMarkdownFenceBody(content), "\n")
 	if len(lines) > maxLines {
 		if keepLastSummary {
 			summary := lines[len(lines)-1]
@@ -351,8 +387,13 @@ func filterRepoRelativeGitPaths(cwd string, editedFiles []string) []string {
 				continue
 			}
 			p = filepath.ToSlash(rel)
+		} else {
+			p = filepath.ToSlash(filepath.Clean(filepath.FromSlash(p)))
 		}
-		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, "../") || p == ".." {
+		if p == "." || p == ".." || strings.HasPrefix(p, "-") || strings.HasPrefix(p, "../") {
+			continue
+		}
+		if isDeniedWorktreePath(p) {
 			continue
 		}
 		if !seen[p] {

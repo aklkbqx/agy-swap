@@ -12,6 +12,21 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/daemon/providers"
 )
 
+func validateHCAddress(addr string) (string, error) {
+	return providers.ValidateCLIArg("terminal address", addr, true)
+}
+
+func validateHCLabel(key, val string) error {
+	cleanKey, err := providers.ValidateCLIArg("label key", key, true)
+	if err != nil {
+		return err
+	}
+	if strings.ContainsAny(cleanKey, "=\t \r\n") {
+		return fmt.Errorf("invalid label key %q", cleanKey)
+	}
+	return providers.RejectControlChars("label value", val)
+}
+
 // HCForeground models the `foreground` process descriptor returned by `hc get <addr> --json`.
 type HCForeground struct {
 	PID  int      `json:"pid,omitempty"`
@@ -241,11 +256,15 @@ func (c *ExecHCClient) enrichLiveTerminals(ctx context.Context, summaries []HCTe
 }
 
 func (c *ExecHCClient) GetTerminal(ctx context.Context, addr string) (HCTerminal, error) {
+	cleanAddr, err := validateHCAddress(addr)
+	if err != nil {
+		return HCTerminal{}, err
+	}
 	bin, err := c.resolveBin()
 	if err != nil {
 		return HCTerminal{}, err
 	}
-	stdout, stderr, code, runErr := c.runner.Run(ctx, bin, "get", addr, "--json")
+	stdout, stderr, code, runErr := c.runner.Run(ctx, bin, "get", cleanAddr, "--json")
 	if runErr != nil || code != 0 {
 		return HCTerminal{}, fmt.Errorf("hc get %s failed (exit %d): %s", addr, code, strings.TrimSpace(string(stderr)))
 	}
@@ -260,17 +279,24 @@ func (c *ExecHCClient) SetLabels(ctx context.Context, addr string, labels map[st
 	if len(labels) == 0 {
 		return nil
 	}
+	cleanAddr, err := validateHCAddress(addr)
+	if err != nil {
+		return err
+	}
 	bin, err := c.resolveBin()
 	if err != nil {
 		return err
 	}
 	keys := make([]string, 0, len(labels))
 	for k := range labels {
+		if err := validateHCLabel(k, labels[k]); err != nil {
+			return err
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	args := make([]string, 0, 2+len(keys))
-	args = append(args, "label", addr)
+	args = append(args, "label", cleanAddr)
 	for _, k := range keys {
 		args = append(args, fmt.Sprintf("%s=%s", k, labels[k]))
 	}
@@ -282,11 +308,18 @@ func (c *ExecHCClient) SetLabels(ctx context.Context, addr string, labels map[st
 }
 
 func (c *ExecHCClient) Send(ctx context.Context, addr, text string) error {
+	cleanAddr, err := validateHCAddress(addr)
+	if err != nil {
+		return err
+	}
+	if err := providers.RejectControlChars("hc send text", text); err != nil {
+		return err
+	}
 	bin, err := c.resolveBin()
 	if err != nil {
 		return err
 	}
-	_, stderr, code, runErr := c.runner.Run(ctx, bin, "send", addr, "--", text)
+	_, stderr, code, runErr := c.runner.Run(ctx, bin, "send", cleanAddr, "--", text)
 	if runErr != nil || code != 0 {
 		return fmt.Errorf("hc send failed (exit %d): %s", code, strings.TrimSpace(string(stderr)))
 	}
@@ -294,11 +327,15 @@ func (c *ExecHCClient) Send(ctx context.Context, addr, text string) error {
 }
 
 func (c *ExecHCClient) Interrupt(ctx context.Context, addr string) error {
+	cleanAddr, err := validateHCAddress(addr)
+	if err != nil {
+		return err
+	}
 	bin, err := c.resolveBin()
 	if err != nil {
 		return err
 	}
-	_, stderr, code, runErr := c.runner.Run(ctx, bin, "interrupt", addr)
+	_, stderr, code, runErr := c.runner.Run(ctx, bin, "interrupt", cleanAddr)
 	if runErr != nil || code != 0 {
 		return fmt.Errorf("hc interrupt failed (exit %d): %s", code, strings.TrimSpace(string(stderr)))
 	}
@@ -306,6 +343,10 @@ func (c *ExecHCClient) Interrupt(ctx context.Context, addr string) error {
 }
 
 func (c *ExecHCClient) Read(ctx context.Context, addr string, lines int) (string, error) {
+	cleanAddr, err := validateHCAddress(addr)
+	if err != nil {
+		return "", err
+	}
 	bin, err := c.resolveBin()
 	if err != nil {
 		return "", err
@@ -313,7 +354,7 @@ func (c *ExecHCClient) Read(ctx context.Context, addr string, lines int) (string
 	if lines <= 0 {
 		lines = 40
 	}
-	stdout, stderr, code, runErr := c.runner.Run(ctx, bin, "read", addr, "--lines", fmt.Sprintf("%d", lines))
+	stdout, stderr, code, runErr := c.runner.Run(ctx, bin, "read", cleanAddr, "--lines", fmt.Sprintf("%d", lines))
 	if runErr != nil || code != 0 {
 		return "", fmt.Errorf("hc read failed (exit %d): %s", code, strings.TrimSpace(string(stderr)))
 	}
@@ -330,10 +371,16 @@ func (c *ExecHCClient) RunBackground(ctx context.Context, cwd string, argv []str
 	}
 	args := []string{"run", "--bg", "--keep", "--json"}
 	if strings.TrimSpace(cwd) != "" {
+		if err := providers.RejectControlChars("cwd", cwd); err != nil {
+			return "", err
+		}
 		args = append(args, "--cwd", cwd)
 	}
 	keys := make([]string, 0, len(labels))
 	for k := range labels {
+		if err := validateHCLabel(k, labels[k]); err != nil {
+			return "", err
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)

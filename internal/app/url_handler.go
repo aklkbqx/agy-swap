@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/hudipc"
 )
@@ -207,7 +209,51 @@ func (a *Application) logClickDebug(supPID int, component, event, outcome, reaso
 	})
 }
 
+const (
+	openURLRateLimitMax     = 20
+	openURLRateLimitWindow  = 10 * time.Second
+	supervisorSessionMaxAge = 24 * time.Hour
+)
+
+func allowOpenURLInvoke(swapDir string, now time.Time) bool {
+	if strings.TrimSpace(swapDir) == "" {
+		return true
+	}
+	dir := filepath.Join(swapDir, "journals")
+	if err := ensurePrivateDir(dir); err != nil {
+		return true
+	}
+	path := filepath.Join(dir, ".open-url-rate.json")
+	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	var hits []int64
+	if raw, err := os.ReadFile(path); err == nil {
+		if uErr := json.Unmarshal(raw, &hits); uErr != nil {
+			hits = nil // reset corrupt rate-limit state to fail safe without panicking
+		}
+	}
+	cutoff := now.Add(-openURLRateLimitWindow).UnixNano()
+	kept := make([]int64, 0, len(hits)+1)
+	for _, ts := range hits {
+		if ts >= cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= openURLRateLimitMax {
+		return false
+	}
+	kept = append(kept, now.UnixNano())
+	if payload, mErr := json.Marshal(kept); mErr == nil {
+		_ = atomicWrite(path, payload, 0o600)
+	}
+	return true
+}
+
 func (a *Application) cmdOpenURL(ctx context.Context, opts extendedOptions, positional []string) int {
+	if len(positional) == 0 && len(opts.RunArgs) > 0 {
+		positional = opts.RunArgs
+	}
 	rawURL := ""
 	if len(positional) > 0 {
 		rawURL = positional[0]
@@ -223,6 +269,12 @@ func (a *Application) cmdOpenURL(ctx context.Context, opts extendedOptions, posi
 			"arg_count": len(positional),
 		})
 		return a.extendedError("_open-url", opts, errors.New("usage: agy-swap _open-url <agy-swap://...>"))
+	}
+	if !allowOpenURLInvoke(a.paths.ConfigDir, autoSwapNow()) {
+		a.logClickDebug(0, "url", "rate_limited", "error", "rate_limit_exceeded", map[string]any{
+			"url_redacted": redactedURL,
+		})
+		return a.extendedError("_open-url", opts, errors.New("click URL dispatch rate-limited; retry shortly"))
 	}
 	act, err := hudipc.ParseClickURL(positional[0])
 	if err != nil {
@@ -272,6 +324,17 @@ func (a *Application) inspectLiveSupervisorSessionForPID(pid int) (alive, sessFo
 	if !rec.SupportsManualSwitch {
 		return true, true, rec, false, "legacy_supervisor_no_manual_switch"
 	}
+	if rawUpd := strings.TrimSpace(rec.UpdatedAt); rawUpd != "" {
+		if ts, err := time.Parse(time.RFC3339Nano, rawUpd); err == nil {
+			if age := time.Since(ts); age > supervisorSessionMaxAge {
+				return true, true, rec, false, "session_state_stale"
+			}
+		} else if ts, err := time.Parse(time.RFC3339, rawUpd); err == nil {
+			if age := time.Since(ts); age > supervisorSessionMaxAge {
+				return true, true, rec, false, "session_state_stale"
+			}
+		}
+	}
 	return true, true, rec, true, "ok"
 }
 
@@ -286,8 +349,9 @@ func (a *Application) dispatchURLCancel(opts extendedOptions, act hudipc.ClickAc
 		"alive":                  alive,
 		"session_found":          sessFound,
 		"supports_manual_switch": rec.SupportsManualSwitch,
-		"session_account":        rec.Account,
+		"session_account_key":    hudipc.AccountKey(rec.Account),
 		"session_state":          rec.State,
+		"account_key":            act.AccountKey,
 	})
 	if !eligible {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_cancel", "skipped", supReason, map[string]any{
@@ -344,9 +408,9 @@ func (a *Application) dispatchURLSwitch(ctx context.Context, opts extendedOption
 		"alive":                  alive,
 		"session_found":          sessFound,
 		"supports_manual_switch": rec.SupportsManualSwitch,
-		"session_account":        rec.Account,
+		"session_account_key":    hudipc.AccountKey(rec.Account),
 		"session_state":          rec.State,
-		"target_email":           targetEmail,
+		"account_key":            act.AccountKey,
 		"target_alias":           targetAlias,
 	})
 
@@ -366,21 +430,19 @@ func (a *Application) dispatchURLSupervisedSwitch(opts extendedOptions, act hudi
 	}
 	if err := hudipc.WriteSwitchRequest(a.paths.ConfigDir, act.SupervisorPID, req); err != nil {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_supervised", "error", err.Error(), map[string]any{
-			"request_id":   req.RequestID,
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"write_err":    err.Error(),
+			"request_id":  req.RequestID,
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
+			"write_err":   err.Error(),
 		})
 		return a.extendedError("_open-url", opts, err)
 	}
 	sigErr := signalSupervisorManualSwitch(act.SupervisorPID)
 	a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_supervised", "ok", "", map[string]any{
-		"request_id":   req.RequestID,
-		"account_key":  act.AccountKey,
-		"target_email": targetEmail,
-		"alias":        targetAlias,
-		"signal_err":   errText(sigErr),
+		"request_id":  req.RequestID,
+		"account_key": act.AccountKey,
+		"alias":       targetAlias,
+		"signal_err":  errText(sigErr),
 	})
 	if opts.JSON {
 		return a.extendedResult("_open-url", opts, map[string]any{
@@ -397,62 +459,55 @@ func (a *Application) dispatchURLDiskSwitch(ctx context.Context, opts extendedOp
 	accounts, err := a.store.Load(false)
 	if err != nil || accounts == nil {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_store_unavailable", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"err":          errText(err),
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
+			"err":         errText(err),
 		})
 		return a.extendedError("_open-url", opts, errors.New("account store unavailable"))
 	}
 	acc, exists := accounts.Get(targetEmail)
 	if !exists || acc == nil {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_missing_from_store", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
 		})
 		return a.extendedError("_open-url", opts, errors.New("target account missing from store"))
 	}
 	if accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_requires_reauth", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
 		})
 		return a.extendedError("_open-url", opts, fmt.Errorf("target account %s requires re-authentication", targetEmail))
 	}
 	if _, inelig := accountEligibility(acc); inelig {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_ineligible", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
 		})
 		return a.extendedError("_open-url", opts, fmt.Errorf("target account %s is ineligible", targetEmail))
 	}
 	tok, tokErr := a.accountToken(ctx, acc)
 	if tokErr != nil || strings.TrimSpace(tok) == "" {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "token_load_failed", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"err":          errText(tokErr),
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
+			"err":         errText(tokErr),
 		})
 		return a.extendedError("_open-url", opts, fmt.Errorf("failed to read credentials for %s", targetEmail))
 	}
 	if !a.applyAccountWithModeManual(ctx, tok, targetEmail, "", true) {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "apply_credentials_failed", map[string]any{
-			"account_key":  act.AccountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"apply_ok":     false,
+			"account_key": act.AccountKey,
+			"alias":       targetAlias,
+			"apply_ok":    false,
 		})
 		return a.extendedError("_open-url", opts, fmt.Errorf("failed to switch disk credentials to %s", targetEmail))
 	}
 	a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "ok", supReason, map[string]any{
-		"account_key":  act.AccountKey,
-		"target_email": targetEmail,
-		"alias":        targetAlias,
-		"apply_ok":     true,
+		"account_key": act.AccountKey,
+		"alias":       targetAlias,
+		"apply_ok":    true,
 	})
 	_ = hudipc.WriteLastDiskSwitch(a.paths.ConfigDir, hudipc.LastDiskSwitch{
 		AccountKey: act.AccountKey,
@@ -466,6 +521,6 @@ func (a *Application) dispatchURLDiskSwitch(ctx context.Context, opts extendedOp
 			"alias":       targetAlias,
 		}, nil)
 	}
-	fmt.Fprintf(a.Out, "Switched active account to %s (%s). Restart agy or run inside agy-swap for live session swap.\n", targetAlias, targetEmail)
+	fmt.Fprintf(a.Out, "Switched active account to %s (%s). Restart agy or run inside agy-swap for live session swap.\n", cleanDisplayText(targetAlias), cleanDisplayText(targetEmail))
 	return 0
 }

@@ -34,6 +34,10 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir "$stage/assets"
+ldflags="-s -w -X main.version=$version -X main.buildID=$build_id"
+if [ -n "${AGY_SWAP_RELEASE_PUBKEY:-}" ]; then
+  ldflags="$ldflags -X github.com/aklkbqx/agy-swap/v3/internal/app.releaseSigningPubKeyB64=$AGY_SWAP_RELEASE_PUBKEY"
+fi
 for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   platform=${target%/*}
   arch=${target#*/}
@@ -46,13 +50,16 @@ for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 wi
     MACOSX_DEPLOYMENT_TARGET=13.0 \
     CGO_CFLAGS="-mmacosx-version-min=13.0" \
     CGO_LDFLAGS="-mmacosx-version-min=13.0" \
-    CGO_ENABLED=1 GOOS="$platform" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$version -X main.buildID=$build_id" -o "$asset" ./cmd/agy-swap
+    CGO_ENABLED=1 GOOS="$platform" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$asset" ./cmd/agy-swap
   else
-    CGO_ENABLED="$cgo" GOOS="$platform" GOARCH="$arch" go build -trimpath -ldflags "-s -w -X main.version=$version -X main.buildID=$build_id" -o "$asset" ./cmd/agy-swap
+    CGO_ENABLED="$cgo" GOOS="$platform" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$asset" ./cmd/agy-swap
   fi
   printf 'Built %s\n' "$asset"
 done
 go run ./cmd/releasetool checksums "$stage/assets"
+if [ -n "${AGY_SWAP_SIGNING_KEY_FILE:-}" ] && [ -r "${AGY_SWAP_SIGNING_KEY_FILE:-}" ]; then
+  go run ./cmd/releasetool sign-checksums "$stage/assets/checksums.txt" "$AGY_SWAP_SIGNING_KEY_FILE" "$stage/assets/checksums.txt.sig"
+fi
 go run ./cmd/releasetool verify-assets "$version" "$stage/assets"
 go run ./cmd/releasetool verify-builds "$version" "$stage/assets" .
 go run ./cmd/releasetool verify-version "$version" install.sh

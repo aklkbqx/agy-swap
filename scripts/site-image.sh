@@ -12,7 +12,7 @@ container=agy-swap-site-local
 
 smoke() { # IMAGE VERSION
   docker rm -f "$container" >/dev/null 2>&1 || true
-  docker run -d --rm --name "$container" --platform linux/amd64 -p "127.0.0.1:$port:80" "$1" >/dev/null
+  docker run -d --rm --name "$container" --platform linux/amd64 -p "127.0.0.1:$port:8080" "$1" >/dev/null
   base="http://127.0.0.1:$port"
   tries=0
   until curl -fsS "$base/healthz" >/dev/null 2>&1; do

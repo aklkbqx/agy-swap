@@ -8,6 +8,7 @@ package app
 int storeSecret(const char *service, const char *account, const void *secret, long size);
 int loadSecret(const char *service, const char *account, void **out, long *size);
 int deleteSecret(const char *service, const char *account);
+void zeroAndFreeSecret(void *ptr, long size);
 */
 import "C"
 
@@ -31,6 +32,7 @@ func keychainSet(ctx context.Context, service, account, token string) bool {
 	defer C.free(unsafe.Pointer(s))
 	defer C.free(unsafe.Pointer(a))
 	data := []byte(token)
+	defer clear(data)
 	return C.storeSecret(s, a, unsafe.Pointer(&data[0]), C.long(len(data))) != 0
 }
 
@@ -50,7 +52,7 @@ func keychainGet(ctx context.Context, service, account string) string {
 	if C.loadSecret(s, a, &buffer, &size) == 0 { //nolint:gocritic // cgo call result, not a self-comparison
 		return ""
 	}
-	defer C.free(buffer)
+	defer C.zeroAndFreeSecret(buffer, size)
 	return strings.TrimSpace(string(C.GoBytes(buffer, C.int(size))))
 }
 

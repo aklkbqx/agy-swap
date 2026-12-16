@@ -18,8 +18,18 @@ import (
 	"time"
 )
 
+func stubSelfIDEHubProcess(t *testing.T) {
+	t.Helper()
+	prevHubCheck := ideHubProcessCheck
+	ideHubProcessCheck = func(pid int) bool { return pid == os.Getpid() }
+	t.Cleanup(func() {
+		ideHubProcessCheck = prevHubCheck
+	})
+}
+
 func setupFakeLocalHub(t *testing.T, handler http.HandlerFunc) (home string, server *httptest.Server) {
 	t.Helper()
+	stubSelfIDEHubProcess(t)
 	t.Cleanup(func() {
 		if localHubTransport != nil {
 			localHubTransport.CloseIdleConnections()

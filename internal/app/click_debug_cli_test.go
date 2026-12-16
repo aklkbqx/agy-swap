@@ -13,6 +13,7 @@ import (
 )
 
 func TestClickDebugSnapshotFiltersAndClear(t *testing.T) {
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "1")
 	origNow := autoSwapNow
 	origAlive := sessionProcessAliveFunc
 	now := time.Date(2026, 12, 8, 17, 0, 0, 0, time.UTC)

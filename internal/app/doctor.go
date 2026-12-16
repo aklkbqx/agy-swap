@@ -328,7 +328,7 @@ func readIDEAccountTelemetryEnabled(home string) (bool, bool) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		out, err := exec.CommandContext(ctx, sqliteBin, "-readonly", "-cmd", ".timeout 1000", dbPath,
+		out, err := exec.CommandContext(ctx, sqliteBin, "-init", "/dev/null", "-batch", "-bail", "-readonly", "-cmd", ".timeout 1000", "--", dbPath,
 			"SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';").Output()
 		cancel()
 		if err != nil {
@@ -439,7 +439,7 @@ func (a *Application) checkStaleCleanWorktrees(ctx context.Context, add func(nam
 			continue
 		}
 		statusCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-		out, statusErr := exec.CommandContext(statusCtx, gitBin, "-C", dir, "status", "--porcelain").Output()
+		out, statusErr := exec.CommandContext(statusCtx, gitBin, "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", dir, "status", "--porcelain").Output()
 		cancel()
 		if statusErr != nil || strings.TrimSpace(string(out)) != "" {
 			dirtyStale++

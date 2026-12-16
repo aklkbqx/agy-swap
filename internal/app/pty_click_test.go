@@ -293,6 +293,7 @@ func TestPTYClickMatchesMultiRowStatuslineWithStackBelowAndLeftIndent(t *testing
 }
 
 func TestPTYClickDebugEventsTraceAllOutcomesWithoutScrollNoise(t *testing.T) {
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "verbose")
 	now := time.Date(2026, 12, 8, 12, 30, 0, 0, time.UTC)
 	stateDir := t.TempDir()
 	swapDir := t.TempDir()

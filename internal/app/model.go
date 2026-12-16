@@ -235,6 +235,15 @@ func cleanText(value string) string {
 	}, value))
 }
 
+func cleanDisplayText(value string) string {
+	if value == "" {
+		return ""
+	}
+	stripped := handoffANSIOSCRE.ReplaceAllString(value, "")
+	stripped = handoffANSICSIRE.ReplaceAllString(stripped, "")
+	return cleanText(stripped)
+}
+
 var emailPattern = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
 
 func normalizeEmail(value string) string {

@@ -94,6 +94,60 @@ func isGitWorktreeDir(dir string) bool {
 	return err == nil
 }
 
+func resolveGitCommonDir(gitBin, dir string) string {
+	if gitBin == "" || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	out, err := runGitReadOnly(gitBin, dir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return ""
+	}
+	common := strings.TrimSpace(out)
+	if common == "" {
+		return ""
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(common); evalErr == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(common)
+}
+
+func resolveTrustedWorktreeRoots(home, convID string) []string {
+	if strings.TrimSpace(home) == "" || !isSafeConversationIDSegment(convID) {
+		return nil
+	}
+	var roots []string
+	for _, productDir := range []string{"antigravity-cli", "antigravity"} {
+		wtRoot := filepath.Clean(filepath.Join(home, ".gemini", productDir, "worktrees", convID))
+		if info, err := os.Lstat(wtRoot); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			if resolved, rErr := filepath.EvalSymlinks(wtRoot); rErr == nil {
+				roots = append(roots, filepath.Clean(resolved))
+			}
+		}
+	}
+	return roots
+}
+
+func isAllowedWorktreeCandidate(trustedRoots []string, gitBin, mainResolved, mainCommonDir, resolved string) bool {
+	for _, root := range trustedRoots {
+		if isPathWithinRoot(root, resolved) && filepath.Clean(resolved) != root {
+			return true
+		}
+	}
+	if mainResolved != "" && isPathWithinRoot(mainResolved, resolved) {
+		return true
+	}
+	if mainCommonDir != "" && gitBin != "" {
+		if candCommon := resolveGitCommonDir(gitBin, resolved); candCommon != "" && candCommon == mainCommonDir {
+			return true
+		}
+	}
+	return false
+}
+
 func discoverIsolatedWorkspaces(
 	home, convID, cwd string,
 	members []SwarmMemberRecord,
@@ -108,6 +162,9 @@ func discoverIsolatedWorkspaces(
 			mainResolved = filepath.Clean(cwd)
 		}
 	}
+	gitBin, _ := exec.LookPath("git")
+	trustedRoots := resolveTrustedWorktreeRoots(home, convID)
+	mainCommonDir := resolveGitCommonDir(gitBin, mainResolved)
 
 	seen := map[string]bool{}
 	if mainResolved != "" {
@@ -127,6 +184,9 @@ func discoverIsolatedWorkspaces(
 		collectUUIDsIntoSet(decoded, set)
 		resolved, ok := canonicalExistingDir(decoded)
 		if !ok || seen[resolved] || !isGitWorktreeDir(resolved) {
+			return
+		}
+		if !isAllowedWorktreeCandidate(trustedRoots, gitBin, mainResolved, mainCommonDir, resolved) {
 			return
 		}
 		seen[resolved] = true
@@ -207,14 +267,7 @@ func discoverIsolatedWorkspaces(
 func runGitReadOnly(gitBin, dir string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), worktreeGitCommandTimeout)
 	defer cancel()
-	fullArgs := make([]string, 0, len(args)+3)
-	fullArgs = append(fullArgs, "--no-optional-locks", "-C", dir)
-	fullArgs = append(fullArgs, args...)
-	out, err := exec.CommandContext(ctx, gitBin, fullArgs...).Output()
-	if err != nil {
-		return "", err
-	}
-	return string(out), nil
+	return runGitBounded(ctx, gitBin, dir, maxGitCommandOutputBytes, args...)
 }
 
 func detectDirtyWorktreeBranches(
@@ -405,7 +458,7 @@ func inspectSingleWorktree(
 	}
 
 	if mainHead != "" && wtHead != "" && wtHead != mainHead {
-		if logOut, err := runGitReadOnly(gitBin, cand.Path, "log", "--oneline", "-n", "30", mainHead+"..HEAD"); err == nil {
+		if logOut, err := runGitReadOnly(gitBin, cand.Path, "log", "--no-ext-diff", "--no-textconv", "--oneline", "-n", "30", mainHead+"..HEAD"); err == nil {
 			for _, line := range strings.Split(strings.TrimSpace(logOut), "\n") {
 				line = strings.TrimSpace(line)
 				if line == "" {
@@ -449,7 +502,7 @@ func inspectSingleWorktree(
 	var survivingHunks []string
 	for _, chunk := range chunkGitPathArgs(safeTracked, 100, 32*1024) {
 		diffArgs := make([]string, 0, len(chunk)+6)
-		diffArgs = append(diffArgs, "diff", "--no-ext-diff", "--no-color", "--no-renames", baseRef, "--")
+		diffArgs = append(diffArgs, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", baseRef, "--")
 		diffArgs = append(diffArgs, chunk...)
 		if diffOut, err := runGitReadOnly(gitBin, cand.Path, diffArgs...); err == nil && diffOut != "" {
 			for _, fileDiff := range splitUnifiedDiffByFile(diffOut) {
@@ -573,14 +626,11 @@ func checkWorktreeTrackedPath(resolvedRoot, relPath string) (string, bool) {
 		return "file exceeds 256 KB limit", false
 	}
 	if info.Size() > 0 {
-		f, openErr := os.Open(fullPath)
-		if openErr != nil {
+		buf, readErr := readBoundedRegularFile(fullPath, maxWorktreeFileBytes)
+		if readErr != nil {
 			return "unreadable file", false
 		}
-		buf := make([]byte, min(int(info.Size()), 1024))
-		n, _ := f.Read(buf)
-		_ = f.Close()
-		if n > 0 && isLikelyBinaryData(buf[:n]) {
+		if len(buf) > 0 && isLikelyBinaryData(buf) {
 			return "binary file", false
 		}
 	}
@@ -692,6 +742,13 @@ func isDeniedWorktreePath(relPath string) bool {
 		}
 	}
 
+	slashLower := lowerASCII(slash)
+	for _, dirSeg := range []string{".ssh/", ".gnupg/", ".aws/", ".kube/", ".docker/", ".config/gcloud/"} {
+		if strings.Contains("/"+slashLower, "/"+dirSeg) {
+			return true
+		}
+	}
+
 	switch base {
 	case "accounts.json",
 		"vault.json",
@@ -700,13 +757,20 @@ func isDeniedWorktreePath(relPath string) bool {
 		"mcp-oauth-guard-state.json",
 		"oauth_creds.json",
 		"google_accounts.json",
+		"kubeconfig",
+		"docker-config.json",
+		"auth.json",
+		"token.json",
+		"tokens.json",
+		"application_default_credentials.json",
+		".htpasswd",
 		".netrc",
 		".npmrc",
 		".pypirc":
 		return true
 	}
 
-	for _, ext := range []string{".pem", ".key", ".p12", ".pfx"} {
+	for _, ext := range []string{".pem", ".key", ".p12", ".pfx", ".p8", ".der", ".jks", ".keystore", ".kdbx"} {
 		if strings.HasSuffix(base, ext) {
 			return true
 		}
@@ -714,7 +778,7 @@ func isDeniedWorktreePath(relPath string) bool {
 	if strings.Contains(base, ".tfstate") {
 		return true
 	}
-	for _, sub := range []string{"id_rsa", "id_ed25519", "secret", "credential"} {
+	for _, sub := range []string{"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa", "secret", "credential", "service-account", "service_account"} {
 		if strings.Contains(base, sub) {
 			return true
 		}
@@ -913,7 +977,7 @@ func renderWorktreesTier2(rescued []RescuedWorktree, set HandoffRedactionSet) st
 			sec.WriteString("- " + RedactHandoffTextWithSet(note, set) + "\n")
 		}
 		if wt.DiffPreview != "" {
-			sec.WriteString("```diff\n" + wt.DiffPreview + "\n```\n")
+			sec.WriteString("```diff\n" + sanitizeMarkdownFenceBody(wt.DiffPreview) + "\n```\n")
 		}
 		block := sec.String()
 		if used+len(block) > maxWorktreeTier2Total {

@@ -65,7 +65,7 @@ func StageHandoffAssetsWithSet(
 	if strings.TrimSpace(home) == "" || strings.TrimSpace(convID) == "" {
 		return replacements, nil, nil, nil, ""
 	}
-	uploadCandidates := collectUploadCandidates(turns)
+	uploadCandidates := collectUploadCandidates(home, convID, turns)
 	artifactCandidates := collectArtifactCandidates(home, convID, referencedTexts)
 	if len(uploadCandidates) == 0 && len(artifactCandidates) == 0 {
 		return replacements, nil, nil, nil, ""
@@ -148,7 +148,45 @@ func sanitizePatchAlias(alias string) string {
 	return s
 }
 
-func collectUploadCandidates(turns []handoffTurn) []string {
+func resolvedUploadRoots(home, convID string) []string {
+	if strings.TrimSpace(home) == "" || !isSafeConversationIDSegment(convID) {
+		return nil
+	}
+	var roots []string
+	for _, productDir := range []string{"antigravity-cli", "antigravity"} {
+		brainBase := filepath.Clean(filepath.Join(home, ".gemini", productDir, "brain"))
+		baseInfo, err := os.Lstat(brainBase)
+		if err != nil || baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+			continue
+		}
+		resolvedBase, err := filepath.EvalSymlinks(brainBase)
+		if err != nil {
+			continue
+		}
+		convDir := filepath.Clean(filepath.Join(brainBase, convID))
+		convInfo, err := os.Lstat(convDir)
+		if err != nil || convInfo.Mode()&os.ModeSymlink != 0 || !convInfo.IsDir() {
+			continue
+		}
+		uploadDir := filepath.Clean(filepath.Join(convDir, ".user_uploaded"))
+		upInfo, err := os.Lstat(uploadDir)
+		if err != nil || upInfo.Mode()&os.ModeSymlink != 0 || !upInfo.IsDir() {
+			continue
+		}
+		resolvedUp, err := filepath.EvalSymlinks(uploadDir)
+		if err != nil || !isPathWithinRoot(resolvedBase, resolvedUp) {
+			continue
+		}
+		roots = append(roots, filepath.Clean(resolvedUp))
+	}
+	return roots
+}
+
+func collectUploadCandidates(home, convID string, turns []handoffTurn) []string {
+	allowedRoots := resolvedUploadRoots(home, convID)
+	if len(allowedRoots) == 0 {
+		return nil
+	}
 	var uploadCandidates []string
 	seenUpload := map[string]bool{}
 	userCount := 0
@@ -158,15 +196,30 @@ func collectUploadCandidates(turns []handoffTurn) []string {
 		}
 		userCount++
 		for _, p := range turns[i].uploads {
-			if seenUpload[p] {
+			cleaned := filepath.Clean(strings.TrimSpace(p))
+			if cleaned == "" || seenUpload[cleaned] || isDeniedWorktreePath(filepath.Base(cleaned)) {
 				continue
 			}
-			info, err := os.Lstat(p)
+			info, err := os.Lstat(cleaned)
 			if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > maxStagedMediaBytes {
 				continue
 			}
-			seenUpload[p] = true
-			uploadCandidates = append(uploadCandidates, p)
+			resolvedCand, evalErr := filepath.EvalSymlinks(cleaned)
+			if evalErr != nil {
+				continue
+			}
+			contained := false
+			for _, root := range allowedRoots {
+				if isPathWithinRoot(root, resolvedCand) && filepath.Clean(resolvedCand) != root {
+					contained = true
+					break
+				}
+			}
+			if !contained {
+				continue
+			}
+			seenUpload[cleaned] = true
+			uploadCandidates = append(uploadCandidates, cleaned)
 			if len(uploadCandidates) >= maxHandoffStagedUploads {
 				return uploadCandidates
 			}
@@ -176,13 +229,25 @@ func collectUploadCandidates(turns []handoffTurn) []string {
 }
 
 func collectArtifactCandidates(home, convID string, referencedTexts []string) []string {
-	brainDir := filepath.Clean(filepath.Join(home, ".gemini", "antigravity-cli", "brain", convID))
+	if strings.TrimSpace(home) == "" || !isSafeConversationIDSegment(convID) {
+		return nil
+	}
+	brainBase := filepath.Clean(filepath.Join(home, ".gemini", "antigravity-cli", "brain"))
+	baseInfo, baseErr := os.Lstat(brainBase)
+	if baseErr != nil || baseInfo.Mode()&os.ModeSymlink != 0 || !baseInfo.IsDir() {
+		return nil
+	}
+	resolvedBrainBase, evalBaseErr := filepath.EvalSymlinks(brainBase)
+	if evalBaseErr != nil {
+		return nil
+	}
+	brainDir := filepath.Clean(filepath.Join(brainBase, convID))
 	brainInfo, brainErr := os.Lstat(brainDir)
 	if brainErr != nil || brainInfo.Mode()&os.ModeSymlink != 0 || !brainInfo.IsDir() {
 		return nil
 	}
 	resolvedBrainDir, evalBrainErr := filepath.EvalSymlinks(brainDir)
-	if evalBrainErr != nil {
+	if evalBrainErr != nil || !isPathWithinRoot(resolvedBrainBase, resolvedBrainDir) {
 		return nil
 	}
 	resolvedBrainDir = filepath.Clean(resolvedBrainDir)
@@ -191,7 +256,7 @@ func collectArtifactCandidates(home, convID string, referencedTexts []string) []
 	seen := map[string]bool{}
 	addCandidate := func(cand string) {
 		cand = filepath.Clean(cand)
-		if seen[cand] || len(artifactCandidates) >= maxHandoffStagedArtifacts {
+		if seen[cand] || len(artifactCandidates) >= maxHandoffStagedArtifacts || isDeniedWorktreePath(filepath.Base(cand)) {
 			return
 		}
 		info, err := os.Lstat(cand)
@@ -469,18 +534,10 @@ func isLikelyBinaryData(data []byte) bool {
 	if hasBinaryMagicPrefix(data) {
 		return true
 	}
-	sample := data
-	if len(sample) > 512 {
-		sample = sample[:512]
-		// Trim up to 3 trailing bytes of a split multi-byte UTF-8 rune.
-		for trim := 0; trim < 3 && len(sample) > 0 && !utf8.Valid(sample); trim++ {
-			sample = sample[:len(sample)-1]
-		}
-	}
-	if bytes.IndexByte(sample, 0) >= 0 {
+	if bytes.IndexByte(data, 0) >= 0 {
 		return true
 	}
-	return !utf8.Valid(sample)
+	return !utf8.Valid(data)
 }
 
 func uniqueStagedAssetPath(stagingDir, base string, usedNames map[string]int) string {

@@ -2,11 +2,58 @@ package providers
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"strings"
 	"time"
 )
+
+// ValidateCLIArg rejects ASCII control characters and optionally a leading hyphen.
+func ValidateCLIArg(field, raw string, forbidLeadingDash bool) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "", fmt.Errorf("%s is required", field)
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] == 0x7f {
+			return "", fmt.Errorf("invalid %s: control character disallowed", field)
+		}
+	}
+	if forbidLeadingDash && strings.HasPrefix(v, "-") {
+		return "", fmt.Errorf("invalid %s: leading '-' disallowed", field)
+	}
+	return v, nil
+}
+
+// RejectControlChars validates non-empty/optional strings against ASCII C0/DEL control bytes.
+func RejectControlChars(field, raw string) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("invalid %s: control character disallowed", field)
+		}
+	}
+	return nil
+}
+
+// ValidateEnvKey checks whether name is a safe POSIX environment variable identifier.
+func ValidateEnvKey(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
 
 // SwapScope declares whether a provider switches a single host-wide active
 // session, isolates accounts per terminal pane, or supports both.

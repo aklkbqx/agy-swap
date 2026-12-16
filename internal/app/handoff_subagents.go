@@ -848,7 +848,7 @@ func renderInterruptedTasksTier1(tasks []InterruptedTaskRecord, set HandoffRedac
 	fmt.Fprintf(&sb, "\n## Interrupted Background Tasks (%d)\n", len(tasks))
 	for _, task := range tasks {
 		excerpt := truncateRunes(singleLineSummary(task.Tail), 240)
-		fmt.Fprintf(&sb, "- `%s`: %s\n", task.Label, excerpt)
+		fmt.Fprintf(&sb, "- `%s`: %s\n", sanitizeMarkdownInline(task.Label), excerpt)
 	}
 	clean, _ := CanaryScanRendered(sb.String(), set)
 	return clean
@@ -861,7 +861,7 @@ func renderInterruptedTasksTier2(tasks []InterruptedTaskRecord, set HandoffRedac
 	var sb strings.Builder
 	sb.WriteString("\n## Interrupted Background Task Logs\n")
 	for _, task := range tasks {
-		fmt.Fprintf(&sb, "\n### `%s`\n```text\n%s\n```\n", task.Label, task.Tail)
+		fmt.Fprintf(&sb, "\n### `%s`\n```text\n%s\n```\n", sanitizeMarkdownInline(task.Label), sanitizeMarkdownFenceBody(task.Tail))
 	}
 	clean, _ := CanaryScanRendered(sb.String(), set)
 	return clean

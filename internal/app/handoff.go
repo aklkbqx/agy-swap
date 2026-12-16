@@ -94,6 +94,46 @@ var (
 			replacement: "[redacted-secret]",
 		},
 		{
+			name:        "gitlab_pat",
+			re:          regexp.MustCompile(`\bglpat-[A-Za-z0-9_\-]{16,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "slack_token",
+			re:          regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z\-]{10,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "stripe_key",
+			re:          regexp.MustCompile(`\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "anthropic_key",
+			re:          regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_\-]{16,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "npm_token",
+			re:          regexp.MustCompile(`\bnpm_[A-Za-z0-9]{16,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "pypi_token",
+			re:          regexp.MustCompile(`\bpypi-[A-Za-z0-9_\-]{24,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "sendgrid_key",
+			re:          regexp.MustCompile(`\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
+			name:        "huggingface_token",
+			re:          regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`),
+			replacement: "[redacted-secret]",
+		},
+		{
 			name:        "sk_secret_key",
 			re:          regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(sk-[A-Za-z0-9_\-]{16,})\b`),
 			replacement: "${1}[redacted-secret]",
@@ -135,6 +175,10 @@ var (
 	handoffCanaryYa29RE       = regexp.MustCompile(`\bya29\.[^\s"'` + "`" + `<>()\[\]]+`)
 	handoffCanaryRefreshRE    = regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(1//[^\s"'` + "`" + `<>()\[\]]+)`)
 	handoffCanaryPEMRE        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	handoffANSICSIRE          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	handoffANSIOSCRE          = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	handoffBidiRE             = regexp.MustCompile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]")
+	handoffTildeFenceLineRE   = regexp.MustCompile(`(?m)^([ \t]*)~~~`)
 )
 
 // HandoffRedactionSet collects all dynamic cross-account identifiers (coordinator

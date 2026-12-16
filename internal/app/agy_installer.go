@@ -278,12 +278,53 @@ func isLoopbackHTTPURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func isAllowedAgyInstallHost(host string) bool {
+	switch strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")) {
+	case "antigravity-cli-auto-updater-974169037036.us-central1.run.app",
+		"dl.google.com",
+		"storage.googleapis.com",
+		"edgedl.me.gvt1.com",
+		"redirector.gvt1.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateAgyInstallBaseURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return errors.New("installer base URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return errors.New("installer base URL is invalid")
+	}
+	if u.Scheme == "https" {
+		if !isAllowedAgyInstallHost(u.Hostname()) {
+			return fmt.Errorf("installer base host %q is not an allowlisted official release host", u.Hostname())
+		}
+		return nil
+	}
+	if u.Scheme == "http" && isLoopbackHTTPURL(trimmed) {
+		return nil
+	}
+	return fmt.Errorf("installer base URL must use https (got %q)", u.Scheme)
+}
+
 func validateAgyDownloadURL(downloadURL, baseURL string) error {
-	u, err := url.Parse(strings.TrimSpace(downloadURL))
-	if err != nil || u.Host == "" {
+	trimmed := strings.TrimSpace(downloadURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return errors.New("manifest download URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
 		return errors.New("manifest download URL is invalid")
 	}
 	if u.Scheme == "https" {
+		if !isAllowedAgyInstallHost(u.Hostname()) {
+			return fmt.Errorf("manifest download host %q is not an allowlisted official release host", u.Hostname())
+		}
 		return nil
 	}
 	if u.Scheme == "http" && isLoopbackHTTPURL(downloadURL) && isLoopbackHTTPURL(baseURL) {
@@ -293,6 +334,9 @@ func validateAgyDownloadURL(downloadURL, baseURL string) error {
 }
 
 func (a *Application) fetchAgyManifest(ctx context.Context, baseURL, platform string) (agyReleaseManifest, error) {
+	if err := validateAgyInstallBaseURL(baseURL); err != nil {
+		return agyReleaseManifest{}, err
+	}
 	manifestURL := strings.TrimRight(baseURL, "/") + "/manifests/" + platform + ".json"
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -300,7 +344,12 @@ func (a *Application) fetchAgyManifest(ctx context.Context, baseURL, platform st
 	if err != nil {
 		return agyReleaseManifest{}, err
 	}
-	resp, err := a.http.do(req)
+	resp, err := a.http.doStrictTLSWithRedirectCheck(req, func(redir *http.Request, _ []*http.Request) error {
+		if redir == nil || redir.URL == nil {
+			return errors.New("manifest redirect missing target URL")
+		}
+		return validateAgyInstallBaseURL(redir.URL.String())
+	})
 	if err != nil {
 		return agyReleaseManifest{}, fmt.Errorf("could not fetch Antigravity CLI manifest: %w", err)
 	}
@@ -372,7 +421,12 @@ func (a *Application) installAgyCLI(ctx context.Context, customDir string, force
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.http.do(req)
+	resp, err := a.http.doStrictTLSWithRedirectCheck(req, func(redir *http.Request, _ []*http.Request) error {
+		if redir == nil || redir.URL == nil {
+			return errors.New("download redirect missing target URL")
+		}
+		return validateAgyDownloadURL(redir.URL.String(), baseURL)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to download Antigravity CLI: %w", err)
 	}
@@ -421,7 +475,7 @@ func (a *Application) installAgyCLI(ctx context.Context, customDir string, force
 	}
 
 	if runtime.GOOS == "darwin" {
-		_ = exec.CommandContext(ctx, "xattr", "-d", "com.apple.quarantine", binaryPath).Run()
+		_ = exec.CommandContext(ctx, "xattr", "-d", "com.apple.quarantine", "--", binaryPath).Run()
 	}
 
 	// Best-effort native environment setup ('agy install'), matching official installer

@@ -496,9 +496,9 @@ func compactTier(tier string) string {
 		return "Free"
 	default:
 		if strings.HasPrefix(strings.ToLower(trimmed), "google ") {
-			return strings.TrimSpace(trimmed[7:])
+			return sanitizeDisplayText(strings.TrimSpace(trimmed[7:]))
 		}
-		return trimmed
+		return sanitizeDisplayText(trimmed)
 	}
 }
 
@@ -520,7 +520,7 @@ func shortGPUBadgeName(raw string) string {
 	case upper == "":
 		return "GPU"
 	default:
-		return strings.TrimSpace(raw)
+		return sanitizeDisplayText(strings.TrimSpace(raw))
 	}
 }
 
@@ -537,6 +537,9 @@ func sanitizeDisplayText(s string) string {
 	cleaned = strings.Map(func(r rune) rune {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
 			return ' '
+		}
+		if r == '\u200e' || r == '\u200f' || r == '\u061c' || (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return -1
 		}
 		return r
 	}, cleaned)
@@ -1569,7 +1572,7 @@ func renderUnboundFooter(unbound []AccountRef, col1W int, width int, pal oledPal
 }
 
 func formatAlertMessage(a AlertItem) string {
-	slot := strings.TrimSpace(a.Slot)
+	slot := sanitizeDisplayText(a.Slot)
 	code := strings.ToLower(strings.TrimSpace(a.Code))
 	msg := sanitizeDisplayText(a.Message)
 
@@ -1807,7 +1810,7 @@ func RenderEventLine(ev WatchEvent, color bool) string {
 	}
 	return fmt.Sprintf("%s  %s  %s  %s",
 		paint(pal.color, pal.fgMuted, timeStr),
-		paint(pal.color, evColor, padRight(ev.EventType, 20)),
+		paint(pal.color, evColor, padRight(sanitizeDisplayText(ev.EventType), 20)),
 		padRight(slot, 8),
 		sanitizeDisplayText(ev.Summary),
 	)

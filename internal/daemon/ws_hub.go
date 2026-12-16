@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ const (
 	wsClientQueueCap      = 4 // keeps well under QuickJS INCOMING_QUEUE_LIMIT = 8
 	maxWSPendingAuth      = 8
 	maxWSClients          = 32
+	maxWSReadFrameBytes   = 4096
+	maxWSMessagesPerSec   = 32
 )
 
 type wsClient struct {
@@ -32,6 +35,9 @@ type wsClient struct {
 type WSHub struct {
 	token          string
 	coalesceWindow time.Duration
+	allowAuthTry   func() (bool, time.Duration)
+	onAuthSuccess  func()
+	onAuthFailure  func()
 
 	mu             sync.Mutex
 	clients        map[*wsClient]struct{}
@@ -157,7 +163,7 @@ func (h *WSHub) ClientCount() int {
 // (either `X-Swap-Token` upgrade header OR first-frame JSON `{"type":"auth","token":"..."}`),
 // sends an initial snapshot frame, and streams coalesced updates until disconnect.
 func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot func(context.Context) Snapshot) {
-	if !isLoopbackOrigin(r.Header.Get("Origin")) {
+	if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
 		http.Error(w, "forbidden cross-origin websocket", http.StatusForbidden)
 		return
 	}
@@ -166,18 +172,47 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 		return
 	}
 
-	headerAuthed := h.tokensMatch(r.Header.Get("X-Swap-Token"))
+	headerTok := strings.TrimSpace(r.Header.Get("X-Swap-Token"))
+	headerAuthed := h.tokensMatch(headerTok)
+	if !headerAuthed && headerTok != "" {
+		if h.allowAuthTry != nil {
+			if ok, _ := h.allowAuthTry(); !ok {
+				http.Error(w, "too many failed auth attempts", http.StatusTooManyRequests)
+				return
+			}
+		}
+		if h.onAuthFailure != nil {
+			h.onAuthFailure()
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !headerAuthed && h.allowAuthTry != nil {
+		if ok, _ := h.allowAuthTry(); !ok {
+			http.Error(w, "too many failed auth attempts", http.StatusTooManyRequests)
+			return
+		}
+	}
+
+	var releasePendingOnce sync.Once
+	releasePendingAuth := func() {}
 	if !headerAuthed && h.pendingAuthSem != nil {
 		select {
 		case h.pendingAuthSem <- struct{}{}:
-			defer func() { <-h.pendingAuthSem }()
+			releasePendingAuth = func() {
+				releasePendingOnce.Do(func() { <-h.pendingAuthSem })
+			}
+			defer releasePendingAuth()
 		default:
 			http.Error(w, "too many pending websocket handshakes", http.StatusServiceUnavailable)
 			return
 		}
 	}
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Origin explicitly verified by isLoopbackOrigin above
+		InsecureSkipVerify: true, // Origin and Host explicitly verified by isLoopback* checks above
 	})
 	if err != nil {
 		return
@@ -186,12 +221,21 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 
 	ctx := r.Context()
 	if !headerAuthed {
-		if !h.awaitFirstFrameAuth(ctx, conn) {
+		authed := h.awaitFirstFrameAuth(ctx, conn)
+		releasePendingAuth()
+		if !authed {
+			if h.onAuthFailure != nil {
+				h.onAuthFailure()
+			}
 			_ = conn.Close(websocket.StatusPolicyViolation, "unauthorized")
 			return
 		}
 	}
+	if h.onAuthSuccess != nil {
+		h.onAuthSuccess()
+	}
 
+	conn.SetReadLimit(1024)
 	client := &wsClient{send: make(chan []byte, wsClientQueueCap)}
 	h.mu.Lock()
 	if h.clientsClosed {
@@ -213,12 +257,23 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 	}()
 
 	// Drain client reads before initialSnapshot so control frames (pings/close)
-	// are processed cleanly even if initialSnapshot takes time.
+	// are processed cleanly even if initialSnapshot takes time, while capping message burst rate.
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
+		winStart := time.Now()
+		msgCount := 0
 		for {
 			if _, _, err := conn.Read(ctx); err != nil {
+				return
+			}
+			now := time.Now()
+			if now.Sub(winStart) >= time.Second {
+				winStart, msgCount = now, 0
+			}
+			msgCount++
+			if msgCount > maxWSMessagesPerSec {
+				_ = conn.Close(websocket.StatusPolicyViolation, "read rate exceeded")
 				return
 			}
 		}
@@ -262,6 +317,7 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 }
 
 func (h *WSHub) awaitFirstFrameAuth(ctx context.Context, conn *websocket.Conn) bool {
+	conn.SetReadLimit(maxWSReadFrameBytes)
 	authCtx, cancel := context.WithTimeout(ctx, wsAuthTimeout)
 	defer cancel()
 	_, raw, err := conn.Read(authCtx)
@@ -276,4 +332,25 @@ func (h *WSHub) awaitFirstFrameAuth(ctx context.Context, conn *websocket.Conn) b
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(frame.Type), "auth") && h.tokensMatch(frame.Token)
+}
+
+// isLoopbackHostHeader checks that an HTTP Host header targets loopback (fail-closed when empty).
+func isLoopbackHostHeader(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		if port == "" {
+			return false
+		}
+		h = host
+	} else {
+		h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

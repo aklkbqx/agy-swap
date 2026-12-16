@@ -30,20 +30,38 @@ type SettingsReport struct {
 	CompatShimTarget string
 }
 
-// BuildStatusLineCommand wraps binPath in a POSIX/Windows guard so missing or
-// moving binaries exit 0 cleanly instead of tripping agy's exit-127 banner and
-// 30-failure auto-disable.
-func BuildStatusLineCommand(binPath, goos string) string {
+func normalizeStatusLineBinPath(binPath string) string {
 	binPath = strings.TrimSpace(binPath)
 	if binPath == "" {
 		return ""
 	}
+	sep := string(filepath.Separator) + "Cellar" + string(filepath.Separator) + "agy-swap" + string(filepath.Separator)
+	if idx := strings.Index(binPath, sep); idx > 0 {
+		cand := filepath.Join(binPath[:idx], "bin", filepath.Base(binPath))
+		if _, err := os.Lstat(cand); err == nil {
+			return cand
+		}
+	}
+	return binPath
+}
+
+// BuildStatusLineCommand wraps binPath in a POSIX/Windows guard so missing or
+// moving binaries exit 0 cleanly instead of tripping agy's exit-127 banner and
+// 30-failure auto-disable.
+func BuildStatusLineCommand(binPath, goos string) string {
+	binPath = normalizeStatusLineBinPath(binPath)
+	if binPath == "" || strings.ContainsAny(binPath, "\r\n\x00") {
+		return ""
+	}
 	isSwap := strings.Contains(strings.ToLower(filepath.Base(binPath)), "agy-swap")
 	if goos == "windows" {
-		if isSwap {
-			return fmt.Sprintf("if exist %q (%q statusline render) else (exit /b 0)", binPath, binPath)
+		if strings.ContainsAny(binPath, "\"&|<>^%!") {
+			return ""
 		}
-		return fmt.Sprintf("if exist %q (%q) else (exit /b 0)", binPath, binPath)
+		if isSwap {
+			return fmt.Sprintf("if exist \"%s\" (\"%s\" statusline render) else (exit /b 0)", binPath, binPath)
+		}
+		return fmt.Sprintf("if exist \"%s\" (\"%s\") else (exit /b 0)", binPath, binPath)
 	}
 	sq := "'" + strings.ReplaceAll(binPath, "'", `'\''`) + "'"
 	if isSwap {

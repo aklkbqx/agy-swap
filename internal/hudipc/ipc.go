@@ -133,6 +133,13 @@ func LoadClickSecret(swapDir string) ([]byte, error) {
 	if p == "" {
 		return nil, errors.New("swap directory is empty")
 	}
+	fi, lerr := os.Lstat(p)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, errors.New("refusing symlinked or non-regular click secret")
+	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return nil, err
@@ -146,9 +153,14 @@ func LoadOrCreateClickSecret(swapDir string) ([]byte, error) {
 	if p == "" {
 		return nil, errors.New("swap directory is empty")
 	}
-	if raw, err := os.ReadFile(p); err == nil {
-		if sec, decErr := decodeHexSecret(string(raw)); decErr == nil {
-			return sec, nil
+	if fi, lerr := os.Lstat(p); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return nil, errors.New("refusing symlinked or non-regular click secret")
+		}
+		if raw, err := os.ReadFile(p); err == nil {
+			if sec, decErr := decodeHexSecret(string(raw)); decErr == nil {
+				return sec, nil
+			}
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {

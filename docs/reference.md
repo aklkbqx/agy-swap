@@ -15,7 +15,7 @@ go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.1.1 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.1.2 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
@@ -25,12 +25,12 @@ Corporate networks that inspect TLS (Zscaler, Fortinet, Netskope), block GitHub 
 
 | Variable | What it does |
 | :--- | :--- |
-| `AGY_SWAP_CA_BUNDLE` | Trust a custom root certificate PEM file (also reads `CURL_CA_BUNDLE`). Safest option for TLS inspection |
-| `AGY_SWAP_RELEASE_MIRROR` | Download release binaries and `checksums.txt` from an internal mirror URL |
-| `AGY_SWAP_DOH_URL` | Override the DNS-over-HTTPS resolver used after a TLS error (defaults to Cloudflare `1.1.1.1`, then Google `8.8.8.8`, ignoring private IP answers) |
+| `AGY_SWAP_CA_BUNDLE` | Trust a custom root certificate PEM file (also reads `CURL_CA_BUNDLE`). Safest option for TLS inspection (updater and `install-agy` always verify TLS) |
+| `AGY_SWAP_RELEASE_MIRROR` | Download release binaries and `checksums.txt` from an internal HTTPS mirror URL |
+| `AGY_SWAP_DOH_URL` | Override the HTTPS DNS-over-HTTPS resolver used after a TLS error (defaults to Cloudflare `1.1.1.1`, then Google `8.8.8.8`, ignoring private IP answers) |
 | `AGY_SWAP_GO_FALLBACK=1` | Build the release with `go install` after any download error (needs Go on your PATH; does not run on Windows) |
 | `AGY_SWAP_NO_GO_FALLBACK=1` | Disable the automatic `go install` fallback on TLS certificate errors |
-| `AGY_SWAP_INSECURE=1` | Skip TLS certificate checks in the installer as a last resort (still verifies SHA-256 checksums) |
+| `AGY_SWAP_INSECURE=1` | Skip TLS certificate checks in `install.sh` / `install.ps1` only as a last resort (still verifies SHA-256 checksums; ignored by `agy-swap update` and `install-agy`) |
 
 Trust your company's root certificate:
 
@@ -386,4 +386,4 @@ agy-swap sends no usage telemetry. It contacts only operational endpoints needed
 | DNS-over-HTTPS (`1.1.1.1`, `8.8.8.8`, or `AGY_SWAP_DOH_URL`) | Host lookup retry only after a TLS error |
 | Custom mirror, Go proxy, or Google CLI download | Only when `AGY_SWAP_RELEASE_MIRROR`, the `go install` fallback, or `install-agy` is used |
 
-Set `AGY_SWAP_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1` to disable the daily version check (also skipped automatically in dev builds, CI, and `demo` mode). TLS certificates are always verified unless you explicitly set `AGY_SWAP_INSECURE=1` (installer) or `AGY_SWAP_INSECURE_TLS=1` (binary); prefer `AGY_SWAP_CA_BUNDLE`. For credential storage details and vulnerability reporting, see [SECURITY.md](../SECURITY.md).
+Set `AGY_SWAP_NO_UPDATE_CHECK=1` or `DO_NOT_TRACK=1` to disable the daily version check (also skipped automatically in dev builds, CI, and `demo` mode). Release updates and `install-agy` always enforce strict TLS verification (`AGY_SWAP_CA_BUNDLE` is honored); `AGY_SWAP_INSECURE=1` only relaxes installer script downloads when used as a last resort. For credential storage details and vulnerability reporting, see [SECURITY.md](../SECURITY.md).

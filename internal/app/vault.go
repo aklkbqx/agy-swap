@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -155,15 +156,37 @@ func (v *fileAccountVault) cacheMatchesLocked(info os.FileInfo) bool {
 		info.Size() == v.cachedFileInfo.Size()
 }
 
+func (v *fileAccountVault) checkVaultFileLocked() error {
+	info, err := os.Lstat(v.path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return errors.New("refusing symlinked or non-regular vault file")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		if chErr := os.Chmod(v.path, 0o600); chErr != nil {
+			return fmt.Errorf("vault file has unsafe permissions (%04o): %w", info.Mode().Perm(), chErr)
+		}
+	}
+	return nil
+}
+
 func (v *fileAccountVault) ensureLoadedLocked() bool {
-	info, statErr := os.Stat(v.path)
+	info, statErr := os.Lstat(v.path)
 	if errors.Is(statErr, os.ErrNotExist) {
 		v.cached = nil
 		v.cachedPlain = nil
 		v.cachedFileInfo = nil
 		return false
 	}
-	if statErr == nil && v.cacheMatchesLocked(info) {
+	if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		v.cached = nil
+		v.cachedPlain = nil
+		v.cachedFileInfo = nil
+		return false
+	}
+	if v.cacheMatchesLocked(info) {
 		return true
 	}
 	lock, err := v.fileLock(false)
@@ -199,6 +222,9 @@ func (v *fileAccountVault) fileLock(create bool) (*fileLock, error) {
 // A missing or empty file is an empty map. Corrupt JSON and permission errors
 // fail closed so a later write cannot replace every saved token.
 func (v *fileAccountVault) readMap() (map[string]string, error) {
+	if err := v.checkVaultFileLocked(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	data, err := os.ReadFile(v.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -220,6 +246,9 @@ func (v *fileAccountVault) readMap() (map[string]string, error) {
 }
 
 func (v *fileAccountVault) writeMapWithPlain(m map[string]string, knownPlain map[string]string) error {
+	if err := v.checkVaultFileLocked(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if m == nil {
 		m = map[string]string{}
 	}
@@ -294,7 +323,11 @@ func (v *fileAccountVault) Set(_ context.Context, ref, token string) bool {
 	if err != nil {
 		return false
 	}
-	m[ref] = v.protectValue(token)
+	protected := v.protectValue(token)
+	if protected == "" {
+		return false
+	}
+	m[ref] = protected
 	return v.writeMapWithPlain(m, map[string]string{ref: token}) == nil
 }
 
@@ -329,13 +362,27 @@ func (v *fileAccountVault) SetMany(_ context.Context, entries map[string]string)
 	if err != nil {
 		return results
 	}
-	for ref, token := range valid {
-		m[ref] = v.protectValue(token)
+	succeeded := make(map[string]string, len(valid))
+	protectedOK := make([]string, 0, len(origKeys))
+	for idx, origRef := range origKeys {
+		ref := strings.TrimSpace(origRef)
+		token := valid[ref]
+		prot := v.protectValue(token)
+		if prot == "" {
+			results[origRef] = false
+			continue
+		}
+		m[ref] = prot
+		succeeded[ref] = token
+		protectedOK = append(protectedOK, origKeys[idx])
 	}
-	if v.writeMapWithPlain(m, valid) != nil {
+	if len(succeeded) == 0 {
 		return results
 	}
-	for _, origRef := range origKeys {
+	if v.writeMapWithPlain(m, succeeded) != nil {
+		return results
+	}
+	for _, origRef := range protectedOK {
 		results[origRef] = true
 	}
 	return results
@@ -407,10 +454,7 @@ func (h *hybridVault) Has(ctx context.Context, ref string) bool {
 		if alreadyChecked {
 			return false
 		}
-		if val, ok := h.fallback.Get(ctx, ref); ok && val != "" {
-			if h.primary.Set(ctx, ref, val) {
-				_ = h.fallback.Delete(ctx, ref)
-			}
+		if vaultHas(ctx, h.fallback, ref) {
 			return true
 		}
 		h.mu.Lock()

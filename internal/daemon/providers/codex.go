@@ -262,7 +262,7 @@ func (c *CodexAdapter) BuildIsolatedLaunch(account string, extraArgs []string) (
 	}
 	if strings.HasPrefix(account, "profile:") {
 		profile := strings.TrimSpace(strings.TrimPrefix(account, "profile:"))
-		if profile == "" || strings.HasPrefix(profile, "-") || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) {
+		if profile == "" || strings.HasPrefix(profile, "-") || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) || RejectControlChars("codex profile", profile) != nil {
 			return nil, nil, errors.New("invalid codex profile name")
 		}
 		argv := make([]string, 0, 3+len(extraArgs))

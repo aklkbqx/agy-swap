@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.1.1' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.1.2' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -152,8 +152,9 @@ try {
 } catch {
   Write-Host "`nError during installation: $_" -ForegroundColor Red
   Write-Host "If you are behind a corporate proxy or VPN with custom SSL inspection, try:" -ForegroundColor Yellow
-  Write-Host "  1) Supply a release mirror or download with curl.exe: curl.exe -fsSL https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 -o install.ps1; `$env:AGY_SWAP_INSECURE='1'; .\install.ps1" -ForegroundColor Gray
-  Write-Host "  2) Or compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
+  Write-Host "  1) Pass your company root PEM via curl: curl.exe --cacert C:\path\to\company-ca.pem -fsSL https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 -o install.ps1; `$env:AGY_SWAP_CA_BUNDLE='C:\path\to\company-ca.pem'; .\install.ps1" -ForegroundColor Gray
+  Write-Host "  2) Compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
+  Write-Host "  3) Last resort only (skips TLS cert verification, keeps SHA-256 check): `$env:AGY_SWAP_INSECURE='1'; .\install.ps1" -ForegroundColor Gray
   exit 1
 } finally {
   if ($overrodeCertCallback) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCallback }

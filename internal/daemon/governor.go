@@ -15,12 +15,16 @@ const (
 	defaultRefreshMinGap    = 15 * time.Second
 	defaultBootGateMinGap   = 2 * time.Second
 	defaultResumeWaveMaxAge = 90 * time.Second
+	defaultRouteWindow      = 10 * time.Second
+	defaultRouteMaxHits     = 30
+	defaultAuthFailWindow   = 60 * time.Second
+	defaultAuthMaxFails     = 10
+	defaultAuthCooldown     = 15 * time.Second
 )
 
 // Governor enforces host-wide & per-provider fail-closed circuit breakers,
-// refresh rate limiting, shared boot-gate pacing, and macOS memory/session
-// budget checks (coordinating with agy-swap local_budget and hc-auto-resume's
-// .resume_budget.json).
+// refresh rate limiting, route/auth rate limiting, shared boot-gate pacing, and
+// macOS memory/session budget checks.
 type Governor struct {
 	mu             sync.Mutex
 	homeDir        string
@@ -28,6 +32,9 @@ type Governor struct {
 	refreshMinGap  time.Duration
 	bootGateMinGap time.Duration
 	lastRefresh    map[string]time.Time
+	routeHits      map[string][]time.Time
+	authFailures   []time.Time
+	authBlockedTil time.Time
 	lastBootAt     time.Time
 	breaker        BreakerState
 	hostSource     string
@@ -40,6 +47,7 @@ func NewGovernor(homeDir string) *Governor {
 		refreshMinGap:  defaultRefreshMinGap,
 		bootGateMinGap: defaultBootGateMinGap,
 		lastRefresh:    map[string]time.Time{},
+		routeHits:      map[string][]time.Time{},
 		breaker: BreakerState{
 			ByProvider: map[string]ProviderBreaker{},
 		},
@@ -215,6 +223,76 @@ func (g *Governor) AllowRefresh(provider string) (bool, time.Duration) {
 	}
 	g.lastRefresh[key] = now
 	return true, 0
+}
+
+// AllowRoute enforces a bounded sliding-window rate limit per mutating/health endpoint.
+func (g *Governor) AllowRoute(route string) (bool, time.Duration) {
+	route = strings.TrimSpace(route)
+	if route == "" {
+		return true, 0
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.routeHits == nil {
+		g.routeHits = map[string][]time.Time{}
+	}
+	now := g.now()
+	cutoff := now.Add(-defaultRouteWindow)
+	hits := g.routeHits[route]
+	kept := hits[:0]
+	for _, ts := range hits {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= defaultRouteMaxHits {
+		wait := kept[0].Add(defaultRouteWindow).Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		g.routeHits[route] = kept
+		return false, wait
+	}
+	g.routeHits[route] = append(kept, now)
+	return true, 0
+}
+
+// AllowAuthAttempt reports whether authentication attempts are allowed or temporarily backed off.
+func (g *Governor) AllowAuthAttempt() (bool, time.Duration) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	if !g.authBlockedTil.IsZero() && now.Before(g.authBlockedTil) {
+		return false, g.authBlockedTil.Sub(now)
+	}
+	return true, 0
+}
+
+// RecordAuthFailure logs a failed token attempt and trips a short backoff on repeated failures.
+func (g *Governor) RecordAuthFailure() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	cutoff := now.Add(-defaultAuthFailWindow)
+	kept := g.authFailures[:0]
+	for _, ts := range g.authFailures {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	kept = append(kept, now)
+	g.authFailures = kept
+	if len(kept) >= defaultAuthMaxFails {
+		g.authBlockedTil = now.Add(defaultAuthCooldown)
+	}
+}
+
+// RecordAuthSuccess resets consecutive failed auth counters after valid token presentation.
+func (g *Governor) RecordAuthSuccess() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.authFailures = nil
+	g.authBlockedTil = time.Time{}
 }
 
 // CheckMemoryAndWaveBudget verifies macOS VM pressure and hc-auto-resume's

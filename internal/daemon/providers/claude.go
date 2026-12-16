@@ -355,15 +355,19 @@ func (c *ClaudeAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 		}, nil
 	}
 	args := []string{"switch"}
-	if req.Account == "" || strings.EqualFold(req.Account, "best") {
-		args = append(args, "--strategy", "best")
-	} else {
-		args = append(args, "--", req.Account)
-	}
 	if req.Force {
 		args = append(args, "--force")
 	}
 	args = append(args, "--json")
+	if strings.TrimSpace(req.Account) == "" || strings.EqualFold(strings.TrimSpace(req.Account), "best") {
+		args = append(args, "--strategy", "best")
+	} else {
+		cleanAccount, accErr := ValidateCLIArg("account", req.Account, true)
+		if accErr != nil {
+			return SwapResult{Provider: "claude", Mode: "global", Switched: false, Reason: accErr.Error()}, accErr
+		}
+		args = append(args, "--", cleanAccount)
+	}
 
 	stdout, stderr, code, runErr := c.runner.Run(ctx, bin, args...)
 	if runErr != nil || code != 0 {
@@ -418,12 +422,15 @@ func (c *ClaudeAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, 
 // BuildIsolatedLaunch prepares `cswap run <acct> -- <extraArgs>` which isolates
 // CLAUDE_CONFIG_DIR per pane without modifying global ~/.claude credentials.
 func (c *ClaudeAdapter) BuildIsolatedLaunch(account string, extraArgs []string) ([]string, map[string]string, error) {
-	account = strings.TrimSpace(account)
-	if account == "" {
-		return nil, nil, errors.New("claude isolated launch requires an account email, alias, or slot number")
+	clean, err := ValidateCLIArg("claude account", account, true)
+	if err != nil {
+		return nil, nil, errors.New("claude isolated launch requires a valid account email, alias, or slot number")
+	}
+	if strings.ContainsAny(clean, " \t") {
+		return nil, nil, errors.New("invalid claude account: whitespace disallowed")
 	}
 	argv := make([]string, 0, 4+len(extraArgs))
-	argv = append(argv, "cswap", "run", account)
+	argv = append(argv, "cswap", "run", clean)
 	if len(extraArgs) > 0 {
 		argv = append(argv, "--")
 		argv = append(argv, extraArgs...)

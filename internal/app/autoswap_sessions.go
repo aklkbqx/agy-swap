@@ -243,18 +243,18 @@ func renderSupervisedSessionRow(s SupervisedSession, p palette, rail string) str
 		statusColor = p.Green
 		statusWord = "AUTO  "
 	}
-	tty := firstString(nilIfQuestion(s.TTY), "-")
-	project := firstString(s.Project, "-")
+	tty := cleanDisplayText(firstString(nilIfQuestion(s.TTY), "-"))
+	project := cleanDisplayText(firstString(s.Project, "-"))
 	acctPart := ""
 	if s.Email != "" {
-		acctPart = "  " + s.Email
+		acctPart = "  " + cleanDisplayText(s.Email)
 		if s.Stale {
 			acctPart += fmt.Sprintf(" %s[STALE]%s", p.Yellow, p.Reset)
 		}
 	}
 	sup := ""
 	if s.SupervisorBin != "" {
-		sup = " · " + s.SupervisorBin
+		sup = " · " + cleanDisplayText(s.SupervisorBin)
 	}
 	return fmt.Sprintf("%s%s%s %-8s %s%s%s  %-22s%s  swaps=%d  pid=%d%s\n",
 		p.Gray, rail, p.Reset,

@@ -169,8 +169,8 @@ func renderContextFailedCommandsSectionWithSet(cmds []handoffCmdOutcome, set Han
 			sb.WriteString("\n## Failed Command Traces\n")
 		}
 		count++
-		sb.WriteString("\n### `" + RedactHandoffTextWithSet(c.Command, set) + "`\n")
-		sb.WriteString("```text\n" + RedactHandoffTextWithSet(body, set) + "\n```\n")
+		sb.WriteString("\n### `" + sanitizeMarkdownInline(RedactHandoffTextWithSet(c.Command, set)) + "`\n")
+		sb.WriteString("```text\n" + sanitizeMarkdownFenceBody(RedactHandoffTextWithSet(body, set)) + "\n```\n")
 	}
 	return sb.String()
 }
@@ -209,7 +209,7 @@ func renderContextNonShellSection(tools []handoffToolAction) string {
 		}
 		sb.WriteString("\n")
 		if t.Outcome != "" {
-			sb.WriteString("```text\n" + t.Outcome + "\n```\n")
+			sb.WriteString("```text\n" + sanitizeMarkdownFenceBody(t.Outcome) + "\n```\n")
 		}
 	}
 	return sb.String()
@@ -223,7 +223,7 @@ func renderContextScopedDiffSectionWithSet(scopedDiff string, set HandoffRedacti
 	if redacted == "" {
 		return ""
 	}
-	return "\n## Scoped Git Diff\n```diff\n" + redacted + "\n```\n"
+	return "\n## Scoped Git Diff\n```diff\n" + sanitizeMarkdownFenceBody(redacted) + "\n```\n"
 }
 
 type contextTOCSection struct {
@@ -453,7 +453,7 @@ func collectTaskBrainSummaryWithLabel(tbDir, labelPrefix string, deep bool) []st
 	if info, statErr := os.Lstat(progressPath); statErr == nil && info.Mode()&os.ModeSymlink == 0 && !info.IsDir() {
 		if deep {
 			if tailLines := readTailLines(progressPath, maxTaskBrainProgressLines, maxTaskBrainProgressOutBytes); len(tailLines) > 0 {
-				lines = append(lines, fmt.Sprintf("- `%s/progress.md` (tail %d lines):\n```text\n%s\n```", labelPrefix, len(tailLines), strings.Join(tailLines, "\n")))
+				lines = append(lines, fmt.Sprintf("- `%s/progress.md` (tail %d lines):\n```text\n%s\n```", labelPrefix, len(tailLines), sanitizeMarkdownFenceBody(strings.Join(tailLines, "\n"))))
 			} else {
 				lines = append(lines, "- `"+labelPrefix+"/progress.md` available")
 			}

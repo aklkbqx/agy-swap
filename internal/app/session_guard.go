@@ -800,8 +800,20 @@ func (a *Application) ensureAgyLauncherGuardForPath(agyBin string) {
 	a.ensureAgyLauncherGuardForPathLocked(agyBin)
 }
 
+func isSafeLauncherPath(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	for i := 0; i < len(path); i++ {
+		if path[i] < 0x20 || path[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
-	if a == nil || runtime.GOOS == "windows" || strings.TrimSpace(agyBin) == "" {
+	if a == nil || runtime.GOOS == "windows" || !isSafeLauncherPath(agyBin) {
 		return
 	}
 	baseName := strings.ToLower(filepath.Base(agyBin))
@@ -826,7 +838,11 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 	// so relative symlinks are never broken by moving them across directories.
 	if lstat.Mode()&os.ModeSymlink != 0 {
 		resolved, evalErr := filepath.EvalSymlinks(agyBin)
-		if evalErr != nil || strings.TrimSpace(resolved) == "" || filepath.Clean(resolved) == filepath.Clean(agyBin) {
+		if evalErr != nil || !isSafeLauncherPath(resolved) || filepath.Clean(resolved) == filepath.Clean(agyBin) {
+			return
+		}
+		resolvedStat, statErr := os.Stat(resolved)
+		if statErr != nil || !resolvedStat.Mode().IsRegular() {
 			return
 		}
 		targetData, readErr := readHeaderBytes(resolved, 8192)
@@ -844,6 +860,9 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 		if writeLauncherWrapper(agyBin, []byte(script)) == nil {
 			syncAgyBinarySidecar(agyBin)
 		}
+		return
+	}
+	if !lstat.Mode().IsRegular() {
 		return
 	}
 
@@ -881,7 +900,7 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 		syncAgyBinarySidecar(agyBin)
 		return
 	}
-	if existingReal := extractWrapperRealCommand(text); existingReal != "" {
+	if existingReal := extractWrapperRealCommand(text); isSafeLauncherPath(existingReal) {
 		if realRef == "" {
 			realRef = existingReal
 		} else if _, statErr := os.Stat(realRef); statErr != nil {
@@ -896,6 +915,9 @@ func (a *Application) ensureAgyLauncherGuardForPathLocked(agyBin string) {
 }
 
 func writeExecutableAtomically(path string, data []byte) error {
+	if !isSafeLauncherPath(path) {
+		return os.ErrInvalid
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".agy-swap-wrapper-*")
 	if err != nil {
@@ -963,7 +985,7 @@ func (a *Application) ensureAgyLauncherGuardLockedWithSettings(settings AppSetti
 	a.ensureAgyLauncherGuardForPathLocked(defaultBin)
 	a.ensureAgyLauncherGuardForPathLocked(ideBin)
 
-	if envBin := strings.TrimSpace(os.Getenv("AGY_SWAP_AGY_BIN")); envBin != "" &&
+	if envBin := strings.TrimSpace(os.Getenv("AGY_SWAP_AGY_BIN")); isSafeLauncherPath(envBin) &&
 		filepath.Clean(envBin) != filepath.Clean(defaultBin) &&
 		filepath.Clean(envBin) != filepath.Clean(ideBin) {
 		a.ensureAgyLauncherGuardForPathLocked(envBin)
@@ -971,7 +993,7 @@ func (a *Application) ensureAgyLauncherGuardLockedWithSettings(settings AppSetti
 	if hasSettings {
 		if target, ok := settings.Targets["agy"]; ok && target.Enabled {
 			cmd := strings.TrimSpace(target.Command)
-			if cmd != "" && cmd != "agy" && filepath.IsAbs(cmd) &&
+			if isSafeLauncherPath(cmd) && cmd != "agy" && filepath.IsAbs(cmd) &&
 				filepath.Clean(cmd) != filepath.Clean(defaultBin) &&
 				filepath.Clean(cmd) != filepath.Clean(ideBin) {
 				a.ensureAgyLauncherGuardForPathLocked(cmd)

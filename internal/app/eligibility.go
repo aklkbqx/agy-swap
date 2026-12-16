@@ -178,7 +178,15 @@ func safeGoogleURL(raw string) string {
 	if err != nil || u.Scheme != "https" || u.User != nil {
 		return ""
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") || strings.Contains(host, "..") {
+		return ""
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return ""
+		}
+	}
 	isGoogleCom := host == "google.com" || strings.HasSuffix(host, ".google.com")
 	isDotGoogle := strings.HasSuffix(host, ".google") && strings.Count(host, ".") >= 1
 	if !isGoogleCom && !isDotGoogle {

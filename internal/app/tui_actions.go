@@ -61,7 +61,7 @@ func (a *Application) applyTUIForm(ctx context.Context, state *tuiState) (string
 		if err := a.store.SaveSettings(settings); err != nil {
 			return "", err
 		}
-		return "Saved profile " + name, nil
+		return "Saved profile " + cleanDisplayText(name), nil
 
 	case "tags":
 		email, _, ok := state.selectedAccount()
@@ -80,7 +80,7 @@ func (a *Application) applyTUIForm(ctx context.Context, state *tuiState) (string
 		if err := a.store.SaveSettings(settings); err != nil {
 			return "", err
 		}
-		return "Updated tags for " + email, nil
+		return "Updated tags for " + cleanDisplayText(email), nil
 
 	case "settings":
 		settings, err := a.loadSettings()
@@ -117,7 +117,7 @@ func (a *Application) applyTUIForm(ctx context.Context, state *tuiState) (string
 		if err := a.store.SaveSettings(settings); err != nil {
 			return "", err
 		}
-		return "Saved alias " + name, nil
+		return "Saved alias " + cleanDisplayText(name), nil
 
 	case "binding":
 		path := cleanBindingPath(formField(form, "path"))
@@ -167,7 +167,7 @@ func (a *Application) applyTUIForm(ctx context.Context, state *tuiState) (string
 		if err := a.store.SaveSettings(settings); err != nil {
 			return "", err
 		}
-		return "Saved target " + name, nil
+		return "Saved target " + cleanDisplayText(name), nil
 	default:
 		return "", fmt.Errorf("unsupported TUI form %q", form.Kind)
 	}

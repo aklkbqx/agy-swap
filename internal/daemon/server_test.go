@@ -405,7 +405,7 @@ func TestHandleRefreshAndBreakerResetRejectInvalidJSONAndUnknownProvider(t *test
 	handler := srv.routes()
 
 	// Unknown provider must return 404 without consuming AllowRefresh("_all") or similar.
-	req := httptest.NewRequest(http.MethodPost, "/v1/refresh", strings.NewReader(`{"provider":"does-not-exist"}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/refresh", strings.NewReader(`{"provider":"does-not-exist"}`))
 	req.Header.Set("X-Swap-Token", srv.Token())
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
@@ -415,7 +415,7 @@ func TestHandleRefreshAndBreakerResetRejectInvalidJSONAndUnknownProvider(t *test
 
 	// Malformed JSON on /v1/refresh and /v1/breaker/reset must return 400.
 	for _, path := range []string{"/v1/refresh", "/v1/breaker/reset"} {
-		badReq := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{invalid`))
+		badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(`{invalid`))
 		badReq.Header.Set("X-Swap-Token", srv.Token())
 		badRec := httptest.NewRecorder()
 		handler.ServeHTTP(badRec, badReq)
@@ -576,7 +576,7 @@ func TestHandleHandoffHonorsForceFlag(t *testing.T) {
 	srv.Governor().TripProvider("agy", "test open")
 
 	raw, _ := json.Marshal(HandoffRequest{TargetProvider: "agy", TargetAccount: "b@example.test", Force: true, DryRun: true})
-	req := httptest.NewRequest(http.MethodPost, "/v1/handoff", bytes.NewReader(raw))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/v1/handoff", bytes.NewReader(raw))
 	req.Header.Set("X-Swap-Token", srv.Token())
 	rec := httptest.NewRecorder()
 	srv.routes().ServeHTTP(rec, req)

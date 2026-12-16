@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,8 +47,28 @@ func normalizedReleaseTag(tag string) string {
 	return client.NormalizedReleaseTag(tag)
 }
 
+func validateReleaseEndpointURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return "", errors.New("release endpoint URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", errors.New("release endpoint URL is invalid")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "https" || (scheme == "http" && isLoopbackRedirectHost(u.Hostname())) {
+		return trimmed, nil
+	}
+	return "", fmt.Errorf("release endpoint URL must use https (got %q)", u.Scheme)
+}
+
 func (h *HTTPService) getBytes(ctx context.Context, endpoint string, headers map[string]string, timeout time.Duration, limit int64) ([]byte, int, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	safeEndpoint, urlErr := validateReleaseEndpointURL(endpoint)
+	if urlErr != nil {
+		return nil, 0, urlErr
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, safeEndpoint, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -58,7 +80,7 @@ func (h *HTTPService) getBytes(ctx context.Context, endpoint string, headers map
 	}
 	requestCtx, cancel := context.WithTimeout(request.Context(), timeout)
 	defer cancel()
-	response, err := h.do(request.WithContext(requestCtx))
+	response, err := h.doStrictTLS(request.WithContext(requestCtx))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -163,13 +185,57 @@ func (h *HTTPService) releaseFromSite(ctx context.Context, siteURL string) (gith
 	return release, true
 }
 
+// releaseSigningPubKeyB64 can be stamped at build time via -ldflags or
+// supplied via AGY_SWAP_RELEASE_PUBKEY (32-byte Ed25519 key in base64).
+var releaseSigningPubKeyB64 = ""
+
+func configuredReleaseSigningPubKey() string {
+	if env := strings.TrimSpace(os.Getenv("AGY_SWAP_RELEASE_PUBKEY")); env != "" {
+		return env
+	}
+	return strings.TrimSpace(releaseSigningPubKeyB64)
+}
+
+func parseReleasePublicKey(raw string) (ed25519.PublicKey, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Ed25519 release public key")
+	}
+	return ed25519.PublicKey(decoded), nil
+}
+
+func verifyChecksumsSignature(manifest, sigBytes []byte, pub ed25519.PublicKey) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("invalid Ed25519 release public key")
+	}
+	var sig []byte
+	if len(sigBytes) == ed25519.SignatureSize {
+		sig = sigBytes
+	} else {
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigBytes)))
+		if err != nil || len(decoded) != ed25519.SignatureSize {
+			return errors.New("invalid checksums.txt.sig encoding")
+		}
+		sig = decoded
+	}
+	if !ed25519.Verify(pub, manifest, sig) {
+		return errors.New("checksums.txt Ed25519 signature verification failed")
+	}
+	return nil
+}
+
 func assetCandidateURLs(releaseTag, assetName string, asset releaseAsset) []releaseCandidate {
 	tag := normalizedReleaseTag(releaseTag)
 	seen := make(map[string]struct{}, 4)
 	var out []releaseCandidate
-	add := func(rawURL string, headers map[string]string) {
+	mirror := strings.TrimRight(strings.TrimSpace(os.Getenv("AGY_SWAP_RELEASE_MIRROR")), "/")
+	allowLoopbackAsset := isLoopbackHTTPURL(releaseMetadataURL()) || isLoopbackHTTPURL(mirror)
+	add := func(rawURL string, headers map[string]string, isMirror bool) {
 		u := strings.TrimSpace(rawURL)
 		if u == "" {
+			return
+		}
+		if !isMirror && isLoopbackHTTPURL(u) && !allowLoopbackAsset {
 			return
 		}
 		if _, ok := seen[u]; ok {
@@ -179,15 +245,17 @@ func assetCandidateURLs(releaseTag, assetName string, asset releaseAsset) []rele
 		out = append(out, releaseCandidate{URL: u, Headers: headers})
 	}
 
-	add(asset.URL, nil)
-	if mirror := strings.TrimRight(strings.TrimSpace(os.Getenv("AGY_SWAP_RELEASE_MIRROR")), "/"); mirror != "" {
-		if tag != "" {
-			add(mirror+"/"+tag+"/"+assetName, nil)
+	add(asset.URL, nil, false)
+	if mirror != "" {
+		if _, err := validateReleaseEndpointURL(mirror); err == nil {
+			if tag != "" {
+				add(mirror+"/"+tag+"/"+assetName, nil, true)
+			}
+			add(mirror+"/"+assetName, nil, true)
 		}
-		add(mirror+"/"+assetName, nil)
 	}
 	if asset.APIURL != "" {
-		add(asset.APIURL, map[string]string{"Accept": "application/octet-stream"})
+		add(asset.APIURL, map[string]string{"Accept": "application/octet-stream"}, false)
 	}
 	return out
 }
@@ -244,7 +312,7 @@ func (a *Application) cmdUpdate(ctx context.Context, args cliArgs) int {
 	if runtime.GOOS == "windows" {
 		assetName += ".exe"
 	}
-	var binaryAsset, checksumsAsset releaseAsset
+	var binaryAsset, checksumsAsset, checksumsSigAsset releaseAsset
 	for _, asset := range release.Assets {
 		if asset.Name == assetName {
 			binaryAsset = asset
@@ -252,9 +320,20 @@ func (a *Application) cmdUpdate(ctx context.Context, args cliArgs) int {
 		if asset.Name == "checksums.txt" {
 			checksumsAsset = asset
 		}
+		if asset.Name == "checksums.txt.sig" {
+			checksumsSigAsset = asset
+		}
 	}
 	binaryCandidates := assetCandidateURLs(releaseTag, assetName, binaryAsset)
 	checksumCandidates := assetCandidateURLs(releaseTag, "checksums.txt", checksumsAsset)
+	checksumSigCandidates := assetCandidateURLs(releaseTag, "checksums.txt.sig", checksumsSigAsset)
+	if len(checksumsSigAsset.URL) == 0 && len(checksumCandidates) > 0 {
+		if base := strings.TrimSuffix(checksumsAsset.URL, "/checksums.txt"); base != checksumsAsset.URL {
+			checksumSigCandidates = assetCandidateURLs(releaseTag, "checksums.txt.sig", releaseAsset{Name: "checksums.txt.sig", URL: base + "/checksums.txt.sig"})
+		} else {
+			checksumSigCandidates = assetCandidateURLs(releaseTag, "checksums.txt.sig", releaseAsset{Name: "checksums.txt.sig", URL: releaseDownloadBase + "/" + releaseTag + "/checksums.txt.sig"})
+		}
+	}
 	if len(binaryCandidates) == 0 || len(checksumCandidates) == 0 {
 		fmt.Fprintf(a.Err, "%s✕ Release v%s does not contain %s (or checksums.txt) for %s/%s. Install from %s or run the matching platform installer.%s\n", a.p.Red, latest, assetName, runtime.GOOS, runtime.GOARCH, release.HTMLURL, a.p.Reset)
 		return 1
@@ -297,6 +376,25 @@ func (a *Application) cmdUpdate(ctx context.Context, args cliArgs) int {
 			fmt.Fprintf(a.Err, "  %sHint: %s%s\n", a.p.Yellow, hint, a.p.Reset)
 		}
 		return 1
+	}
+	if pubRaw := configuredReleaseSigningPubKey(); pubRaw != "" {
+		pubKey, keyErr := parseReleasePublicKey(pubRaw)
+		if keyErr != nil {
+			stop()
+			fmt.Fprintf(a.Err, "%s✕ Integrity verification failed: %v%s\n", a.p.Red, keyErr, a.p.Reset)
+			return 1
+		}
+		sigBytes, sigErr := a.http.downloadReleaseAsset(ctx, checksumSigCandidates, 15*time.Second, 16*1024)
+		if sigErr != nil {
+			stop()
+			fmt.Fprintf(a.Err, "%s✕ Download failed for checksums.txt.sig: %s%s\n", a.p.Red, formatUpdateDownloadError(sigErr), a.p.Reset)
+			return 1
+		}
+		if verifyErr := verifyChecksumsSignature(manifest, sigBytes, pubKey); verifyErr != nil {
+			stop()
+			fmt.Fprintf(a.Err, "%s✕ Integrity verification failed: %v%s\n", a.p.Red, verifyErr, a.p.Reset)
+			return 1
+		}
 	}
 	expected, err := expectedChecksum(manifest, assetName)
 	if err != nil {
@@ -673,7 +771,11 @@ type dohJSONResponse struct {
 
 func defaultDoHEndpoints() []string {
 	if custom := strings.TrimSpace(os.Getenv("AGY_SWAP_DOH_URL")); custom != "" {
-		return []string{custom}
+		safe, err := validateReleaseEndpointURL(custom)
+		if err != nil {
+			return nil
+		}
+		return []string{safe}
 	}
 	return []string{
 		"https://1.1.1.1/dns-query",

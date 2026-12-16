@@ -572,6 +572,7 @@ func TestManualSwitchHasSwarmDoesNotDeadlockWhenWorkersIdle(t *testing.T) {
 }
 
 func TestManualSwitchEmptySessionDoesNotHijackUnrelatedCwdConversation(t *testing.T) {
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "1")
 	binPath := buildMockManualAgyBinary(t)
 	a, _ := setupManualSwitchTestApp(t)
 	pid := os.Getpid()

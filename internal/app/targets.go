@@ -39,7 +39,7 @@ func (a *Application) cmdTarget(opts extendedOptions, positional []string) int {
 			return a.extendedResult("target list", opts, data, nil)
 		}
 		for _, item := range data {
-			fmt.Fprintf(a.Out, "%s  %s  available=%v enabled=%v\n", item["name"], item["command"], item["available"], item["enabled"])
+			fmt.Fprintf(a.Out, "%s  %s  available=%v enabled=%v\n", cleanDisplayText(fmt.Sprint(item["name"])), cleanDisplayText(fmt.Sprint(item["command"])), item["available"], item["enabled"])
 		}
 		return 0
 	case "check":
@@ -68,7 +68,7 @@ func (a *Application) cmdTarget(opts extendedOptions, positional []string) int {
 		if lookErr != nil {
 			return a.extendedError("target check", opts, lookErr)
 		}
-		fmt.Fprintf(a.Out, "%s is available at %s\n", name, path)
+		fmt.Fprintf(a.Out, "%s is available at %s\n", cleanDisplayText(name), cleanDisplayText(path))
 		return 0
 	case "set":
 		if len(positional) < 3 {
@@ -88,7 +88,7 @@ func (a *Application) cmdTarget(opts extendedOptions, positional []string) int {
 		if opts.JSON {
 			return a.extendedResult("target set", opts, map[string]any{"name": name, "target": settings.Targets[name]}, nil)
 		}
-		fmt.Fprintf(a.Out, "%s -> %s\n", name, command)
+		fmt.Fprintf(a.Out, "%s -> %s\n", cleanDisplayText(name), cleanDisplayText(command))
 		return 0
 	case "remove", "rm":
 		if len(positional) < 2 {

@@ -760,30 +760,30 @@ func collectLedgerGitParts(cwd, baseGitHead string) []string {
 	runGit := func(args ...string) string {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		out, cmdErr := exec.CommandContext(ctx, gitBin, append([]string{"--no-optional-locks", "-C", cwd}, args...)...).Output()
+		out, cmdErr := runGitBounded(ctx, gitBin, cwd, maxGitCommandOutputBytes, args...)
 		if cmdErr != nil {
 			return ""
 		}
-		return strings.TrimSpace(string(out))
+		return strings.TrimSpace(out)
 	}
 
 	var parts []string
 	if gitHexSHARE.MatchString(baseGitHead) {
-		commits := runGit("log", "--oneline", fmt.Sprintf("-n%d", maxChainGitLogLines), baseGitHead+"..HEAD")
+		commits := runGit("log", "--oneline", "--no-ext-diff", "--no-textconv", fmt.Sprintf("-n%d", maxChainGitLogLines), baseGitHead+"..HEAD")
 		if commits != "" {
-			parts = append(parts, fmt.Sprintf("Commits since chain start (`git log --oneline %s..HEAD`):\n```text\n%s\n```", shortGitSHA(baseGitHead), commits))
+			parts = append(parts, fmt.Sprintf("Commits since chain start (`git log --oneline %s..HEAD`):\n```text\n%s\n```", shortGitSHA(baseGitHead), sanitizeMarkdownFenceBody(commits)))
 		}
-	} else if commits := runGit("log", "--oneline", "-n5"); commits != "" {
-		parts = append(parts, "Recent commits (`git log --oneline -n5`):\n```text\n"+commits+"\n```")
+	} else if commits := runGit("log", "--oneline", "--no-ext-diff", "--no-textconv", "-n5"); commits != "" {
+		parts = append(parts, "Recent commits (`git log --oneline -n5`):\n```text\n"+sanitizeMarkdownFenceBody(commits)+"\n```")
 	}
 
 	if statusShort := runGit("status", "--short"); statusShort != "" {
 		parts = append(parts, formatCappedGitBlock("Working tree (`git status --short`):", statusShort, 30, false))
 	}
-	if stagedStat := runGit("diff", "--cached", "--stat"); stagedStat != "" {
+	if stagedStat := runGit("diff", "--cached", "--stat", "--no-ext-diff", "--no-textconv"); stagedStat != "" {
 		parts = append(parts, formatCappedGitBlock("Staged diff stat (`git diff --cached --stat`):", stagedStat, 20, true))
 	}
-	if diffStat := runGit("diff", "--stat"); diffStat != "" {
+	if diffStat := runGit("diff", "--stat", "--no-ext-diff", "--no-textconv"); diffStat != "" {
 		parts = append(parts, formatCappedGitBlock("Unstaged diff stat (`git diff --stat`):", diffStat, 20, true))
 	}
 	return parts
@@ -800,11 +800,11 @@ func gitHeadSHA(cwd string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, cmdErr := exec.CommandContext(ctx, gitBin, "-C", cwd, "rev-parse", "HEAD").Output()
+	out, cmdErr := runGitBounded(ctx, gitBin, cwd, 4096, "rev-parse", "HEAD")
 	if cmdErr != nil {
 		return ""
 	}
-	sha := strings.TrimSpace(string(out))
+	sha := strings.TrimSpace(out)
 	if !gitHexSHARE.MatchString(sha) {
 		return ""
 	}

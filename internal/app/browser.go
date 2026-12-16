@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -10,24 +12,48 @@ import (
 
 const githubSponsorsURL = "https://github.com/sponsors/aklkbqx"
 
+func validateExternalBrowserURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return "", errors.New("browser URL is invalid")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", errors.New("browser URL must use a valid host without userinfo")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(scheme == "http" && isLoopbackRedirectHost(u.Hostname())) {
+		return "", fmt.Errorf("refusing unsafe browser URL scheme %q", u.Scheme)
+	}
+	return u.String(), nil
+}
+
 // openInBrowser hands the link to the system opener as one argument, so a
 // long link reaches the browser whole: no shell, clipboard or line wrap.
 func openInBrowser(_ context.Context, link string) error {
+	safeURL, err := validateExternalBrowserURL(link)
+	if err != nil {
+		return err
+	}
 	switch runtime.GOOS {
 	case "darwin":
-		return startDetached(exec.Command("open", link))
+		return startDetached(exec.Command("open", "--", safeURL))
 	case "windows":
-		return startDetached(exec.Command("rundll32", "url.dll,FileProtocolHandler", link))
+		return startDetached(exec.Command("rundll32", "url.dll,FileProtocolHandler", safeURL))
 	}
-	return startDetached(exec.Command("xdg-open", link))
+	return startDetached(exec.Command("xdg-open", safeURL))
 }
 
 func (a *Application) openExternalURL(ctx context.Context, link string) error {
+	safeURL, err := validateExternalBrowserURL(link)
+	if err != nil {
+		return err
+	}
 	open := a.openURL
 	if open == nil {
 		open = openInBrowser
 	}
-	return open(ctx, link)
+	return open(ctx, safeURL)
 }
 
 // openVerification opens Google's page for an account that needs it and

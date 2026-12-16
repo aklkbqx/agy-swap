@@ -38,15 +38,19 @@ func darwinHandlerObjCDebugPrelude() string {
 
 static BOOL agyClickDebugDisabled(void) {
     NSDictionary<NSString *, NSString *> *env = [[NSProcessInfo processInfo] environment];
-    NSString *dbg = [[env objectForKey:@"AGY_SWAP_CLICK_DEBUG"] lowercaseString];
-    if (dbg != nil) {
-        dbg = [dbg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if ([dbg isEqualToString:@"0"] || [dbg isEqualToString:@"false"] || [dbg isEqualToString:@"off"] || [dbg isEqualToString:@"no"]) {
-            return YES;
-        }
-    }
     NSString *trace = [[env objectForKey:@"AGY_SWAP_TRACE"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return [trace isEqualToString:@"0"];
+    if ([trace isEqualToString:@"0"]) {
+        return YES;
+    }
+    NSString *dbg = [[env objectForKey:@"AGY_SWAP_CLICK_DEBUG"] lowercaseString];
+    if (dbg == nil) {
+        return YES;
+    }
+    dbg = [dbg stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([dbg isEqualToString:@"1"] || [dbg isEqualToString:@"true"] || [dbg isEqualToString:@"yes"] || [dbg isEqualToString:@"on"] || [dbg isEqualToString:@"verbose"] || [dbg isEqualToString:@"2"]) {
+        return NO;
+    }
+    return YES;
 }
 
 static NSString *agyClickDebugLogPath(void) {
@@ -214,7 +218,7 @@ func darwinHandlerObjCEventMethod(escaped string) string {
     if (lenOK && schemeOK) {
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:binPath];
-        task.arguments = @[@"_open-url", urlStr];
+        task.arguments = @[@"_open-url", @"--", urlStr];
         task.standardInput = [NSFileHandle fileHandleWithNullDevice];
         task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
 
@@ -378,7 +382,7 @@ func darwinAppleScriptHandlerSource(binPath string) string {
 	return fmt.Sprintf(
 		"on open location this_URL\n"+
 			"\tif (length of this_URL) > 0 and (length of this_URL) <= 512 and this_URL starts with \"agy-swap://\" then\n"+
-			"\t\tdo shell script quoted form of \"%s\" & \" _open-url \" & quoted form of this_URL\n"+
+			"\t\tdo shell script quoted form of \"%s\" & \" _open-url -- \" & quoted form of this_URL\n"+
 			"\tend if\n"+
 			"end open location\n",
 		escapedBin,

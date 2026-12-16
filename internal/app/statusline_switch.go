@@ -76,7 +76,7 @@ func (a *Application) printStatuslineSwitchList(entries []statuslineSwitchEntry)
 		if !e.Ready {
 			state = "limited"
 		}
-		fmt.Fprintf(a.Out, "  %2d) %s %-14s %-24s %s · %s\n", e.Index, marker, e.Alias, "<"+e.Email+">", pctStr, state)
+		fmt.Fprintf(a.Out, "  %2d) %s %-14s %-24s %s · %s\n", e.Index, marker, cleanDisplayText(e.Alias), "<"+cleanDisplayText(e.Email)+">", pctStr, state)
 	}
 }
 
@@ -208,25 +208,23 @@ func (a *Application) executePickerSwitch(
 		}
 		if err := hudipc.WriteSwitchRequest(a.paths.ConfigDir, targetPID, req); err != nil {
 			a.logClickDebug(targetPID, "picker", "switch", "error", err.Error(), map[string]any{
-				"mode":         "supervised",
-				"request_id":   req.RequestID,
-				"account_key":  accountKey,
-				"target_email": targetEmail,
-				"alias":        targetAlias,
-				"force":        opts.Force,
-				"write_err":    err.Error(),
+				"mode":        "supervised",
+				"request_id":  req.RequestID,
+				"account_key": accountKey,
+				"alias":       targetAlias,
+				"force":       opts.Force,
+				"write_err":   err.Error(),
 			})
 			return a.extendedError("statusline switch", opts, err)
 		}
 		sigErr := signalSupervisorManualSwitch(targetPID)
 		a.logClickDebug(targetPID, "picker", "switch", "ok", "", map[string]any{
-			"mode":         "supervised",
-			"request_id":   req.RequestID,
-			"account_key":  accountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"force":        opts.Force,
-			"signal_err":   errText(sigErr),
+			"mode":        "supervised",
+			"request_id":  req.RequestID,
+			"account_key": accountKey,
+			"alias":       targetAlias,
+			"force":       opts.Force,
+			"signal_err":  errText(sigErr),
 		})
 		if opts.JSON {
 			return a.extendedResult("statusline switch", opts, map[string]any{
@@ -238,58 +236,53 @@ func (a *Application) executePickerSwitch(
 				"force":       opts.Force,
 			}, nil)
 		}
-		fmt.Fprintf(a.Out, "Queued switch to %s (%s) for supervised session %d.\n", targetAlias, targetEmail, targetPID)
+		fmt.Fprintf(a.Out, "Queued switch to %s (%s) for supervised session %d.\n", cleanDisplayText(targetAlias), cleanDisplayText(targetEmail), targetPID)
 		return 0
 	}
 
 	acc := accounts.ByEmail[targetEmail]
 	if accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 		a.logClickDebug(targetPID, "picker", "switch", "error", "account_requires_reauth", map[string]any{
-			"mode":         "disk",
-			"account_key":  accountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"force":        opts.Force,
+			"mode":        "disk",
+			"account_key": accountKey,
+			"alias":       targetAlias,
+			"force":       opts.Force,
 		})
 		return a.extendedError("statusline switch", opts, fmt.Errorf("account %s requires re-authentication", targetEmail))
 	}
 	if _, inelig := accountEligibility(acc); inelig {
 		a.logClickDebug(targetPID, "picker", "switch", "error", "account_ineligible", map[string]any{
-			"mode":         "disk",
-			"account_key":  accountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"force":        opts.Force,
+			"mode":        "disk",
+			"account_key": accountKey,
+			"alias":       targetAlias,
+			"force":       opts.Force,
 		})
 		return a.extendedError("statusline switch", opts, fmt.Errorf("account %s is ineligible", targetEmail))
 	}
 	tok, tokErr := a.accountToken(ctx, acc)
 	if tokErr != nil || strings.TrimSpace(tok) == "" {
 		a.logClickDebug(targetPID, "picker", "switch", "error", "token_load_failed", map[string]any{
-			"mode":         "disk",
-			"account_key":  accountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"force":        opts.Force,
+			"mode":        "disk",
+			"account_key": accountKey,
+			"alias":       targetAlias,
+			"force":       opts.Force,
 		})
 		return a.extendedError("statusline switch", opts, fmt.Errorf("failed to load credentials for %s", targetEmail))
 	}
 	if !a.applyAccountWithModeManual(ctx, tok, targetEmail, "", true) {
 		a.logClickDebug(targetPID, "picker", "switch", "error", "apply_credentials_failed", map[string]any{
-			"mode":         "disk",
-			"account_key":  accountKey,
-			"target_email": targetEmail,
-			"alias":        targetAlias,
-			"force":        opts.Force,
+			"mode":        "disk",
+			"account_key": accountKey,
+			"alias":       targetAlias,
+			"force":       opts.Force,
 		})
 		return a.extendedError("statusline switch", opts, fmt.Errorf("failed to switch disk credentials to %s", targetEmail))
 	}
 	a.logClickDebug(targetPID, "picker", "switch", "ok", supReason, map[string]any{
-		"mode":         "disk",
-		"account_key":  accountKey,
-		"target_email": targetEmail,
-		"alias":        targetAlias,
-		"force":        opts.Force,
+		"mode":        "disk",
+		"account_key": accountKey,
+		"alias":       targetAlias,
+		"force":       opts.Force,
 	})
 	_ = hudipc.WriteLastDiskSwitch(a.paths.ConfigDir, hudipc.LastDiskSwitch{
 		AccountKey: accountKey,
@@ -304,6 +297,6 @@ func (a *Application) executePickerSwitch(
 			"account_key": accountKey,
 		}, nil)
 	}
-	fmt.Fprintf(a.Out, "Switched active account to %s (%s).\n", targetAlias, targetEmail)
+	fmt.Fprintf(a.Out, "Switched active account to %s (%s).\n", cleanDisplayText(targetAlias), cleanDisplayText(targetEmail))
 	return 0
 }

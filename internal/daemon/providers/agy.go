@@ -142,16 +142,29 @@ func (a *AgyAdapter) Swap(ctx context.Context, req SwapRequest) (SwapResult, err
 		return SwapResult{}, fmt.Errorf("agy-swap binary not found: %w", err)
 	}
 	args := []string{}
-	if req.Account == "" || strings.EqualFold(req.Account, "best") {
+	isBest := strings.TrimSpace(req.Account) == "" || strings.EqualFold(strings.TrimSpace(req.Account), "best")
+	if isBest {
 		args = append(args, "next")
-		if req.Family != "" {
-			args = append(args, "--family", req.Family)
+		if fam := strings.TrimSpace(req.Family); fam != "" {
+			cleanFam, famErr := ValidateCLIArg("family", fam, true)
+			if famErr != nil {
+				return SwapResult{Provider: "agy", Mode: "global", Switched: false, Reason: famErr.Error()}, famErr
+			}
+			args = append(args, "--family", cleanFam)
+		}
+		if req.NoRestartIDE {
+			args = append(args, "--no-restart-ide")
 		}
 	} else {
-		args = append(args, "switch", "--", req.Account)
-	}
-	if req.NoRestartIDE {
-		args = append(args, "--no-restart-ide")
+		cleanAccount, accErr := ValidateCLIArg("account", req.Account, true)
+		if accErr != nil {
+			return SwapResult{Provider: "agy", Mode: "global", Switched: false, Reason: accErr.Error()}, accErr
+		}
+		args = append(args, "switch")
+		if req.NoRestartIDE {
+			args = append(args, "--no-restart-ide")
+		}
+		args = append(args, "--", cleanAccount)
 	}
 	_, stderr, code, runErr := a.runner.Run(ctx, bin, args...)
 	if runErr != nil || code != 0 {

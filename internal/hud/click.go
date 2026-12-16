@@ -47,6 +47,7 @@ type clickRuntime struct {
 	term                  string
 	debugEnabled          bool
 	debugVerbose          bool
+	getenv                func(string) string
 	now                   time.Time
 	emitOSC8              bool
 	writeHitMap           bool
@@ -137,6 +138,7 @@ func newClickRuntime(
 		term:                  term,
 		debugEnabled:          debugEnabled,
 		debugVerbose:          debugVerbose,
+		getenv:                getenv,
 		now:                   now,
 		allowCooldown:         cfg.AllowCooldownClick,
 		bucket:                hudipc.ClickWindowBucket(now),
@@ -299,7 +301,7 @@ func (cr *clickRuntime) finalizeOutput(rendered string, cols int) string {
 			_, statErr := os.Stat(p)
 			rmErr := os.Remove(p) // best-effort cleanup when no clickable fleet targets are visible
 			if cr.debugEnabled && statErr == nil && rmErr == nil {
-				hudipc.AppendClickDebugEvent(cr.swapDir, hudipc.ClickDebugEvent{
+				hudipc.AppendClickDebugEventWithGetenv(cr.swapDir, hudipc.ClickDebugEvent{
 					SupPID:    cr.supervisorPID,
 					Component: "hud",
 					Event:     "hitmap_removed",
@@ -309,7 +311,7 @@ func (cr *clickRuntime) finalizeOutput(rendered string, cols int) string {
 						"state_dir": cr.stateDir,
 						"width":     cols,
 					},
-				})
+				}, cr.getenv)
 			}
 		}
 	}
@@ -337,6 +339,9 @@ func summarizeHitTargets(targets []hudipc.HitTarget) []string {
 }
 
 func (cr *clickRuntime) logHitMapWrite(hm hudipc.HitMap, wrote bool, writeErr error) {
+	if cr == nil || !cr.debugEnabled {
+		return
+	}
 	ev := hudipc.ClickDebugEvent{
 		SupPID:    cr.supervisorPID,
 		Component: "hud",
@@ -363,7 +368,7 @@ func (cr *clickRuntime) logHitMapWrite(hm hudipc.HitMap, wrote bool, writeErr er
 	} else if !wrote {
 		return
 	}
-	hudipc.AppendClickDebugEvent(cr.swapDir, ev)
+	hudipc.AppendClickDebugEventWithGetenv(cr.swapDir, ev, cr.getenv)
 }
 
 func (cr *clickRuntime) maybeLogRenderState(cols, targetCount int) {
@@ -394,7 +399,7 @@ func (cr *clickRuntime) maybeLogRenderState(cols, targetCount int) {
 	if cr.supervisorPID == 0 || cr.downgradeReason != "" || (!cr.writeHitMap && !cr.emitOSC8) {
 		outcome = "downgraded"
 	}
-	hudipc.AppendClickDebugEvent(cr.swapDir, hudipc.ClickDebugEvent{
+	hudipc.AppendClickDebugEventWithGetenv(cr.swapDir, hudipc.ClickDebugEvent{
 		SupPID:    cr.parsedEnvPID,
 		Component: "hud",
 		Event:     "render_state",
@@ -416,7 +421,7 @@ func (cr *clickRuntime) maybeLogRenderState(cols, targetCount int) {
 			"term_program":           cr.termProgram,
 			"term":                   cr.term,
 		},
-	})
+	}, cr.getenv)
 }
 
 func rowAnchorSignature(plain string, maxCols int) (sig string, startCol int) {

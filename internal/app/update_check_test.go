@@ -301,15 +301,27 @@ func TestUpdateCheckCachesFor24HoursAndHandlesErrorsSilently(t *testing.T) {
 	if !cached.CheckedAt.Equal(beforeCheckedAt) {
 		t.Fatalf("cache CheckedAt mutated on HTTP 500: got %v want %v", cached.CheckedAt, beforeCheckedAt)
 	}
+	if cached.ErrorAt.IsZero() {
+		t.Fatalf("expected cache ErrorAt to record HTTP 500 failure")
+	}
 
-	// Same/older version returns "" and refreshes cache for 24h.
+	// Negative cache suppresses repeated checks for 1h even after upstream recovers.
 	statusCode.Store(http.StatusOK)
 	payload.Store(`{"version":"2.25.0"}`)
+	if got := app.checkForUpdate(context.Background()); got != "" {
+		t.Fatalf("negative-cached check got %q, want empty", got)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("expected negative cache hit without network call (hits=%d)", hits.Load())
+	}
+
+	// Past 1h cooldown: retries network, gets same/older version, refreshes cache for 24h.
+	now = now.Add(61 * time.Minute)
 	if got := app.checkForUpdate(context.Background()); got != "" {
 		t.Fatalf("same version got %q, want empty", got)
 	}
 	if hits.Load() != 3 {
-		t.Fatalf("expected 3 hits, got %d", hits.Load())
+		t.Fatalf("expected 3 hits after cooldown expiry, got %d", hits.Load())
 	}
 	now = now.Add(1 * time.Hour)
 	if got := app.checkForUpdate(context.Background()); got != "" {

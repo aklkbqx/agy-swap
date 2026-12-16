@@ -231,7 +231,13 @@ func (g *GeminiAdapter) BuildIsolatedLaunch(account string, extraArgs []string) 
 	argv = append(argv, extraArgs...)
 	env := map[string]string{}
 	if strings.HasPrefix(account, "profile:") {
-		env["GEMINI_PROFILE"] = strings.TrimPrefix(account, "profile:")
+		profile := strings.TrimSpace(strings.TrimPrefix(account, "profile:"))
+		if profile == "" || strings.HasPrefix(profile, "-") || strings.Contains(profile, "..") || strings.ContainsAny(profile, `/\`) || RejectControlChars("gemini profile", profile) != nil {
+			return nil, nil, errors.New("invalid gemini profile name")
+		}
+		env["GEMINI_PROFILE"] = profile
+	} else if err := RejectControlChars("gemini account", account); err != nil {
+		return nil, nil, err
 	}
 	return argv, env, nil
 }

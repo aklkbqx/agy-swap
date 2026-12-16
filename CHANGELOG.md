@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.1.2
+
+### Fixes
+
+- Harden daemon and demo server network boundaries: fail closed on empty WebSocket Host headers, cap JSON request bodies at 256 KiB, enforce bounded per-IP connection rate limits and right-to-left trusted proxy parsing, canonicalize forwarded IPv6 addresses, and isolate child process-group cleanup.
+- Harden handoff brief generation, CLI/TUI/HUD/Colab output, and local IPC: strip terminal ANSI escape sequences, bidirectional controls, carriage returns, and Markdown fence breakout sequences before emitting handoff briefs, keep click diagnostics opt-in, and enforce argument terminators across Git, browser, and SQLite helpers.
+- Harden credential vaults, backups, OAuth transfers, IDE hub checks, and installers: enforce strict TLS without insecure overrides across `update`, `install-agy`, and OAuth downloads, verify local Antigravity hub process identities alongside PIDs, pin official `install-agy` hosts across HTTP redirects, fail closed on release checksum signature mismatches when a release signing key is configured, and tighten symlink and permission checks on storage, launchers, and temporary files.
+- Website update: harden headers, Content Security Policy hashes, container execution, rate limiting, dependency pins, and metadata for v3.1.2.
+
 ## 3.1.1
 
 ### Fixes

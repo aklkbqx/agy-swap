@@ -12,6 +12,7 @@ import (
 )
 
 func TestStatuslineSwitchListSupervisedDiskInteractiveAndCancel(t *testing.T) {
+	t.Setenv("AGY_SWAP_CLICK_DEBUG", "1")
 	origAlive := sessionProcessAliveFunc
 	origNow := autoSwapNow
 	now := time.Date(2026, 12, 7, 11, 30, 0, 0, time.UTC)

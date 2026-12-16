@@ -81,7 +81,7 @@ func discoverRunningIDEHubs(home string) []ideHubDescriptor {
 		if json.Unmarshal(raw, &doc) != nil || doc.PID <= 0 {
 			continue
 		}
-		if !isProcessAlive(doc.PID) {
+		if !isProcessAlive(doc.PID) || !ideHubProcessCheck(doc.PID) {
 			continue
 		}
 		port := doc.HTTPPort
@@ -109,9 +109,37 @@ var localHubTransport = &http.Transport{
 	Proxy:               nil, // loopback-only: never route 127.0.0.1 through HTTP_PROXY
 }
 
+var ideHubProcessCheck = isIDEHubProcess
+
 var localHubClient = &http.Client{
-	Transport: localHubTransport,
-	Timeout:   2 * time.Second,
+	Transport:     localHubTransport,
+	Timeout:       2 * time.Second,
+	CheckRedirect: disallowHTTPRedirects,
+}
+
+func readFileTail(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("refusing symlink or non-regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	size := info.Size()
+	if size <= 0 || maxBytes <= 0 {
+		return nil, nil
+	}
+	if size > maxBytes {
+		if _, err := f.Seek(size-maxBytes, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 func callLocalHubRPC(ctx context.Context, hub ideHubDescriptor, method string) (map[string]any, error) {
@@ -354,13 +382,9 @@ func hasInFlightIDETurn(home string, now time.Time) bool {
 		if c.info != nil && c.info.ModTime().Before(cutoff) {
 			continue
 		}
-		raw, err := os.ReadFile(c.path)
+		raw, err := readFileTail(c.path, 256*1024)
 		if err != nil || len(raw) == 0 {
 			continue
-		}
-		// Inspect up to the last 256 KiB of each active log file.
-		if len(raw) > 256*1024 {
-			raw = raw[len(raw)-256*1024:]
 		}
 		modTime := now
 		if c.info != nil {
@@ -504,7 +528,7 @@ func syncIDEOnboardingStateOffline(home, email string, isGCPTos bool) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		selCmd := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		selCmd := exec.CommandContext(ctx, sqliteBin, "-init", "/dev/null", "-batch", "-bail", "-cmd", ".timeout 1500", "--", dbPath)
 		selCmd.Stdin = strings.NewReader("SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';\n")
 		out, err := selCmd.Output()
 		cancel()
@@ -541,7 +565,7 @@ func syncIDEOnboardingStateOffline(home, email string, isGCPTos bool) {
 		hexVal := hex.EncodeToString(updatedJSON)
 		updateSQL := "UPDATE ItemTable SET value = CAST(X'" + hexVal + "' AS TEXT) WHERE key = 'google.google-antigravity';"
 		uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		updCmd := exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		updCmd := exec.CommandContext(uCtx, sqliteBin, "-init", "/dev/null", "-batch", "-bail", "-cmd", ".timeout 1500", "--", dbPath)
 		updCmd.Stdin = strings.NewReader(updateSQL + "\n")
 		_ = updCmd.Run()
 		uCancel()
@@ -563,7 +587,7 @@ func clearIDEOnboardingStateOffline(home string) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		selCmd := exec.CommandContext(ctx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		selCmd := exec.CommandContext(ctx, sqliteBin, "-init", "/dev/null", "-batch", "-bail", "-cmd", ".timeout 1500", "--", dbPath)
 		selCmd.Stdin = strings.NewReader("SELECT value FROM ItemTable WHERE key = 'google.google-antigravity';\n")
 		out, err := selCmd.Output()
 		cancel()
@@ -600,7 +624,7 @@ func clearIDEOnboardingStateOffline(home string) {
 		hexVal := hex.EncodeToString(updatedJSON)
 		updateSQL := "UPDATE ItemTable SET value = CAST(X'" + hexVal + "' AS TEXT) WHERE key = 'google.google-antigravity';"
 		uCtx, uCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		clrCmd := exec.CommandContext(uCtx, sqliteBin, "-cmd", ".timeout 1500", dbPath)
+		clrCmd := exec.CommandContext(uCtx, sqliteBin, "-init", "/dev/null", "-batch", "-bail", "-cmd", ".timeout 1500", "--", dbPath)
 		clrCmd.Stdin = strings.NewReader(updateSQL + "\n")
 		_ = clrCmd.Run()
 		uCancel()

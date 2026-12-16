@@ -28,9 +28,12 @@ var (
 	updateCheckNow = func() time.Time { return time.Now().UTC() }
 )
 
+const updateCheckNegativeTTL = time.Hour
+
 type updateCheckCache struct {
 	CheckedAt     time.Time `json:"checked_at"`
 	LatestVersion string    `json:"latest_version"`
+	ErrorAt       time.Time `json:"error_at,omitempty"`
 }
 
 func updateCheckURL() string {
@@ -136,7 +139,11 @@ func (a *Application) fetchRemoteVersion(ctx context.Context) (string, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, updateCheckTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, updateCheckURL(), nil)
+	rawURL, err := validateReleaseEndpointURL(updateCheckURL())
+	if err != nil {
+		return "", false
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", false
 	}
@@ -178,14 +185,27 @@ func (a *Application) checkForUpdate(ctx context.Context) string {
 	}
 	cachePath := filepath.Join(a.paths.ConfigDir, updateCheckFileName)
 	now := updateCheckNow()
+	var cached updateCheckCache
+	hasCached := false
 	if raw, err := readLimited(cachePath, updateCheckMaxBytes); err == nil {
-		var cached updateCheckCache
-		if json.Unmarshal(raw, &cached) == nil && !cached.CheckedAt.IsZero() && !now.Before(cached.CheckedAt) && now.Sub(cached.CheckedAt) < updateCheckTTL {
-			return a.updateAvailableVersion(cached.LatestVersion)
+		if json.Unmarshal(raw, &cached) == nil {
+			hasCached = true
+			if !cached.CheckedAt.IsZero() && !now.Before(cached.CheckedAt) && now.Sub(cached.CheckedAt) < updateCheckTTL {
+				return a.updateAvailableVersion(cached.LatestVersion)
+			}
+			if !cached.ErrorAt.IsZero() && !now.Before(cached.ErrorAt) && now.Sub(cached.ErrorAt) < updateCheckNegativeTTL {
+				return ""
+			}
 		}
 	}
 	latest, ok := a.fetchRemoteVersion(ctx)
 	if !ok {
+		negEntry := updateCheckCache{ErrorAt: now}
+		if hasCached {
+			negEntry.CheckedAt = cached.CheckedAt
+			negEntry.LatestVersion = cached.LatestVersion
+		}
+		_ = atomicWriteJSON(cachePath, negEntry)
 		return ""
 	}
 	_ = atomicWriteJSON(cachePath, updateCheckCache{

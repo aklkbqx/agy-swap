@@ -489,7 +489,7 @@ func renderBriefDeltaSectionWithSet(
 			if c.Summary != "" {
 				summary := RedactHandoffTextWithSet(c.Summary, set)
 				if c.Failed && strings.Contains(summary, "\n") {
-					deltaSB.WriteString(line + " (failed):\n```text\n" + summary + "\n```\n")
+					deltaSB.WriteString(line + " (failed):\n```text\n" + sanitizeMarkdownFenceBody(summary) + "\n```\n")
 					continue
 				}
 				line += " -> " + summary

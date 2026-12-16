@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -88,14 +89,18 @@ func CountOrphanedTemps(stateDir string) int {
 }
 
 func writeBytesAtomic(dir, path string, payload []byte, sweep bool) error {
+	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to overwrite symlinked HUD state file")
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmpName := filepath.Join(dir, fmt.Sprintf("%s.tmp.%d.%d", filepath.Base(path), os.Getpid(), tempFileSeq.Add(1)))
-	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	_ = tmp.Chmod(0o600)
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)

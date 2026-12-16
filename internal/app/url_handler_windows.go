@@ -14,13 +14,16 @@ const (
 )
 
 func installClickHandlerOS(binPath string) (ClickHandlerInfo, error) {
+	if strings.TrimSpace(binPath) == "" || strings.ContainsAny(binPath, "\r\n\x00\"&|<>^%!") {
+		return ClickHandlerInfo{}, fmt.Errorf("invalid click handler binary path")
+	}
 	if _, err := exec.Command("reg", "add", winSchemeKey, "/ve", "/d", "URL:agy-swap Protocol", "/f").CombinedOutput(); err != nil {
 		return ClickHandlerInfo{}, fmt.Errorf("register protocol key: %w", err)
 	}
 	if _, err := exec.Command("reg", "add", winSchemeKey, "/v", "URL Protocol", "/t", "REG_SZ", "/d", "", "/f").CombinedOutput(); err != nil {
 		return ClickHandlerInfo{}, fmt.Errorf("register URL Protocol marker: %w", err)
 	}
-	cmdVal := fmt.Sprintf(`"%s" _open-url "%%1"`, strings.ReplaceAll(binPath, `"`, `\"`))
+	cmdVal := fmt.Sprintf(`"%s" _open-url -- "%%1"`, binPath)
 	if _, err := exec.Command("reg", "add", winCmdKey, "/ve", "/d", cmdVal, "/f").CombinedOutput(); err != nil {
 		return ClickHandlerInfo{}, fmt.Errorf("register command key: %w", err)
 	}

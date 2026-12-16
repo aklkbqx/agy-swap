@@ -2,9 +2,13 @@ package main
 
 import (
 	"bufio"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -25,7 +29,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: releasetool <checksums|verify-version|verify-assets|verify-metadata|verify-source|verify-builds|verify-live|release-notes|bump> [args]")
+		return errors.New("usage: releasetool <checksums|sign-checksums|verify-signature|verify-version|verify-assets|verify-metadata|verify-source|verify-builds|verify-live|release-notes|bump> [args]")
 	}
 	switch args[0] {
 	case "bump":
@@ -42,6 +46,16 @@ func run(args []string) error {
 			return errors.New("usage: releasetool checksums DIST_DIR")
 		}
 		return writeChecksums(args[1], filepath.Join(args[1], "checksums.txt"))
+	case "sign-checksums":
+		if len(args) != 4 {
+			return errors.New("usage: releasetool sign-checksums CHECKSUMS_FILE KEY_FILE SIG_FILE")
+		}
+		return signChecksums(args[1], args[2], args[3])
+	case "verify-signature":
+		if len(args) != 4 {
+			return errors.New("usage: releasetool verify-signature CHECKSUMS_FILE SIG_FILE PUBKEY")
+		}
+		return verifySignatureCmd(args[1], args[2], args[3])
 	case "verify-version":
 		if len(args) != 3 {
 			return errors.New("usage: releasetool verify-version VERSION INSTALLER")
@@ -92,7 +106,10 @@ func run(args []string) error {
 }
 
 func verifyAssets(version, dir string) error {
-	allowed := map[string]bool{"checksums.txt": true}
+	allowed := map[string]bool{
+		"checksums.txt":     true,
+		"checksums.txt.sig": true,
+	}
 	for _, target := range releaseTargets {
 		allowed["agy-swap_v"+version+"_"+target] = true
 	}
@@ -136,6 +153,109 @@ func verifyAssets(version, dir string) error {
 		if !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), checksums[name]) {
 			return fmt.Errorf("release checksum mismatch: %s", name)
 		}
+	}
+	if pub := strings.TrimSpace(os.Getenv("AGY_SWAP_RELEASE_PUBKEY")); pub != "" {
+		sigPath := filepath.Join(dir, "checksums.txt.sig")
+		if err := verifySignatureCmd(filepath.Join(dir, "checksums.txt"), sigPath, pub); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parseEd25519PrivateKey(raw []byte) (ed25519.PrivateKey, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if block, _ := pem.Decode(raw); block != nil {
+		key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKCS8 signing key: %w", err)
+		}
+		priv, ok := key.(ed25519.PrivateKey)
+		if !ok {
+			return nil, errors.New("signing key is not Ed25519")
+		}
+		return priv, nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("decode signing key: %w", err)
+	}
+	switch len(decoded) {
+	case ed25519.PrivateKeySize:
+		return ed25519.PrivateKey(decoded), nil
+	case ed25519.SeedSize:
+		return ed25519.NewKeyFromSeed(decoded), nil
+	default:
+		return nil, fmt.Errorf("invalid Ed25519 private key length %d", len(decoded))
+	}
+}
+
+func parseEd25519PublicKey(spec string) (ed25519.PublicKey, error) {
+	rawSpec := strings.TrimSpace(spec)
+	if data, err := os.ReadFile(rawSpec); err == nil {
+		if block, _ := pem.Decode(data); block != nil {
+			key, parseErr := x509.ParsePKIXPublicKey(block.Bytes)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse PKIX public key: %w", parseErr)
+			}
+			pub, ok := key.(ed25519.PublicKey)
+			if !ok {
+				return nil, errors.New("public key is not Ed25519")
+			}
+			return pub, nil
+		}
+		rawSpec = strings.TrimSpace(string(data))
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rawSpec)
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Ed25519 public key")
+	}
+	return ed25519.PublicKey(decoded), nil
+}
+
+func signChecksums(checksumsPath, keyPath, sigPath string) error {
+	manifest, err := os.ReadFile(checksumsPath)
+	if err != nil {
+		return err
+	}
+	keyBytes, err := os.ReadFile(keyPath)
+	if err != nil {
+		return err
+	}
+	priv, err := parseEd25519PrivateKey(keyBytes)
+	if err != nil {
+		return err
+	}
+	sig := ed25519.Sign(priv, manifest)
+	encoded := base64.StdEncoding.EncodeToString(sig) + "\n"
+	return os.WriteFile(sigPath, []byte(encoded), 0o644)
+}
+
+func verifySignatureCmd(checksumsPath, sigPath, pubSpec string) error {
+	manifest, err := os.ReadFile(checksumsPath)
+	if err != nil {
+		return err
+	}
+	sigRaw, err := os.ReadFile(sigPath)
+	if err != nil {
+		return err
+	}
+	pub, err := parseEd25519PublicKey(pubSpec)
+	if err != nil {
+		return err
+	}
+	var sig []byte
+	if len(sigRaw) == ed25519.SignatureSize {
+		sig = sigRaw
+	} else {
+		decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sigRaw)))
+		if decErr != nil || len(decoded) != ed25519.SignatureSize {
+			return errors.New("invalid checksums signature encoding")
+		}
+		sig = decoded
+	}
+	if !ed25519.Verify(pub, manifest, sig) {
+		return errors.New("checksums signature verification failed")
 	}
 	return nil
 }

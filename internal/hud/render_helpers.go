@@ -3,9 +3,45 @@ package hud
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var (
+	hudANSICSIRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	hudANSIOSCRE = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+)
+
+func sanitizeSpanText(s string) string {
+	if s == "" {
+		return ""
+	}
+	hasSpecial := false
+	for i := 0; i < len(s); i++ {
+		if b := s[i]; b < 0x20 || b >= 0x7f {
+			hasSpecial = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return s
+	}
+	out := hudANSIOSCRE.ReplaceAllString(s, "")
+	out = hudANSICSIRE.ReplaceAllString(out, "")
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return -1
+		}
+		if r == '\u200e' || r == '\u200f' || r == '\u061c' || (r >= '\u202a' && r <= '\u202e') || (r >= '\u2066' && r <= '\u2069') {
+			return -1
+		}
+		return r
+	}, out)
+}
 
 // ── Bucket / Color / Workspace Helpers ─────────────────────────────────────
 
@@ -212,7 +248,7 @@ func spansWidth(g group) int {
 		if sp.raw != "" {
 			continue
 		}
-		w += DisplayWidth(sp.text)
+		w += DisplayWidth(sanitizeSpanText(sp.text))
 	}
 	return w
 }
@@ -236,13 +272,14 @@ func renderSpansInto(b *strings.Builder, g group, th theme) int {
 			b.WriteString(sp.raw)
 			continue
 		}
-		plainW += DisplayWidth(sp.text)
+		clean := sanitizeSpanText(sp.text)
+		plainW += DisplayWidth(clean)
 		if sp.style != "" && th.enabled {
 			b.WriteString(sp.style)
-			b.WriteString(sp.text)
+			b.WriteString(clean)
 			b.WriteString(rst)
 		} else {
-			b.WriteString(sp.text)
+			b.WriteString(clean)
 		}
 	}
 	return plainW

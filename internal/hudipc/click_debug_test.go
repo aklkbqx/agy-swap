@@ -11,19 +11,24 @@ func TestClickDebugEnabledAndVerbose(t *testing.T) {
 	env := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
-	if !ClickDebugEnabled(nil) {
-		t.Fatal("expected nil getenv to default enabled=true")
+	if ClickDebugEnabled(nil) {
+		t.Fatal("expected nil getenv to default enabled=false")
 	}
-	if !ClickDebugEnabled(env(map[string]string{})) {
-		t.Fatal("expected empty env to default enabled=true")
+	if ClickDebugEnabled(env(map[string]string{})) {
+		t.Fatal("expected empty env to default enabled=false")
+	}
+	for _, on := range []string{"1", "true", "YES", "on", "verbose", "2"} {
+		if !ClickDebugEnabled(env(map[string]string{"AGY_SWAP_CLICK_DEBUG": on})) {
+			t.Fatalf("expected AGY_SWAP_CLICK_DEBUG=%q to enable logging", on)
+		}
 	}
 	for _, off := range []string{"0", "false", "OFF", "no"} {
 		if ClickDebugEnabled(env(map[string]string{"AGY_SWAP_CLICK_DEBUG": off})) {
 			t.Fatalf("expected AGY_SWAP_CLICK_DEBUG=%q to disable logging", off)
 		}
 	}
-	if ClickDebugEnabled(env(map[string]string{"AGY_SWAP_TRACE": "0"})) {
-		t.Fatal("expected AGY_SWAP_TRACE=0 to disable click debug logging")
+	if ClickDebugEnabled(env(map[string]string{"AGY_SWAP_CLICK_DEBUG": "1", "AGY_SWAP_TRACE": "0"})) {
+		t.Fatal("expected AGY_SWAP_TRACE=0 to disable click debug logging even when AGY_SWAP_CLICK_DEBUG=1")
 	}
 	if ClickDebugVerbose(env(map[string]string{"AGY_SWAP_CLICK_DEBUG": "1"})) {
 		t.Fatal("expected AGY_SWAP_CLICK_DEBUG=1 not to enable verbose")
@@ -69,7 +74,12 @@ func TestClickDebugRedactionAndEscapePreview(t *testing.T) {
 
 func TestClickDebugAppendRotateReadFilterAndClear(t *testing.T) {
 	swapDir := t.TempDir()
-	envOn := func(string) string { return "" }
+	envOn := func(k string) string {
+		if k == "AGY_SWAP_CLICK_DEBUG" {
+			return "1"
+		}
+		return ""
+	}
 
 	err := appendClickDebugEventWithLimit(swapDir, ClickDebugEvent{
 		PID:       101,

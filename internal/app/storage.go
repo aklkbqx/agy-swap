@@ -35,6 +35,13 @@ func restoreFiles(snapshot fileSnapshot) bool {
 }
 
 func readLimited(path string, max int64) ([]byte, error) {
+	info, lerr := os.Lstat(path)
+	if lerr != nil {
+		return nil, lerr
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink path: %s", path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err

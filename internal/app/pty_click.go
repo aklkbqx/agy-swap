@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -650,7 +651,7 @@ func (f *ptyClickFilter) handleSGRLeftPress(col, row int) bool {
 	if !matched {
 		f.armed = nil
 		alt, _, _, _, _, termRows := f.screen.mouseSnapshot()
-		f.logDebug("click_press_miss", "miss", diag.reason, map[string]any{
+		missData := map[string]any{
 			"col":               col,
 			"row":               row,
 			"term_rows":         termRows,
@@ -661,8 +662,11 @@ func (f *ptyClickFilter) handleSGRLeftPress(col, row int) bool {
 			"hitmap_width":      diag.hitmapWidth,
 			"hitmap_total_rows": diag.hitmapTotalRows,
 			"evaluated_targets": diag.evaluatedTargets,
-			"nearby_rows":       f.screen.nearbyRowSnapshot(row),
-		})
+		}
+		if hudipc.ClickDebugVerbose(os.Getenv) {
+			missData["nearby_rows"] = f.screen.nearbyRowSnapshot(row)
+		}
+		f.logDebug("click_press_miss", "miss", diag.reason, missData)
 		return false
 	}
 	copyTgt := tgt

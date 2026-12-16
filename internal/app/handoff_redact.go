@@ -180,9 +180,42 @@ func scrubExactRedactionSetLiterals(text string, set HandoffRedactionSet) string
 	return text
 }
 
-// ScrubHandoffSecrets scrubs high-confidence secrets (Google OAuth access and
-// refresh tokens, API keys, JWTs, GitHub/OpenAI/Anthropic/AWS tokens, Bearer
-// and Basic auth headers, PEM private keys, credentialed DB/HTTP URIs, signed
+// sanitizeMarkdownFenceBody prevents embedded text from breaking out of
+// Markdown code fences or injecting ANSI/Bidi terminal control sequences.
+func sanitizeMarkdownFenceBody(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := handoffANSIOSCRE.ReplaceAllString(s, "")
+	out = handoffANSICSIRE.ReplaceAllString(out, "")
+	out = handoffBidiRE.ReplaceAllString(out, "")
+	out = strings.ReplaceAll(out, "\r\n", "\n")
+	out = strings.ReplaceAll(out, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(out))
+	for _, r := range out {
+		if r < 0x20 && r != '\n' && r != '\t' {
+			continue
+		}
+		if r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.ReplaceAll(b.String(), "```", "'''")
+	return handoffTildeFenceLineRE.ReplaceAllString(cleaned, "${1}~-~")
+}
+
+func sanitizeMarkdownInline(s string) string {
+	if s == "" {
+		return ""
+	}
+	out := sanitizeMarkdownFenceBody(s)
+	out = strings.NewReplacer("\n", " ", "\t", " ", "`", "'").Replace(out)
+	return strings.TrimSpace(out)
+}
+
+// ScrubHandoffSecrets redacts high-confidence secrets (tokens, Bearer/Basic auth
 // URL query params, and go-keyring-base64 blobs) and reports whether any
 // high-confidence secret was detected.
 func ScrubHandoffSecrets(text string) (scrubbed string, hitHighConfidence bool) {

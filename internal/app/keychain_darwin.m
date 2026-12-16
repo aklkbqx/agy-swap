@@ -25,11 +25,15 @@ int storeSecret(const char *service, const char *account, const void *secret, lo
  LAContext *context = [[LAContext alloc] init];
  context.interactionNotAllowed = YES;
  CFDictionarySetValue(query, kSecUseAuthenticationContext, (CFTypeRef)context);
- const void *dataKey[] = {kSecValueData};
- const void *dataValue[] = {data};
- CFDictionaryRef update = CFDictionaryCreate(NULL, dataKey, dataValue, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+ const void *dataKeys[] = {kSecValueData, kSecAttrAccessible};
+ const void *dataValues[] = {data, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly};
+ CFDictionaryRef update = CFDictionaryCreate(NULL, dataKeys, dataValues, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
  OSStatus status = SecItemUpdate(query, update);
- if (status == errSecItemNotFound) { CFDictionarySetValue(query,kSecValueData,data); status = SecItemAdd(query,NULL); }
+ if (status == errSecItemNotFound) {
+  CFDictionarySetValue(query, kSecValueData, data);
+  CFDictionarySetValue(query, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+  status = SecItemAdd(query, NULL);
+ }
  [context release];
  CFRelease(update); CFRelease(query); CFRelease(data);
  return status == errSecSuccess;
@@ -61,6 +65,15 @@ int loadSecret(const char *service, const char *account, void **out, long *size)
  *out = buffer;
  *size = length;
  return 1;
+}
+
+void zeroAndFreeSecret(void *ptr, long size) {
+ if (ptr != NULL) {
+  if (size > 0) {
+   memset_s(ptr, (size_t)size, 0, (size_t)size);
+  }
+  free(ptr);
+ }
 }
 
 int deleteSecret(const char *service, const char *account) {

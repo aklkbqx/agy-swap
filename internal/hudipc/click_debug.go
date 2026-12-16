@@ -78,15 +78,20 @@ func ClickDebugLogPath(swapDir string) string {
 }
 
 // ClickDebugEnabled reports whether click-debug JSONL emission is active.
+// Defaults to OFF unless explicitly enabled via AGY_SWAP_CLICK_DEBUG.
 func ClickDebugEnabled(getenv func(string) string) bool {
 	if getenv == nil {
-		return true
-	}
-	switch strings.ToLower(strings.TrimSpace(getenv("AGY_SWAP_CLICK_DEBUG"))) {
-	case "0", "false", "off", "no":
 		return false
 	}
-	return strings.TrimSpace(getenv("AGY_SWAP_TRACE")) != "0"
+	if strings.TrimSpace(getenv("AGY_SWAP_TRACE")) == "0" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv("AGY_SWAP_CLICK_DEBUG"))) {
+	case "1", "true", "yes", "on", "verbose", "2":
+		return true
+	default:
+		return false
+	}
 }
 
 // ClickDebugVerbose reports whether verbose HUD render diagnostics are requested.
@@ -387,7 +392,12 @@ func sanitizeClickDebugMap(data map[string]any, depth int) map[string]any {
 // AppendClickDebugEvent appends a sanitized ClickDebugEvent to swapDir/journals/click-debug.jsonl.
 // It is best-effort and never returns an error to avoid disrupting click handling or rendering.
 func AppendClickDebugEvent(swapDir string, ev ClickDebugEvent) {
-	_ = appendClickDebugEventWithLimit(swapDir, ev, os.Getenv, maxClickDebugBytes)
+	AppendClickDebugEventWithGetenv(swapDir, ev, os.Getenv)
+}
+
+// AppendClickDebugEventWithGetenv appends a sanitized ClickDebugEvent honoring the supplied getenv lookup.
+func AppendClickDebugEventWithGetenv(swapDir string, ev ClickDebugEvent, getenv func(string) string) {
+	_ = appendClickDebugEventWithLimit(swapDir, ev, getenv, maxClickDebugBytes)
 }
 
 func appendClickDebugEventWithLimit(swapDir string, ev ClickDebugEvent, getenv func(string) string, maxBytes int64) error {
