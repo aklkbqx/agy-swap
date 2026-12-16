@@ -319,6 +319,9 @@ func pathsForHome(home string) Paths {
 		IDEOAuthToken:  filepath.Join(home, ".gemini", "antigravity", "antigravity-oauth-token"),
 		GoogleAccounts: filepath.Join(home, ".gemini", "google_accounts.json"),
 		JetskiToken:    filepath.Join(home, ".gemini", "jetski-standalone-oauth-token"),
+
+		UnifiedOAuthToken:    filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+		UnifiedSessionMarker: filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"),
 	}
 }
 
