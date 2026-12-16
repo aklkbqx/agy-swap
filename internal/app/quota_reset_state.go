@@ -30,6 +30,10 @@ type effectivePoolState struct {
 	other        poolLimit
 	otherName    string
 	limitingName string
+	// Other/OtherName expose the non-weekly, non-5h limit (unified plans
+	// report a single "plan" bucket) to the renderers.
+	Other     poolLimit
+	OtherName string
 }
 
 // isLogLimitSupersededByRawSnapshot mirrors isStaleLogLimitSupersededBySnapshot
@@ -156,6 +160,7 @@ func effectivePoolResetStates(account Account, now time.Time) []effectivePoolSta
 		if !st.Weekly.present && !st.FiveHour.present && !st.other.present {
 			continue
 		}
+		st.Other, st.OtherName = st.other, st.otherName
 		states = append(states, resolveEffectivePoolState(account, st, now))
 	}
 	return states

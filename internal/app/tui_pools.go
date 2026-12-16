@@ -53,6 +53,8 @@ type poolView struct {
 	label          string
 	weekly         poolLimit
 	fiveHour       poolLimit
+	other          poolLimit
+	otherName      string
 	limiting       poolLimit
 	limitingWindow string
 	state          poolState
@@ -77,7 +79,7 @@ func poolLabel(id, name string) string {
 func poolViews(account Account, now time.Time) []poolView {
 	var gemini, others []poolView
 	for _, st := range effectivePoolResetStates(account, now) {
-		if !st.Weekly.present && !st.FiveHour.present {
+		if !st.Weekly.present && !st.FiveHour.present && !st.Other.present {
 			continue
 		}
 		view := poolView{
@@ -85,6 +87,8 @@ func poolViews(account Account, now time.Time) []poolView {
 			label:               st.Label,
 			weekly:              st.Weekly,
 			fiveHour:            st.FiveHour,
+			other:               st.Other,
+			otherName:           st.OtherName,
 			limiting:            st.Limiting,
 			limitingWindow:      st.LimitingWindow,
 			state:               poolStateFor(st.Limiting.fraction),
