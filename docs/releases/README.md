@@ -1,6 +1,6 @@
 # Release history
 
-All 97 observed Tool version tags are recorded: 95 published stable Releases and 2 tag-only versions. Latest stable: **v3.1.2**.
+All 98 observed Tool version tags are recorded: 96 published stable Releases and 2 tag-only versions. Latest stable: **v3.1.3**.
 
 The [JSON inventory](index.json) contains public Tool commits and actual asset metadata. Historical metadata is not retrospective installation/deployment verification. Missing Site tags mean no matching tag was observed, not that no deployment occurred.
 
@@ -8,6 +8,7 @@ Historical documentation covers all versions; security fixes support only latest
 
 | Version | GitHub record | Published UTC | Assets | Matching Site tag observed | Evidence |
 | --- | --- | --- | ---: | --- | --- |
+| v3.1.3 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.1.3) | 2026-12-21T15:10:41Z | 7 | Yes | [Delivery summary](v3.1.3.md) |
 | v3.1.2 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.1.2) | 2026-12-16T05:47:13Z | 7 | Yes | [Delivery summary](v3.1.2.md) |
 | v3.1.1 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.1.1) | 2026-12-16T01:35:17Z | 7 | Yes | [Delivery summary](v3.1.1.md) |
 | v3.1.0 | [published](https://github.com/aklkbqx/agy-swap/releases/tag/v3.1.0) | 2026-12-13T14:26:54Z | 7 | Yes | [Delivery summary](v3.1.0.md) |
