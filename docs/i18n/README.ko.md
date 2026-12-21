@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.3: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.2.0: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (한국어)
@@ -100,6 +100,7 @@ agy-swap auto-swap sessions             # 실행 중인 감독형 터미널 세�
 ```bash
 agy-swap list                          # 저장된 계정 상태 및 할당량 목록 확인
 agy-swap recommend                     # 가장 안전한 다음 계정 추천 이유 확인
+agy-swap sw 2 --dry-run                # 전환할 세션 미리 보기
 agy-swap switch 2                      # 이메일, 별칭 또는 번호로 계정 전환
 agy-swap next --family claude          # 할당량 갱신 후 여유 있는 다음 계정으로 전환
 agy-swap profile list                  # 워크스페이스 프로필 목록 확인

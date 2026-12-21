@@ -91,6 +91,8 @@ type cliArgs struct {
 	legacyRemove, stringSwitch                                                  string
 	updateCheck, limitClear, groupSet                                           bool
 	restartIDE, noRestartIDE                                                    bool
+	dryRun, allTabs, allIdle, diskOnly, noReload                                bool
+	pid                                                                         int
 }
 
 func (a *Application) Run(ctx context.Context, argv []string) int {
@@ -143,6 +145,10 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		return 0
 	}
 	if args.help {
+		if args.command == "switch" || args.legacySwitch || args.stringSwitch != "" {
+			a.printSwitchUsage(a.Out)
+			return 0
+		}
 		a.printUsage(a.Out)
 		return 0
 	}
@@ -173,7 +179,9 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		}
 		command = "list"
 	}
-	a.reconciledAccounts = a.reconcileActiveSessionLoaded(ctx)
+	if !args.dryRun {
+		a.reconciledAccounts = a.reconcileActiveSessionLoaded(ctx)
+	}
 	a.syncQuotaSettings()
 	if (command == "switch" || command == "remove") && args.account == "" && !args.jsonOut && a.stdinTTY && a.stdoutTTY {
 		if command == "switch" {
@@ -252,7 +260,7 @@ commands:
   limits    Refresh and show live quota usage across accounts
   logout    Logout of active session
   next      Rotate to an account with available quota
-  switch    Switch to an account
+  switch    Switch to an account (alias: sw; 'agy-swap switch --help' for flags)
   remove    Remove a saved account
   status    Show active account details
   verify    Open Google's verification page for an account
@@ -287,235 +295,6 @@ extended commands:
 
 Most extended commands support --json. Secret backup passphrases can be read
 from stdin with --passphrase-stdin.`)
-}
-
-var cliBoolFlags = map[string]bool{
-	"-h": true, "--help": true,
-	"-v": true, "--version": true,
-	"--verbose": true, "--refresh": true, "--force": true, "--json": true,
-	"--restart-ide": true, "--no-restart-ide": true,
-	"--add": true, "--list": true, "--next": true, "--auto-rotate": true,
-	"--switch": true, "--status": true, "--logout": true,
-	"--once": true, "--apply": true, "--merge": true, "--open": true,
-	"--include-secrets": true, "--passphrase-stdin": true,
-	"--auto-swap": true, "--clear": true, "--live": true,
-	"--colab": true, "--legacy": true, "--plain": true,
-	"--no-color": true, "--events-only": true,
-}
-
-func parseCLIInlineBool(raw string) (bool, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "1", "true", "yes", "on":
-		return true, true
-	case "0", "false", "no", "off":
-		return false, true
-	default:
-		return false, false
-	}
-}
-
-func expandFlagEquals(argv []string) []string {
-	out := make([]string, 0, len(argv))
-	for i, arg := range argv {
-		if arg == "--" {
-			out = append(out, argv[i:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "--") {
-			if name, val, ok := strings.Cut(arg, "="); ok && name != "--" {
-				if cliBoolFlags[name] {
-					out = append(out, arg)
-					continue
-				}
-				out = append(out, name, val)
-				continue
-			}
-		}
-		out = append(out, arg)
-	}
-	return out
-}
-
-func parseCLI(argv []string) (cliArgs, error) {
-	argv = expandFlagEquals(argv)
-	var result cliArgs
-	result.group = "claude"
-	if len(argv) == 0 {
-		return result, nil
-	}
-	known := map[string]bool{"add": true, "list": true, "limits": true, "logout": true, "next": true, "switch": true, "remove": true, "status": true, "update": true, "version": true, "limit": true, "verify": true}
-	i := 0
-	if known[argv[0]] {
-		result.command = argv[0]
-		i = 1
-		if result.command == "limit" {
-			if i >= len(argv) || (argv[i] != "set" && argv[i] != "clear") {
-				return result, fmt.Errorf("limit requires the 'set' or 'clear' subcommand")
-			}
-			if argv[i] == "clear" {
-				result.limitClear = true
-				result.duration = "0s"
-			}
-			i++
-		}
-	}
-	for i < len(argv) {
-		arg := argv[i]
-		take := func() (string, error) {
-			i++
-			if i >= len(argv) {
-				return "", fmt.Errorf("argument %s requires a value", arg)
-			}
-			return argv[i], nil
-		}
-		if name, rawVal, hasEq := strings.Cut(arg, "="); hasEq && cliBoolFlags[name] {
-			val, valid := parseCLIInlineBool(rawVal)
-			if !valid {
-				return result, fmt.Errorf("invalid boolean value %q for %s", rawVal, name)
-			}
-			switch name {
-			case "-h", "--help":
-				result.help = val
-			case "-v", "--version":
-				result.version = val
-			case "--verbose":
-				result.verbose = val
-			case "--refresh":
-				result.refresh = val
-			case "--force":
-				result.force = val
-			case "--json":
-				result.jsonOut = val
-			case "--restart-ide":
-				result.restartIDE = val
-			case "--no-restart-ide":
-				result.noRestartIDE = val
-			case "--add":
-				result.legacyAdd = val
-			case "--list":
-				result.legacyList = val
-			case "--next", "--auto-rotate":
-				result.legacyNext = val
-			case "--switch":
-				result.legacySwitch = val
-			case "--status":
-				result.legacyStatus = val
-			case "--logout":
-				result.legacyLogout = val
-			default:
-				return result, fmt.Errorf("unrecognized argument: %s", arg)
-			}
-			i++
-			continue
-		}
-		switch arg {
-		case "-h", "--help":
-			result.help = true
-		case "-v", "--version":
-			result.version = true
-		case "--verbose":
-			result.verbose = true
-		case "--refresh":
-			result.refresh = true
-		case "--force":
-			result.force = true
-		case "--json":
-			result.jsonOut = true
-		case "--restart-ide":
-			result.restartIDE = true
-		case "--no-restart-ide":
-			result.noRestartIDE = true
-		case "--add":
-			result.legacyAdd = true
-		case "--list":
-			result.legacyList = true
-		case "--next", "--auto-rotate":
-			result.legacyNext = true
-		case "--switch":
-			result.legacySwitch = true
-		case "--status":
-			result.legacyStatus = true
-		case "--logout":
-			result.legacyLogout = true
-		case "--token":
-			value, err := take()
-			if err != nil {
-				return result, err
-			}
-			if value != "-" {
-				return result, fmt.Errorf("invalid choice for --token: %q (choose from '-')", value)
-			}
-			result.token = value
-		case "--family":
-			value, err := take()
-			if err != nil {
-				return result, err
-			}
-			if !isQuotaFamily(value) {
-				return result, fmt.Errorf("invalid family %q", value)
-			}
-			result.family = value
-		case "--group":
-			value, err := take()
-			if err != nil {
-				return result, err
-			}
-			if !isQuotaFamily(value) {
-				return result, fmt.Errorf("invalid group %q", value)
-			}
-			result.group = value
-			result.groupSet = true
-		case "--switch-to":
-			value, err := take()
-			if err != nil {
-				return result, err
-			}
-			result.stringSwitch = value
-		case "--remove":
-			value, err := take()
-			if err != nil {
-				return result, err
-			}
-			result.legacyRemove = value
-		default:
-			if strings.HasPrefix(arg, "-") {
-				return result, fmt.Errorf("unrecognized argument: %s", arg)
-			}
-			switch result.command {
-			case "update":
-				if arg != "check" || result.updateCheck {
-					return result, fmt.Errorf("unexpected argument: %s", arg)
-				}
-				result.updateCheck = true
-			case "switch", "remove", "verify":
-				if result.account != "" {
-					return result, fmt.Errorf("too many arguments")
-				}
-				result.account = arg
-			case "limit":
-				switch {
-				case result.account == "":
-					result.account = arg
-				case !result.limitClear && result.duration == "":
-					result.duration = arg
-				default:
-					return result, fmt.Errorf("too many arguments")
-				}
-			default:
-				return result, fmt.Errorf("unexpected argument: %s", arg)
-			}
-		}
-		i++
-	}
-	if result.command == "limit" {
-		if result.limitClear && result.account == "" {
-			return result, fmt.Errorf("limit clear requires ACCOUNT")
-		}
-		if !result.limitClear && (result.account == "" || result.duration == "") {
-			return result, fmt.Errorf("limit set requires ACCOUNT and DURATION")
-		}
-	}
-	return result, nil
 }
 
 func (a *Application) spinner(message string) func() {

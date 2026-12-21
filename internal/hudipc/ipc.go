@@ -76,13 +76,14 @@ type HitMap struct {
 
 // SwitchRequest is the IPC payload delivered from click triggers to a live supervisor.
 type SwitchRequest struct {
-	RequestID   string `json:"request_id"`
-	Action      string `json:"action"` // "switch" | "cancel"
-	AccountKey  string `json:"account_key,omitempty"`
-	TargetEmail string `json:"target_email,omitempty"`
-	Source      string `json:"source,omitempty"` // "osc8" | "pty" | "picker"
-	RequestedAt string `json:"requested_at"`
-	Force       bool   `json:"force,omitempty"`
+	ReloadOverride string `json:"reload_override,omitempty"`
+	RequestID      string `json:"request_id"`
+	Action         string `json:"action"` // "switch" | "cancel"
+	AccountKey     string `json:"account_key,omitempty"`
+	TargetEmail    string `json:"target_email,omitempty"`
+	Source         string `json:"source,omitempty"` // "osc8" | "pty" | "picker"
+	RequestedAt    string `json:"requested_at"`
+	Force          bool   `json:"force,omitempty"`
 }
 
 // SessionHUDState is the read-only non-secret slice of sessions/<pid>.json rendered by the HUD.
@@ -363,6 +364,41 @@ func SwitchRequestPath(swapDir string, pid int) string {
 		return ""
 	}
 	return filepath.Join(dir, "sessions", fmt.Sprintf("%d.switch-req.json", pid))
+}
+
+type switchAck struct {
+	ID     string `json:"request_id"`
+	Status string `json:"status"`
+}
+
+func validSwitchAck(status string) bool {
+	switch status {
+	case "queued", "failed", "applied", "same_account_noop":
+		return true
+	}
+	return false
+}
+
+// WriteSwitchAck records only the latest decision for this supervisor.
+func WriteSwitchAck(dir string, pid int, id, status string) {
+	path := SwitchRequestPath(dir, pid)
+	if path != "" && id != "" && validSwitchAck(status) {
+		_ = writeJSONAtomicFile(path+".ack", switchAck{id, status})
+	}
+}
+
+// ReadSwitchAck ignores unrelated, outdated or malformed responses.
+func ReadSwitchAck(dir string, pid int, id string) string {
+	path := SwitchRequestPath(dir, pid)
+	if path == "" || id == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path + ".ack")
+	var ack switchAck
+	if err != nil || json.Unmarshal(data, &ack) != nil || ack.ID != id || !validSwitchAck(ack.Status) {
+		return ""
+	}
+	return ack.Status
 }
 
 // WriteSwitchRequest atomically persists a SwitchRequest for the target supervisor PID.

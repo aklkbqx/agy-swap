@@ -196,39 +196,53 @@ func (a *Application) executePickerSwitch(
 ) int {
 	accountKey := hudipc.AccountKey(targetEmail)
 	_, _, _, eligible, supReason := a.inspectLiveSupervisorSessionForPID(targetPID)
+	settings, _ := a.loadSettings()
 	if eligible {
-		req := hudipc.SwitchRequest{
-			RequestID:   fmt.Sprintf("picker-%d-%d", targetPID, autoSwapNow().UnixNano()),
-			Action:      "switch",
-			AccountKey:  accountKey,
-			TargetEmail: targetEmail,
-			Source:      "picker",
-			RequestedAt: isoTime(autoSwapNow().UTC()),
-			Force:       opts.Force,
+		req := switchRequest{
+			Target:               targetEmail,
+			AccountKey:           accountKey,
+			Scope:                switchScopePID,
+			TargetPID:            targetPID,
+			Source:               "picker",
+			Force:                opts.Force,
+			ApplyDisk:            false,
+			SkipDispatchDebugLog: true,
 		}
-		if err := hudipc.WriteSwitchRequest(a.paths.ConfigDir, targetPID, req); err != nil {
-			a.logClickDebug(targetPID, "picker", "switch", "error", err.Error(), map[string]any{
+		plan, planErr := a.planSwitch(ctx, accounts, settings, req)
+		if planErr != nil {
+			a.logClickDebug(targetPID, "picker", "switch", "error", planErr.Error(), map[string]any{
 				"mode":        "supervised",
-				"request_id":  req.RequestID,
 				"account_key": accountKey,
 				"alias":       targetAlias,
 				"force":       opts.Force,
-				"write_err":   err.Error(),
 			})
-			return a.extendedError("statusline switch", opts, err)
+			return a.extendedError("statusline switch", opts, planErr)
 		}
-		sigErr := signalSupervisorManualSwitch(targetPID)
+		res, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req)
+		if execErr != nil || (len(res.Tabs) > 0 && res.Tabs[0].Outcome == "failed") {
+			errMsg := errText(execErr)
+			if errMsg == "" && len(res.Tabs) > 0 {
+				errMsg = res.Tabs[0].Reason
+			}
+			a.logClickDebug(targetPID, "picker", "switch", "error", errMsg, map[string]any{
+				"mode":        "supervised",
+				"account_key": accountKey,
+				"alias":       targetAlias,
+				"force":       opts.Force,
+				"write_err":   errMsg,
+			})
+			return a.extendedError("statusline switch", opts, errors.New(errMsg))
+		}
 		a.logClickDebug(targetPID, "picker", "switch", "ok", "", map[string]any{
 			"mode":        "supervised",
-			"request_id":  req.RequestID,
 			"account_key": accountKey,
 			"alias":       targetAlias,
 			"force":       opts.Force,
-			"signal_err":  errText(sigErr),
 		})
 		if opts.JSON {
 			return a.extendedResult("statusline switch", opts, map[string]any{
 				"mode":        "supervised",
+				"tabs":        res.Tabs,
 				"pid":         targetPID,
 				"email":       targetEmail,
 				"alias":       targetAlias,
@@ -236,40 +250,40 @@ func (a *Application) executePickerSwitch(
 				"force":       opts.Force,
 			}, nil)
 		}
-		fmt.Fprintf(a.Out, "Queued switch to %s (%s) for supervised session %d.\n", cleanDisplayText(targetAlias), cleanDisplayText(targetEmail), targetPID)
+		fmt.Fprintf(a.Out, "Switch to %s (%s) for supervised session %d: %s.\n", cleanDisplayText(targetAlias), cleanDisplayText(targetEmail), targetPID, res.Tabs[0].Outcome)
 		return 0
 	}
 
-	acc := accounts.ByEmail[targetEmail]
-	if accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
-		a.logClickDebug(targetPID, "picker", "switch", "error", "account_requires_reauth", map[string]any{
+	req := switchRequest{
+		Target:          targetEmail,
+		AccountKey:      accountKey,
+		Scope:           switchScopeDisk,
+		Source:          "picker",
+		Force:           opts.Force,
+		RecordManual:    true,
+		ApplyDisk:       true,
+		RequireEligible: true,
+	}
+	plan, planErr := a.planSwitch(ctx, accounts, settings, req)
+	if planErr != nil {
+		reason := planErr.Error()
+		switch {
+		case strings.Contains(reason, "re-authentication"):
+			reason = "account_requires_reauth"
+		case strings.Contains(reason, "ineligible"):
+			reason = "account_ineligible"
+		case strings.Contains(reason, "credential"):
+			reason = "token_load_failed"
+		}
+		a.logClickDebug(targetPID, "picker", "switch", "error", reason, map[string]any{
 			"mode":        "disk",
 			"account_key": accountKey,
 			"alias":       targetAlias,
 			"force":       opts.Force,
 		})
-		return a.extendedError("statusline switch", opts, fmt.Errorf("account %s requires re-authentication", targetEmail))
+		return a.extendedError("statusline switch", opts, planErr)
 	}
-	if _, inelig := accountEligibility(acc); inelig {
-		a.logClickDebug(targetPID, "picker", "switch", "error", "account_ineligible", map[string]any{
-			"mode":        "disk",
-			"account_key": accountKey,
-			"alias":       targetAlias,
-			"force":       opts.Force,
-		})
-		return a.extendedError("statusline switch", opts, fmt.Errorf("account %s is ineligible", targetEmail))
-	}
-	tok, tokErr := a.accountToken(ctx, acc)
-	if tokErr != nil || strings.TrimSpace(tok) == "" {
-		a.logClickDebug(targetPID, "picker", "switch", "error", "token_load_failed", map[string]any{
-			"mode":        "disk",
-			"account_key": accountKey,
-			"alias":       targetAlias,
-			"force":       opts.Force,
-		})
-		return a.extendedError("statusline switch", opts, fmt.Errorf("failed to load credentials for %s", targetEmail))
-	}
-	if !a.applyAccountWithModeManual(ctx, tok, targetEmail, "", true) {
+	if _, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req); execErr != nil {
 		a.logClickDebug(targetPID, "picker", "switch", "error", "apply_credentials_failed", map[string]any{
 			"mode":        "disk",
 			"account_key": accountKey,
@@ -283,11 +297,6 @@ func (a *Application) executePickerSwitch(
 		"account_key": accountKey,
 		"alias":       targetAlias,
 		"force":       opts.Force,
-	})
-	_ = hudipc.WriteLastDiskSwitch(a.paths.ConfigDir, hudipc.LastDiskSwitch{
-		AccountKey: accountKey,
-		Alias:      targetAlias,
-		SwitchedAt: isoTime(autoSwapNow().UTC()),
 	})
 	if opts.JSON {
 		return a.extendedResult("statusline switch", opts, map[string]any{

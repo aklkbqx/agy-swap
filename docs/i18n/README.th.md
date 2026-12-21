@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.3: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.2.0: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (ภาษาไทย)
@@ -117,6 +117,7 @@ agy-swap auto-swap sessions             # ดูหน้าต่างเท�
 ```bash
 agy-swap list                          # แสดงบัญชี สถานะ และแถบโควตา
 agy-swap recommend                     # อธิบายบัญชีถัดไปที่เหมาะที่สุด
+agy-swap sw 2 --dry-run                # ดูก่อนว่าเซสชันใดจะสลับบัญชี
 agy-swap switch 2                      # สลับบัญชีด้วยอีเมล ชื่อเล่น หรือเลขลำดับ
 agy-swap next --family claude          # รีเฟรชและสลับไปบัญชีถัดไปที่ยังมีโควตา Claude/GPT
 agy-swap statusline install            # แสดงโควตาบนพรอมต์ Starship, tmux หรือ zsh

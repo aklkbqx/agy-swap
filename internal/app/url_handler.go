@@ -415,37 +415,41 @@ func (a *Application) dispatchURLSwitch(ctx context.Context, opts extendedOption
 	})
 
 	if eligible {
-		return a.dispatchURLSupervisedSwitch(opts, act, targetEmail, targetAlias)
+		return a.dispatchURLSupervisedSwitch(ctx, opts, act, targetEmail, targetAlias)
 	}
 	return a.dispatchURLDiskSwitch(ctx, opts, act, targetEmail, targetAlias, supReason)
 }
 
-func (a *Application) dispatchURLSupervisedSwitch(opts extendedOptions, act hudipc.ClickAction, targetEmail, targetAlias string) int {
-	req := hudipc.SwitchRequest{
-		RequestID:   fmt.Sprintf("osc8-%d-%d", act.SupervisorPID, autoSwapNow().UnixNano()),
-		Action:      "switch",
-		AccountKey:  act.AccountKey,
-		Source:      "osc8",
-		RequestedAt: isoTime(autoSwapNow().UTC()),
+func (a *Application) dispatchURLSupervisedSwitch(ctx context.Context, opts extendedOptions, act hudipc.ClickAction, targetEmail, targetAlias string) int {
+	req := switchRequest{
+		AccountKey:           act.AccountKey,
+		Target:               targetEmail,
+		Scope:                switchScopePID,
+		TargetPID:            act.SupervisorPID,
+		Source:               "osc8",
+		ApplyDisk:            false,
+		SkipDispatchDebugLog: true,
 	}
-	if err := hudipc.WriteSwitchRequest(a.paths.ConfigDir, act.SupervisorPID, req); err != nil {
-		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_supervised", "error", err.Error(), map[string]any{
-			"request_id":  req.RequestID,
+	res, err := a.executeSwitch(ctx, req)
+	if err != nil || (len(res.Tabs) > 0 && res.Tabs[0].Outcome == "failed") {
+		errMsg := errText(err)
+		if errMsg == "" && len(res.Tabs) > 0 {
+			errMsg = res.Tabs[0].Reason
+		}
+		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_supervised", "error", errMsg, map[string]any{
 			"account_key": act.AccountKey,
 			"alias":       targetAlias,
-			"write_err":   err.Error(),
+			"write_err":   errMsg,
 		})
-		return a.extendedError("_open-url", opts, err)
+		return a.extendedError("_open-url", opts, errors.New(errMsg))
 	}
-	sigErr := signalSupervisorManualSwitch(act.SupervisorPID)
 	a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_supervised", "ok", "", map[string]any{
-		"request_id":  req.RequestID,
 		"account_key": act.AccountKey,
 		"alias":       targetAlias,
-		"signal_err":  errText(sigErr),
 	})
 	if opts.JSON {
 		return a.extendedResult("_open-url", opts, map[string]any{
+			"tabs":        res.Tabs,
 			"mode":        "supervised",
 			"pid":         act.SupervisorPID,
 			"account_key": act.AccountKey,
@@ -465,38 +469,36 @@ func (a *Application) dispatchURLDiskSwitch(ctx context.Context, opts extendedOp
 		})
 		return a.extendedError("_open-url", opts, errors.New("account store unavailable"))
 	}
-	acc, exists := accounts.Get(targetEmail)
-	if !exists || acc == nil {
-		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_missing_from_store", map[string]any{
+	settings, _ := a.loadSettings()
+	req := switchRequest{
+		AccountKey:      act.AccountKey,
+		Target:          targetEmail,
+		Scope:           switchScopeDisk,
+		Source:          "osc8",
+		RecordManual:    true,
+		ApplyDisk:       true,
+		RequireEligible: true,
+	}
+	plan, planErr := a.planSwitch(ctx, accounts, settings, req)
+	if planErr != nil {
+		reason := planErr.Error()
+		switch {
+		case strings.Contains(reason, "missing from store"):
+			reason = "account_missing_from_store"
+		case strings.Contains(reason, "re-authentication"):
+			reason = "account_requires_reauth"
+		case strings.Contains(reason, "ineligible"):
+			reason = "account_ineligible"
+		case strings.Contains(reason, "credential"):
+			reason = "token_load_failed"
+		}
+		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", reason, map[string]any{
 			"account_key": act.AccountKey,
 			"alias":       targetAlias,
 		})
-		return a.extendedError("_open-url", opts, errors.New("target account missing from store"))
+		return a.extendedError("_open-url", opts, planErr)
 	}
-	if accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
-		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_requires_reauth", map[string]any{
-			"account_key": act.AccountKey,
-			"alias":       targetAlias,
-		})
-		return a.extendedError("_open-url", opts, fmt.Errorf("target account %s requires re-authentication", targetEmail))
-	}
-	if _, inelig := accountEligibility(acc); inelig {
-		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "account_ineligible", map[string]any{
-			"account_key": act.AccountKey,
-			"alias":       targetAlias,
-		})
-		return a.extendedError("_open-url", opts, fmt.Errorf("target account %s is ineligible", targetEmail))
-	}
-	tok, tokErr := a.accountToken(ctx, acc)
-	if tokErr != nil || strings.TrimSpace(tok) == "" {
-		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "token_load_failed", map[string]any{
-			"account_key": act.AccountKey,
-			"alias":       targetAlias,
-			"err":         errText(tokErr),
-		})
-		return a.extendedError("_open-url", opts, fmt.Errorf("failed to read credentials for %s", targetEmail))
-	}
-	if !a.applyAccountWithModeManual(ctx, tok, targetEmail, "", true) {
+	if _, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req); execErr != nil {
 		a.logClickDebug(act.SupervisorPID, "url", "dispatch_switch_disk", "error", "apply_credentials_failed", map[string]any{
 			"account_key": act.AccountKey,
 			"alias":       targetAlias,
@@ -508,11 +510,6 @@ func (a *Application) dispatchURLDiskSwitch(ctx context.Context, opts extendedOp
 		"account_key": act.AccountKey,
 		"alias":       targetAlias,
 		"apply_ok":    true,
-	})
-	_ = hudipc.WriteLastDiskSwitch(a.paths.ConfigDir, hudipc.LastDiskSwitch{
-		AccountKey: act.AccountKey,
-		Alias:      targetAlias,
-		SwitchedAt: isoTime(autoSwapNow().UTC()),
 	})
 	if opts.JSON {
 		return a.extendedResult("_open-url", opts, map[string]any{

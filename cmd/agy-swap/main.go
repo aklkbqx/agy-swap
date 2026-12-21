@@ -17,7 +17,7 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/hudcli"
 )
 
-var version = "3.1.3"
+var version = "3.2.0"
 var buildID = "dev"
 
 func main() {
@@ -43,7 +43,10 @@ func resolveAppArgs(argv []string) []string {
 		return nil
 	}
 	base := binaryBaseName(argv[0])
-	if base == "agy-statusline" || base == "agy-statusline.exe" {
+	switch base {
+	case "agys", "agys.exe":
+		return append([]string{"switch"}, argv[1:]...)
+	case "agy-statusline", "agy-statusline.exe":
 		return append([]string{"statusline"}, argv[1:]...)
 	}
 	return argv[1:]
@@ -128,7 +131,10 @@ func tryHUDFastPathIO(argv []string, piped bool, stdin io.Reader, stdout, stderr
 		return 0, false
 	}
 	base := binaryBaseName(argv[0])
-	if base == "agy-statusline" || base == "agy-statusline.exe" {
+	switch base {
+	case "agys", "agys.exe":
+		return 0, false
+	case "agy-statusline", "agy-statusline.exe":
 		args := argv[1:]
 		if len(args) == 0 && piped {
 			return renderStatuslineFastIO(stdin, stdout), true

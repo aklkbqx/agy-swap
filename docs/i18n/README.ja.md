@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.3: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.2.0: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (日本語)
@@ -100,6 +100,7 @@ agy-swap auto-swap sessions             # 実行中の監視セッション一�
 ```bash
 agy-swap list                          # 保存済みアカウントとクォータ一覧
 agy-swap recommend                     # 最適な切り替え候補の理由を表示
+agy-swap sw 2 --dry-run                # 切り替え対象のセッションを確認
 agy-swap switch 2                      # メール・別名・番号で切り替え
 agy-swap next --family claude          # クォータを更新して次の利用可能アカウントへ切り替え
 agy-swap profile list                  # ワークスペース別プロファイル一覧

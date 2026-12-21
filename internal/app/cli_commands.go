@@ -449,6 +449,23 @@ func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 	return 1
 }
 
+func resolveSwitchScopeFromArgs(args cliArgs, jsonOut bool) switchScope {
+	switch {
+	case args.allTabs:
+		return switchScopeAll
+	case args.allIdle:
+		return switchScopeAllIdle
+	case args.diskOnly:
+		return switchScopeDisk
+	case args.pid > 0:
+		return switchScopePID
+	case jsonOut:
+		return switchScopeDisk
+	default:
+		return switchScopeAllIdle
+	}
+}
+
 func (a *Application) cmdSwitch(ctx context.Context, args cliArgs) int {
 	accounts, err := a.loadOrSyncAccounts(false)
 	if err != nil {
@@ -466,31 +483,45 @@ func (a *Application) cmdSwitch(ctx context.Context, args cliArgs) int {
 		return 1
 	}
 	settings, _ := a.loadSettings()
-	email, err := resolveConfiguredTarget(args.account, accounts, settings)
+	scope := resolveSwitchScopeFromArgs(args, false)
+	req := switchRequest{
+		Target:         args.account,
+		Scope:          scope,
+		TargetPID:      args.pid,
+		Source:         "cli",
+		Force:          args.force,
+		DryRun:         args.dryRun,
+		ReloadOverride: reloadOverrideFromArgs(args),
+		RefreshQuota:   args.refresh,
+		RecordManual:   true,
+		ApplyDisk:      scope != switchScopePID,
+	}
+	plan, err := a.planSwitch(ctx, accounts, settings, req)
 	if err != nil {
-		fmt.Fprintf(a.Err, "%s%s%s\n", a.p.Red, strings.TrimPrefix(err.Error(), errAmbiguous.Error()+": "), a.p.Reset)
+		msg := strings.TrimPrefix(err.Error(), errAmbiguous.Error()+": ")
+		fmt.Fprintf(a.Err, "%s%s%s\n", a.p.Red, msg, a.p.Reset)
 		return 1
 	}
-	if email == "" {
-		fmt.Fprintf(a.Err, "%sAccount '%s' not found.%s\n", a.p.Red, args.account, a.p.Reset)
-		return 1
-	}
-	account := accounts.ByEmail[email]
-	token, tokenErr := a.accountToken(ctx, account)
-	if tokenErr != nil {
-		fmt.Fprintf(a.Err, "%s✕ Failed to read account credential: %v.%s\n", a.p.Red, tokenErr, a.p.Reset)
-		return 1
-	}
-	fmt.Fprintf(a.Out, "Switching to %s%s%s %s<%s>%s...\n", a.p.Bold, getString(account, "name"), a.p.Reset, a.p.Gray, email, a.p.Reset)
-	if a.applyAccountWithMode(ctx, token, email, reloadOverrideFromArgs(args)) {
-		fmt.Fprintf(a.Out, "%s✓ Successfully switched to %s.%s\n", a.p.Green, email, a.p.Reset)
-		if _, verify := accountEligibility(account); verify {
-			fmt.Fprintf(a.Out, "%s⚠ %s needs Google verification before Antigravity can use it. Run 'agy-swap verify %s'.%s\n", a.p.Yellow, email, email, a.p.Reset)
+	if args.dryRun {
+		res, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req)
+		if execErr != nil {
+			fmt.Fprintf(a.Err, "%s✕ Failed to plan switch: %v.%s\n", a.p.Red, execErr, a.p.Reset)
+			return 1
 		}
+		a.renderSwitchDryRun(res)
 		return 0
 	}
-	fmt.Fprintf(a.Err, "%s✕ Failed to switch account.%s\n", a.p.Red, a.p.Reset)
-	return 1
+	if scope == switchScopeAll && !args.force && !a.confirmActiveSwitchTabs(ctx, plan.Tabs) {
+		return 1
+	}
+	fmt.Fprintf(a.Out, "Switching to %s%s%s %s<%s>%s...\n", a.p.Bold, plan.Name, a.p.Reset, a.p.Gray, plan.To, a.p.Reset)
+	res, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req)
+	if execErr != nil {
+		fmt.Fprintf(a.Err, "%s✕ Failed to switch account.%s\n", a.p.Red, a.p.Reset)
+		return 1
+	}
+	a.renderSwitchResult(plan, res)
+	return 0
 }
 
 func (a *Application) cmdSetLimit(_ context.Context, args cliArgs) int {

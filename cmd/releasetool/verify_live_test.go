@@ -44,8 +44,12 @@ func (f *fakeSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.TrimPrefix(r.URL.Path, "/")
-	if name == "" {
-		name = "index.html"
+	if name == "index.html" || strings.HasSuffix(name, "/index.html") {
+		http.Redirect(w, r, strings.TrimSuffix(r.URL.Path, "index.html"), http.StatusMovedPermanently)
+		return
+	}
+	if name == "" || strings.HasSuffix(name, "/") {
+		name += "index.html"
 	}
 	if name == "install" {
 		name = "install.html"
@@ -89,6 +93,7 @@ func newFakeSite(t *testing.T) (*fakeSite, *httptest.Server) {
 	t.Helper()
 	dist := t.TempDir()
 	files := map[string]string{
+		"th/index.html":       "localized",
 		"index.html":          `<script type="application/ld+json">{"softwareVersion": "v2.0.0"}</script>`,
 		"install.html":        "<h1>Install</h1>",
 		"robots.txt":          "User-agent: *\n",
@@ -118,7 +123,7 @@ func newFakeSite(t *testing.T) (*fakeSite, *httptest.Server) {
 
 func TestVerifyLiveAcceptsMatchingDeployment(t *testing.T) {
 	site, server := newFakeSite(t)
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err != nil {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err != nil {
 		t.Fatalf("matching deployment rejected: %v", err)
 	}
 }
@@ -130,6 +135,7 @@ func TestVerifyLiveReportsEveryDeploymentFault(t *testing.T) {
 	}{
 		"stale asset":          {func(f *fakeSite) { f.overrides["assets/main-abc.js"] = "console.log(0)" }, "assets/main-abc.js"},
 		"missing page":         {func(f *fakeSite) { f.missing["install.html"] = true }, "install.html"},
+		"wrong localized page": {func(f *fakeSite) { f.overrides["th/index.html"] = "wrong" }, "th/index.html differs"},
 		"old softwareVersion":  {func(f *fakeSite) { f.overrides["index.html"] = `{"softwareVersion": "v1.9.0"}` }, "softwareVersion"},
 		"stale version.json":   {func(f *fakeSite) { f.overrides["version.json"] = `{"version":"1.9.0"}` + "\n" }, "version.json"},
 		"old shell installer":  {func(f *fakeSite) { f.shellVersion = "1.9.0" }, "install.sh"},
@@ -143,7 +149,7 @@ func TestVerifyLiveReportsEveryDeploymentFault(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			site, server := newFakeSite(t)
 			tc.breakSite(site)
-			err := verifyLive("2.0.0", site.dist, server.URL, server.Client())
+			err := verifyLive("2.0.0", site.dist, server.URL, liveClient())
 			if err == nil {
 				t.Fatal("faulty deployment accepted")
 			}
@@ -165,11 +171,11 @@ func TestVerifyLiveIgnoresOnlyTheEdgeAnalyticsBeacon(t *testing.T) {
 		t.Fatal(err)
 	}
 	site.overrides["install.html"] = string(page) + cloudflareBeacon
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err != nil {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err != nil {
 		t.Fatalf("edge analytics beacon treated as a deployment difference: %v", err)
 	}
 	site.overrides["install.html"] = string(page) + `<script src="https://evil.example/x.js"></script>`
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err == nil || !strings.Contains(err.Error(), "install.html") {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err == nil || !strings.Contains(err.Error(), "install.html") {
 		t.Fatalf("other injected markup accepted: %v", err)
 	}
 }
@@ -183,7 +189,7 @@ func TestVerifyLiveBypassesEdgeCacheHitWithVersionQuery(t *testing.T) {
 	writeTestFile(t, mediaPath, "fresh-mp4-bytes")
 	site.overrides["media/cli.mp4"] = "stale-edge-bytes"
 	site.edgeCached = map[string]bool{"media/cli.mp4": true}
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err != nil {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err != nil {
 		t.Fatalf("expected versioned query to bypass stale CF-Cache-Status HIT, got: %v", err)
 	}
 }
@@ -191,11 +197,11 @@ func TestVerifyLiveBypassesEdgeCacheHitWithVersionQuery(t *testing.T) {
 func TestVerifyLiveAcceptsPrettyPrintedDockerVersionJSON(t *testing.T) {
 	site, server := newFakeSite(t)
 	site.overrides["version.json"] = "{\n  \"version\": \"2.0.0\",\n  \"release\": \"v2.0.0-abc1234\",\n  \"builtAt\": \"2026-11-26T18:00:00Z\"\n}\n"
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err != nil {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err != nil {
 		t.Fatalf("pretty-printed Docker-injected version.json rejected: %v", err)
 	}
 	site.overrides["version.json"] = "{\n  \"version\": \"1.9.9\",\n  \"release\": \"v1.9.9-old\"\n}\n"
-	if err := verifyLive("2.0.0", site.dist, server.URL, server.Client()); err == nil || !strings.Contains(err.Error(), "/version.json") {
+	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err == nil || !strings.Contains(err.Error(), "/version.json") {
 		t.Fatalf("mismatched pretty-printed version.json accepted: %v", err)
 	}
 }

@@ -14,9 +14,10 @@ import (
 const defaultManualSwitchPollInterval = 250 * time.Millisecond
 
 type manualSwitchPending struct {
-	Email string
-	Alias string
-	SetAt time.Time
+	RequestID, Reload string
+	Email             string
+	Alias             string
+	SetAt             time.Time
 }
 
 type manualSwitchWatcher struct {
@@ -190,6 +191,7 @@ func (w *manualSwitchWatcher) handleRequest(req hudipc.SwitchRequest) bool {
 	}
 	targetEmail, targetAlias, ok := w.app.resolveAccountByKeyOrEmail(req.TargetEmail, req.AccountKey)
 	if !ok || targetEmail == "" {
+		hudipc.WriteSwitchAck(w.app.paths.ConfigDir, w.pid, req.RequestID, "failed")
 		w.logEvent("request_decision", "unresolved_account", "account_not_found", map[string]any{
 			"request_id":    req.RequestID,
 			"action":        action,
@@ -201,6 +203,7 @@ func (w *manualSwitchWatcher) handleRequest(req hudipc.SwitchRequest) bool {
 		return false
 	}
 	if strings.EqualFold(targetEmail, w.launch.SessionEmail) {
+		hudipc.WriteSwitchAck(w.app.paths.ConfigDir, w.pid, req.RequestID, "same_account_noop")
 		w.logEvent("request_decision", "same_account_noop", "target_matches_session_email", map[string]any{
 			"request_id":    req.RequestID,
 			"action":        action,
@@ -231,10 +234,11 @@ func (w *manualSwitchWatcher) handleRequest(req hudipc.SwitchRequest) bool {
 	if req.Force || !busy {
 		w.pending = nil
 		w.app.clearPendingManualSwitch(w.pid)
-		triggered := w.trig.setManualSwitch(targetEmail, targetAlias)
+		triggered := w.trig.setManualSwitch(targetEmail, targetAlias, req.RequestID, req.ReloadOverride)
 		outcome := "triggered_now"
 		reason := ""
 		if !triggered {
+			hudipc.WriteSwitchAck(w.app.paths.ConfigDir, w.pid, req.RequestID, "failed")
 			outcome = "trigger_already_set"
 			reason = "child_trigger_already_armed"
 		}
@@ -242,11 +246,13 @@ func (w *manualSwitchWatcher) handleRequest(req hudipc.SwitchRequest) bool {
 		return triggered
 	}
 	w.pending = &manualSwitchPending{
+		RequestID: req.RequestID, Reload: req.ReloadOverride,
 		Email: targetEmail,
 		Alias: targetAlias,
 		SetAt: now,
 	}
 	w.app.persistPendingManualSwitch(w.pid, targetEmail, targetAlias, now)
+	hudipc.WriteSwitchAck(w.app.paths.ConfigDir, w.pid, req.RequestID, "queued")
 	w.logEvent("request_decision", "queued_pending", "session_busy", decisionData)
 	return false
 }
@@ -262,9 +268,10 @@ func (w *manualSwitchWatcher) flushPendingIfIdle() bool {
 	chosen := *w.pending
 	w.pending = nil
 	w.app.clearPendingManualSwitch(w.pid)
-	triggered := w.trig.setManualSwitch(chosen.Email, chosen.Alias)
+	triggered := w.trig.setManualSwitch(chosen.Email, chosen.Alias, chosen.RequestID, chosen.Reload)
 	outcome := "ok"
 	if !triggered {
+		hudipc.WriteSwitchAck(w.app.paths.ConfigDir, w.pid, chosen.RequestID, "failed")
 		outcome = "trigger_already_set"
 	}
 	w.logEvent("pending_flushed", outcome, "", map[string]any{
@@ -411,6 +418,7 @@ func (a *Application) executeManualRecoverySwitch(
 	sessionEmail string,
 ) (autoSwapOutcome, bool) {
 	failSafe := func(reason string) (autoSwapOutcome, bool) {
+		hudipc.WriteSwitchAck(a.paths.ConfigDir, os.Getpid(), child.ManualRequestID, "failed")
 		a.logClickDebug(os.Getpid(), "supervisor", "manual_exec", "skipped", reason, map[string]any{
 			"session_email": sessionEmail,
 			"target_email":  child.ManualTargetEmail,
@@ -453,7 +461,7 @@ func (a *Application) executeManualRecoverySwitch(
 	if err != nil || strings.TrimSpace(tok) == "" {
 		return failSafe(fmt.Sprintf("failed to load credentials for %s", targetEmail))
 	}
-	if !a.applyAccountWithAsyncIDE(ctx, tok, targetEmail, "") {
+	if !a.applyAccountWithAsyncIDE(ctx, tok, targetEmail, child.ManualReloadOverride) {
 		return failSafe(fmt.Sprintf("failed to apply credentials for %s", targetEmail))
 	}
 
@@ -474,6 +482,7 @@ func (a *Application) executeManualRecoverySwitch(
 			})
 		}
 	}
+	hudipc.WriteSwitchAck(a.paths.ConfigDir, os.Getpid(), child.ManualRequestID, "applied")
 	a.logClickDebug(os.Getpid(), "supervisor", "manual_exec", "switched", "", map[string]any{
 		"session_email": sessionEmail,
 		"target_email":  targetEmail,

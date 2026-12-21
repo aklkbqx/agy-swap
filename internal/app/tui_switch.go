@@ -35,13 +35,18 @@ func (a *Application) tuiSwitchAccount(ctx context.Context, email string, accoun
 	if email == "" || account == nil {
 		return "", ""
 	}
-	token, err := a.accountToken(ctx, account)
+	res, err := a.executeSwitch(ctx, switchRequest{
+		Target:       email,
+		Scope:        switchScopeDisk,
+		Source:       "tui",
+		RecordManual: true,
+		ApplyDisk:    true,
+	})
 	if err != nil {
-		return "Switch failed: " + err.Error(), "error"
-	}
-	alreadyUsing := tokensMatchCredential(a.credentials.Current(ctx), token)
-	if !a.applyAccount(ctx, token, email) {
-		return "Could not switch to " + email, "error"
+		if strings.Contains(err.Error(), "failed to switch account") {
+			return "Could not switch to " + email, "error"
+		}
+		return "Switch failed: " + strings.TrimPrefix(err.Error(), "failed to read account credential: "), "error"
 	}
 	if ineligible, verify := accountEligibility(account); verify {
 		hint := ""
@@ -50,7 +55,7 @@ func (a *Application) tuiSwitchAccount(ctx context.Context, email string, accoun
 		}
 		return "Switched to " + email + " · needs Google verification" + hint, "warning"
 	}
-	if alreadyUsing {
+	if res.AlreadyUsing {
 		return "Already using " + email, "info"
 	}
 	return "Switched to " + email, "success"

@@ -553,9 +553,8 @@ func bumpVersion(target, root string) error {
 
 	fmt.Printf("Bumping version %s -> %s across repository...\n", current, next)
 
-	replacements := []struct {
-		file, old, new string
-	}{
+	type replacement struct{ file, old, new string }
+	replacements := []replacement{
 		{"Makefile", "VERSION ?= " + current, "VERSION ?= " + next},
 		{"cmd/agy-swap/main.go", `version = "` + current + `"`, `version = "` + next + `"`},
 		{"cmd/agy-swap-demo/main.go", `version = "` + current + `"`, `version = "` + next + `"`},
@@ -567,6 +566,21 @@ func bumpVersion(target, root string) error {
 		{"internal/app/app_test.go", `"` + current + `": "v` + current + `"`, `"` + next + `": "v` + next + `"`},
 		{"internal/app/app_test.go", `Version: "` + current + `"`, `Version: "` + next + `"`},
 		{"internal/app/app_test.go", `BuildID: "release-v` + current + `"`, `BuildID: "release-v` + next + `"`},
+	}
+
+	for _, file := range []string{"site/index.html", "site/install.html"} {
+		const boot = `class="agy-boot-status">v`
+		replacements = append(replacements, replacement{file, boot + current, boot + next})
+	}
+	for _, file := range []string{
+		"README.md", "docs/i18n/README.th.md", "docs/i18n/README.ko.md", "docs/i18n/README.ja.md", "docs/i18n/README.zh-CN.md",
+		"docs/assets/banner-dark.svg", "docs/assets/banner-light.svg",
+		"site/public/llms.txt", "site/public/llms-full.txt",
+	} {
+		replacements = append(replacements, replacement{file, "v" + current, "v" + next})
+	}
+	for _, name := range []string{"runtime-frames", "story-frames", "story-frames-th", "story-frames-ja", "story-frames-zh", "story-frames-ko"} {
+		replacements = append(replacements, replacement{"site/src/generated/tui-" + name + ".json", current, next})
 	}
 
 	// Snapshot original contents before modifying any file so partial bumps roll back cleanly.

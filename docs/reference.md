@@ -15,7 +15,7 @@ go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.1.3 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.2.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
@@ -159,6 +159,8 @@ agy-swap list --verbose
 # Switch by email, alias, or 1-based slot number
 agy-swap switch dev@company.com
 agy-swap switch 2
+agy-swap sw 2 --dry-run
+agy-swap sw 2 --pid 1234
 
 # Refresh and switch to the next eligible account (optionally for one model family)
 agy-swap next
@@ -170,6 +172,21 @@ agy-swap logout
 ```
 
 `list` keeps accounts in saved order so numeric slots match `switch`. Reset times show both the countdown and local timestamp (`resets in 2d 19h 6m (Fri 16 Oct 14:06 +0700)`), or `refresh due` once the timestamp has passed.
+
+### Switching supervised sessions
+
+Run `agy-swap sw 2 --dry-run` to preview the account change and the action for each supervised session. Local `make install` also provides `agys 2`. Use `agy-swap switch --help` for all options.
+
+| Scope | What changes |
+| --- | --- |
+| `--all-idle` (text default) | Updates saved credentials and notifies idle sessions. Skips busy sessions, sessions with active subagents and sessions whose activity is unknown. |
+| `--disk-only` (JSON default) | Updates saved credentials and applies the configured IDE reload policy. |
+| `--pid PID` | Notifies only the selected supervisor. When it applies the switch, it updates the shared credentials. |
+| `--all` | Updates saved credentials and notifies all eligible sessions. Busy sessions queue the change. Use `--force` only if you intend to interrupt active work. |
+
+Each tab reports `requested` until the supervisor confirms a result. A request can still complete after the command returns. `queued` means the supervisor is waiting for idle time, `applied` means credentials were updated, and `failed` means the switch could not be applied. Older supervisors may never report a result or honor reload overrides.
+
+Choose one scope. Use `--no-reload` to skip the IDE reload or `--refresh` to fetch current quota after switching. The default summary uses cached quota. In `sessions` and `click-debug`, `turn_state` describes activity and `autoswap_state` shows whether automatic switching is blocked.
 
 ### Quota and manual cooldowns
 

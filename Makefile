@@ -1,4 +1,4 @@
-VERSION ?= 3.1.3
+VERSION ?= 3.2.0
 BUILD_ID ?= dev
 GOCACHE ?= /tmp/agy-swap-go-cache
 TARGET_DIR ?= $(HOME)/.local/bin
@@ -43,6 +43,7 @@ install: build
 	install -m 755 ./agy-swap $(TARGET_DIR)/agy-swap.tmp
 	mv -f $(TARGET_DIR)/agy-swap.tmp $(TARGET_DIR)/agy-swap
 	ln -sf agy-swap $(TARGET_DIR)/agy-statusline
+	ln -sf agy-swap $(TARGET_DIR)/agys
 	@$(TARGET_DIR)/agy-swap --sync-session >/dev/null 2>&1 || true
 	@$(TARGET_DIR)/agy-swap --version
 

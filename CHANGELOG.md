@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.0
+
+### Features
+
+- Preview account changes with `agy-swap sw 2 --dry-run`. Switch idle supervised sessions by default, select a single session with `--pid`, or use `--disk-only` to update saved credentials. JSON commands keep their previous disk-only default. Refs #121.
+- See whether each session received a request, queued it, applied it or failed. Session activity and automatic switching status are shown separately.
+- Website update for v3.2.0.
+
 ## 3.1.3
 
 ### Fixes

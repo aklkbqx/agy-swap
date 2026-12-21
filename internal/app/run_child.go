@@ -258,7 +258,7 @@ func (t *childTrigger) setAuthMismatch(actualEmail string) bool {
 	return true
 }
 
-func (t *childTrigger) setManualSwitch(email, alias string) bool {
+func (t *childTrigger) setManualSwitch(email, alias, requestID, reload string) bool {
 	if t == nil {
 		return false
 	}
@@ -273,6 +273,8 @@ func (t *childTrigger) setManualSwitch(email, alias string) bool {
 	}
 	t.outcome.Class = agyErrClassManualSwitch
 	t.outcome.Trigger = string(agyErrClassManualSwitch)
+	t.outcome.ManualRequestID = requestID
+	t.outcome.ManualReloadOverride = reload
 	t.outcome.ManualTargetEmail = email
 	t.outcome.ManualTargetAlias = strings.TrimSpace(alias)
 	t.outcome.BlockedStatus = ""

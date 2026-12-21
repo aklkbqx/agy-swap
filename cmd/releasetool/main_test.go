@@ -173,3 +173,41 @@ func TestReadChecksumsRejectsInvalidManifest(t *testing.T) {
 		})
 	}
 }
+
+func TestBumpUpdatesDisplayedVersions(t *testing.T) {
+	root := t.TempDir()
+	files := map[string]string{
+		"Makefile":                                    "VERSION ?= 3.1.3\n",
+		"cmd/agy-swap/main.go":                        `version = "3.1.3"`,
+		"site/index.html":                             `{"softwareVersion": "v3.1.3"}<p class="agy-boot-status">v3.1.3 · loading console</p>`,
+		"site/install.html":                           `<p class="agy-boot-status">v3.1.3 · install guide</p>`,
+		"site/public/llms.txt":                        "Current Release: v3.1.3",
+		"site/public/llms-full.txt":                   "(v3.1.3)",
+		"site/src/generated/tui-story-frames-th.json": `{"version": "3.1.3","frame":"v3.1.3"}`,
+		"README.md":                                   "agy/swap v3.1.3",
+		"docs/assets/banner-dark.svg":                 "MIT · v3.1.3",
+		"CHANGELOG.md":                                "## 3.1.3\n",
+		"install.sh":                                  `VERSION="${AGY_SWAP_VERSION:-3.1.3}"`,
+		"install.ps1":                                 "$Version = '3.1.3'",
+		"site/package.json":                           `{"version": "3.1.3"}`,
+		"site/package-lock.json":                      `{"version": "3.1.3"}`,
+	}
+	for name, body := range files {
+		file := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bumpVersion("minor", root); err != nil {
+		t.Fatal(err)
+	}
+	for name := range files {
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || !strings.Contains(string(data), "3.2.0") || (name != "CHANGELOG.md" && strings.Contains(string(data), "3.1.3")) {
+			t.Errorf("%s still stale: %s %v", name, data, err)
+		}
+	}
+}

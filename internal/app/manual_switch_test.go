@@ -251,7 +251,7 @@ func TestManualSwitchWatcherIdleActiveTurnCancelAndForce(t *testing.T) {
 
 		waitUntilCondition(t, 3*time.Second, "PendingSwitchEmail persisted", func() bool {
 			st, ok := hudipc.ReadSessionHUDState(a.paths.ConfigDir, pid)
-			return ok && st.PendingSwitchEmail == "b@example.invalid" && st.PendingSwitchAlias == "Beta"
+			return hudipc.ReadSwitchAck(a.paths.ConfigDir, pid, "req-busy-1") == "queued" && ok && st.PendingSwitchEmail == "b@example.invalid" && st.PendingSwitchAlias == "Beta"
 		})
 
 		select {
@@ -390,7 +390,7 @@ func TestSuperviseRunNowManualSwitchWithoutAutoSwapAndRoundTrip(t *testing.T) {
 		return readErr == nil && strings.Contains(string(raw), "b@example.invalid")
 	})
 	st, ok := hudipc.ReadSessionHUDState(a.paths.ConfigDir, pid)
-	if !ok || st.LastSwitchedEmail != "b@example.invalid" || st.PendingSwitchEmail != "" {
+	if hudipc.ReadSwitchAck(a.paths.ConfigDir, pid, "sup-1") != "applied" || !ok || st.LastSwitchedEmail != "b@example.invalid" || st.PendingSwitchEmail != "" {
 		t.Fatalf("expected LastSwitchedEmail=b@example.invalid on attempt 1 session state, got %+v ok=%v", st, ok)
 	}
 
@@ -442,10 +442,10 @@ func TestExecuteManualRecoverySwitchMissingTargetFailsSafeAndBlockedPreservesPen
 		context.Background(),
 		s,
 		accs,
-		runChildOutcome{Class: agyErrClassManualSwitch, ManualTargetEmail: "nonexistent@example.invalid"},
+		runChildOutcome{Class: agyErrClassManualSwitch, ManualRequestID: "missing", ManualTargetEmail: "nonexistent@example.invalid"},
 		"a@example.invalid",
 	)
-	if ok || outcome.Status != "manual_switch_failed" {
+	if hudipc.ReadSwitchAck(a.paths.ConfigDir, os.Getpid(), "missing") != "failed" || ok || outcome.Status != "manual_switch_failed" {
 		t.Fatalf("expected safe failure for nonexistent target, got ok=%v outcome=%+v", ok, outcome)
 	}
 	if got := a.credentials.StoredActiveEmail(); got != "a@example.invalid" {

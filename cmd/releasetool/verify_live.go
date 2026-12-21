@@ -125,12 +125,16 @@ func verifyLive(releaseVersion, dist, baseURL string, client *http.Client) error
 		if err != nil {
 			return err
 		}
-		status, live, header, err := fetch(client, baseURL+"/"+rel)
+		liveURL := baseURL + "/" + rel
+		if filepath.Base(rel) == "index.html" {
+			liveURL = strings.TrimSuffix(liveURL, "index.html")
+		}
+		status, live, header, err := fetch(client, liveURL)
 		if strings.HasSuffix(rel, ".html") {
 			live = edgeAnalyticsBeacon.ReplaceAll(live, nil)
 		}
 		if err == nil && status == http.StatusOK && !bytes.Equal(local, live) && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") {
-			status, live, _, err = fetch(client, baseURL+"/"+rel+"?v=v"+releaseVersion)
+			status, live, _, err = fetch(client, liveURL+"?v=v"+releaseVersion)
 			if strings.HasSuffix(rel, ".html") {
 				live = edgeAnalyticsBeacon.ReplaceAll(live, nil)
 			}

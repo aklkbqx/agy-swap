@@ -94,9 +94,11 @@ type runChildOutcome struct {
 	ObservedUserInputs   []string      // real HandleUserInput user texts captured during this attempt
 	ResumeFallback       bool          // true when post-resume fatal error triggered 1-shot clean fallback
 	ResumeFallbackReason string        // human-readable reason for 1-shot clean fallback
-	ManualTargetEmail    string        // target account email when stopped by manual switch trigger
-	ManualTargetAlias    string        // display alias for target account when stopped by manual switch
-	ExitedAt             time.Time     // timestamp when child process exited/completed drain
+	ManualRequestID      string
+	ManualReloadOverride string
+	ManualTargetEmail    string    // target account email when stopped by manual switch trigger
+	ManualTargetAlias    string    // display alias for target account when stopped by manual switch
+	ExitedAt             time.Time // timestamp when child process exited/completed drain
 	WaitErr              error
 }
 

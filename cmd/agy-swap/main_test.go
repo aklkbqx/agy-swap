@@ -12,6 +12,16 @@ func TestResolveAppArgsMultiCall(t *testing.T) {
 		want []string
 	}{
 		{
+			name: "agys preserves switch flags",
+			argv: []string{"/usr/local/bin/agys", "work", "--dry-run"},
+			want: []string{"switch", "work", "--dry-run"},
+		},
+		{
+			name: "agys.exe switch help",
+			argv: []string{`C:\bin\agys.exe`, "--help"},
+			want: []string{"switch", "--help"},
+		},
+		{
 			name: "agy-swap normal args",
 			argv: []string{"/usr/local/bin/agy-swap", "status", "--json"},
 			want: []string{"status", "--json"},

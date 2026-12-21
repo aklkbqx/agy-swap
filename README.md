@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.3: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.2.0: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap
@@ -126,7 +126,9 @@ Every core workflow also runs non-interactively, and extended commands accept `-
 agy-swap list                          # saved accounts, status badges, and quota bars
 agy-swap status                        # active account and sync state
 agy-swap recommend                     # explain the safest next account choice
-agy-swap switch 2                      # switch by email, alias, or slot
+agy-swap switch 2                      # update credentials and idle supervised sessions
+agy-swap sw 2 --dry-run                # preview affected sessions
+agy-swap sw 2 --disk-only              # leave running sessions alone
 agy-swap next --family claude          # refresh and rotate to the next eligible account
 agy-swap statusline install            # configure prompt quota for Starship, tmux, or zsh
 agy-swap statusline ui                 # open interactive TUI Studio and Cmd+Click chip config

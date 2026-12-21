@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.3: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.2.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (简体中文)
@@ -100,6 +100,7 @@ agy-swap auto-swap sessions             # 查看所有活跃的受监管终端�
 ```bash
 agy-swap list                          # 查看已保存账号的状态和配额
 agy-swap recommend                     # 解释最安全的下一个推荐账号
+agy-swap sw 2 --dry-run                # 预览将切换的会话
 agy-swap switch 2                      # 按邮箱、别名或序号切换账号
 agy-swap next --family claude          # 刷新配额并轮换到下一个可用账号
 agy-swap profile list                  # 查看工作区账号配置

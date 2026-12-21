@@ -19,6 +19,9 @@ type clickDebugSessionSnapshot struct {
 	PID                  int    `json:"pid"`
 	Account              string `json:"account,omitempty"`
 	State                string `json:"state,omitempty"`
+	TurnState            string `json:"turn_state,omitempty"`
+	AutoSwapState        string `json:"autoswap_state,omitempty"`
+	WaitReason           string `json:"wait_reason,omitempty"`
 	CWD                  string `json:"cwd,omitempty"`
 	SupportsManualSwitch bool   `json:"supports_manual_switch"`
 	PendingSwitchEmail   string `json:"pending_switch_email,omitempty"`
@@ -132,10 +135,14 @@ func (a *Application) buildClickDebugSnapshot(filterPID int, filterStage string,
 	if liveRecs, liveErr := ReadLiveSessionStates(a.paths); liveErr == nil {
 		snap.LiveSessions = make([]clickDebugSessionSnapshot, 0, len(liveRecs))
 		for _, rec := range liveRecs {
+			turnState, autoSwapState, waitReason := classifySessionStates(rec)
 			sessSnap := clickDebugSessionSnapshot{
 				PID:                  rec.PID,
 				Account:              rec.Account,
 				State:                rec.State,
+				TurnState:            turnState,
+				AutoSwapState:        autoSwapState,
+				WaitReason:           waitReason,
 				CWD:                  rec.CWD,
 				SupportsManualSwitch: rec.SupportsManualSwitch,
 				PendingSwitchEmail:   rec.PendingSwitchEmail,
@@ -263,8 +270,8 @@ func renderClickDebugSnapshot(w io.Writer, snap clickDebugSnapshot) {
 				hmTag = fmt.Sprintf("hitmap=fresh age=%dms targets=%d width=%d", s.HitMapAgeMs, s.HitMapTargets, s.HitMapWidth)
 			}
 		}
-		fmt.Fprintf(w, "  pid=%-6d  %-24s  state=%-7s  %s  %s  cwd=%s\n",
-			s.PID, firstString(s.Account, "<unknown>"), firstString(s.State, "?"), capTag, hmTag, firstString(s.CWD, "-"))
+		fmt.Fprintf(w, "  pid=%-6d  %-24s  state=%-7s  turn=%-12s  autoswap=%-16s  %s  %s  cwd=%s\n",
+			s.PID, firstString(s.Account, "<unknown>"), firstString(s.State, "?"), firstString(s.TurnState, "unknown"), formatAutoSwapTag(s.AutoSwapState, s.WaitReason), capTag, hmTag, firstString(s.CWD, "-"))
 	}
 
 	fmt.Fprintf(w, "\nRecent Click Debug Events (%d):\n", len(snap.Events))

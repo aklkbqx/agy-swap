@@ -213,34 +213,48 @@ func (a *Application) cmdSwitchJSON(ctx context.Context, args cliArgs) int {
 		return a.coreJSONErr("switch", errors.New("switch --json requires an account email, alias, or slot"))
 	}
 	settings, _ := a.loadSettings()
-	from := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
-	email, err := resolveConfiguredTarget(args.account, accounts, settings)
+	scope := resolveSwitchScopeFromArgs(args, true)
+	req := switchRequest{
+		Target:         args.account,
+		Scope:          scope,
+		TargetPID:      args.pid,
+		Source:         "cli",
+		Force:          args.force,
+		DryRun:         args.dryRun,
+		ReloadOverride: reloadOverrideFromArgs(args),
+		RefreshQuota:   args.refresh,
+		RecordManual:   true,
+		ApplyDisk:      scope != switchScopePID,
+	}
+	plan, err := a.planSwitch(ctx, accounts, settings, req)
 	if err != nil {
 		return a.coreJSONErr("switch", err)
 	}
-	if email == "" {
-		return a.coreJSONErr("switch", errors.New("account not found: "+args.account))
+	if scope == switchScopeAll && !args.dryRun && !args.force && countActiveWorkingTabs(plan.Tabs) > 0 {
+		return a.coreJSONErr("switch", errors.New("refusing to switch active session(s) in non-interactive mode (use --force or --all-idle)"))
 	}
-	account := accounts.ByEmail[email]
-	token, tokenErr := a.accountToken(ctx, account)
-	if tokenErr != nil {
-		return a.coreJSONErr("switch", tokenErr)
+	res, execErr := a.executeSwitchPlan(ctx, accounts, settings, plan, req)
+	if execErr != nil {
+		return a.coreJSONErr("switch", execErr)
 	}
-	reloadMode := reloadOverrideFromArgs(args)
-	if !a.applyAccountWithMode(ctx, token, email, reloadMode) {
-		return a.coreJSONErr("switch", errors.New("failed to switch account"))
+	payload := map[string]any{
+		"switched":    res.Switched,
+		"from":        res.From,
+		"to":          res.To,
+		"name":        res.Name,
+		"reload_mode": res.ReloadMode,
+		"scope":       string(res.Scope),
 	}
-	var warnings []string
-	if _, verify := accountEligibility(account); verify {
-		warnings = append(warnings, email+" requires Google verification before Antigravity can use it")
+	if res.DryRun {
+		payload["dry_run"] = true
 	}
-	return a.coreJSONOk("switch", map[string]any{
-		"switched":    true,
-		"from":        from,
-		"to":          email,
-		"name":        firstString(account["name"], "Google User"),
-		"reload_mode": firstString(reloadMode, settings.IDE.ReloadMode),
-	}, warnings)
+	if len(res.Tabs) > 0 {
+		payload["tabs"] = res.Tabs
+	}
+	if res.QuotaSummary != "" {
+		payload["quota"] = res.QuotaSummary
+	}
+	return a.coreJSONOk("switch", payload, res.Warnings)
 }
 
 func (a *Application) cmdNextJSON(ctx context.Context, args cliArgs) int {

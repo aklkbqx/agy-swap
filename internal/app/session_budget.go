@@ -59,10 +59,13 @@ type LocalSessionBudget struct {
 // LocalSessionInfo describes a discovered local agy process with its activity state.
 type LocalSessionInfo struct {
 	SupervisedSession
-	State    string  `json:"state"` // active, idle, hub
-	CPUPct   float64 `json:"cpu_pct"`
-	RSSMB    int64   `json:"rss_mb,omitempty"`
-	ProcStat string  `json:"proc_stat,omitempty"`
+	State         string  `json:"state"` // active, idle, hub
+	TurnState     string  `json:"turn_state,omitempty"`
+	AutoSwapState string  `json:"autoswap_state,omitempty"`
+	WaitReason    string  `json:"wait_reason,omitempty"`
+	CPUPct        float64 `json:"cpu_pct"`
+	RSSMB         int64   `json:"rss_mb,omitempty"`
+	ProcStat      string  `json:"proc_stat,omitempty"`
 }
 
 // SessionStateRecord is the non-secret per-PID supervisor state written under
@@ -578,7 +581,12 @@ func renderLocalSessionsReport(sessions []LocalSessionInfo, budget LocalSessionB
 			if s.RSSMB > 0 {
 				rssSuffix = fmt.Sprintf("  rss=%dMB", s.RSSMB)
 			}
-			fmt.Fprintf(&b, "%s%s%s %-8s %s%s%s  %-6s  %-22s  cpu=%4.1f%%  pid=%d%s\n",
+			stateSuffix := ""
+			if s.TurnState != "" || s.AutoSwapState == "blocked" {
+				turnWord := firstString(s.TurnState, "unknown")
+				stateSuffix = fmt.Sprintf("  turn=%s  autoswap=%s", turnWord, formatAutoSwapTag(s.AutoSwapState, s.WaitReason))
+			}
+			fmt.Fprintf(&b, "%s%s%s %-8s %s%s%s  %-6s  %-22s  cpu=%4.1f%%  pid=%d%s%s\n",
 				p.Gray, rail, p.Reset,
 				tty,
 				stateColor, stateWord, p.Reset,
@@ -587,6 +595,7 @@ func renderLocalSessionsReport(sessions []LocalSessionInfo, budget LocalSessionB
 				s.CPUPct,
 				s.PID,
 				rssSuffix,
+				stateSuffix,
 			)
 		}
 	}
@@ -605,11 +614,40 @@ func renderLocalSessionsReport(sessions []LocalSessionInfo, budget LocalSessionB
 	return b.String()
 }
 
+func (a *Application) enrichLocalSessionStates(sessions []LocalSessionInfo) {
+	if a == nil || len(sessions) == 0 {
+		return
+	}
+	liveRecs, err := ReadLiveSessionStates(a.paths)
+	if err != nil || len(liveRecs) == 0 {
+		return
+	}
+	byPID := make(map[int]SessionStateRecord, len(liveRecs))
+	for _, rec := range liveRecs {
+		byPID[rec.PID] = rec
+	}
+	for i := range sessions {
+		supPID := sessions[i].SupervisorPID
+		if supPID <= 0 {
+			continue
+		}
+		rec, ok := byPID[supPID]
+		if !ok {
+			continue
+		}
+		turn, autoSwap, wait := classifySessionStates(rec)
+		sessions[i].TurnState = turn
+		sessions[i].AutoSwapState = autoSwap
+		sessions[i].WaitReason = wait
+	}
+}
+
 func (a *Application) cmdSessions(opts extendedOptions) int {
 	sessions, err := discoverLocalSessionsFunc(a.paths.Home)
 	if err != nil {
 		return a.extendedError("sessions", opts, err)
 	}
+	a.enrichLocalSessionStates(sessions)
 	budget := probeLocalSessionBudgetFunc(parseMaxLocalSessionsEnv(), defaultMaxCompressorMB)
 
 	activeCount, idleCount, hubCount, autoCount := 0, 0, 0, 0
