@@ -575,8 +575,8 @@ func TestStoreSaveForwardModelLessSnapshotPreservesCachedModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded.ByEmail["m@example.com"]["quota_snapshot"] = makeTestQuotaSnapshot(t2, 0.65, nil)
-	if err := s.Save(loaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(loaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	reloaded, err := s.Load(false)
 	if err != nil {
@@ -604,21 +604,21 @@ func TestStoreSaveWithInterleavedLoadDoesNotClobberNewerPeerSnapshot(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
+	if cacheErr := s.SaveQuotaCache(map[string]QuotaCacheUpdate{
 		"peer@example.com": {
 			Snapshot:    makeTestQuotaSnapshot(t2, 0.30, nil),
 			HasSnapshot: true,
 		},
-	}); err != nil {
-		t.Fatal(err)
+	}); cacheErr != nil {
+		t.Fatal(cacheErr)
 	}
 	// Interleaved load by Caller B must NOT trick Caller A's Save into rewinding t2 -> t1.
-	if _, err := s.Load(false); err != nil {
-		t.Fatal(err)
+	if _, loadErr := s.Load(false); loadErr != nil {
+		t.Fatal(loadErr)
 	}
 	callerA.ByEmail["peer@example.com"]["name"] = "Renamed"
-	if err := s.Save(callerA); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(callerA); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	cache, err := s.LoadQuotaCache()
 	if err != nil {
@@ -660,8 +660,8 @@ func TestStoreSavePropagatesDeletedHotFieldsWithoutClobberingPeer(t *testing.T) 
 	delete(acc, "gemini_absent_in_models")
 	delete(acc, "gemini_from_models")
 	delete(acc, "backoff_until")
-	if err := s.Save(loaded); err != nil {
-		t.Fatal(err)
+	if saveErr := s.Save(loaded); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	reloaded, err := s.Load(false)
 	if err != nil {

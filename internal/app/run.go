@@ -845,43 +845,55 @@ func (a *Application) watchChildLogFileWithOpts(
 		a.escalateChildDrainWithCap(ctx, stopCh, cmd, handle, logPath, offset, effectiveAutoSwapDrainHardCap(hasSwarm))
 	}
 
+	pollLog := func(exited bool) bool {
+		if trig.snapshot().Class != agyErrClassNone {
+			return true
+		}
+		chunk, nextOffset := readLogChunkFrom(logPath, offset, 2*1024*1024)
+		if nextOffset < offset {
+			offset = nextOffset
+			partial = ""
+		}
+		if len(chunk) > 0 {
+			offset = nextOffset
+			text := partial + string(chunk)
+			lines := strings.Split(text, "\n")
+			if !bytes.HasSuffix(chunk, []byte("\n")) {
+				partial = lines[len(lines)-1]
+				lines = lines[:len(lines)-1]
+			} else {
+				partial = ""
+			}
+			for _, line := range lines {
+				if trig.snapshot().Class != agyErrClassNone {
+					return true
+				}
+				if !a.handleChildLogLineWithNotifier(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, notifier, assessRecover) {
+					continue
+				}
+				if snap := trig.snapshot(); !exited && !snap.FatalPersisted && !snap.ResumeFallback {
+					drainChild()
+				}
+				return true
+			}
+		}
+		return false
+	}
+
 	for {
 		select {
 		case <-stopCh:
+			// A resumed child can finish between polls. Consume its final
+			// log lines before the caller decides whether to relaunch it.
+			if trig.resumeFallbackArmed() && ctx.Err() == nil {
+				pollLog(true)
+			}
 			return
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if trig.snapshot().Class != agyErrClassNone {
+			if pollLog(false) {
 				return
-			}
-			chunk, nextOffset := readLogChunkFrom(logPath, offset, 2*1024*1024)
-			if nextOffset < offset {
-				offset = nextOffset
-				partial = ""
-			}
-			if len(chunk) > 0 {
-				offset = nextOffset
-				text := partial + string(chunk)
-				lines := strings.Split(text, "\n")
-				if !bytes.HasSuffix(chunk, []byte("\n")) {
-					partial = lines[len(lines)-1]
-					lines = lines[:len(lines)-1]
-				} else {
-					partial = ""
-				}
-				for _, line := range lines {
-					if trig.snapshot().Class != agyErrClassNone {
-						return
-					}
-					if !a.handleChildLogLineWithNotifier(watchCtx, &st, line, launchTime, expectedEmail, model, trig, retried, swarmPaused, guardCache, notifier, assessRecover) {
-						continue
-					}
-					if snap := trig.snapshot(); !snap.FatalPersisted && !snap.ResumeFallback {
-						drainChild()
-					}
-					return
-				}
 			}
 			if trig.snapshot().Class != agyErrClassNone {
 				return

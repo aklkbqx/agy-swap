@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.1.2: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.1.3: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (日本語)

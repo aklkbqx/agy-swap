@@ -279,7 +279,11 @@ func TestDarwinHandlerInfoPlistVariants(t *testing.T) {
 }
 
 func TestResolveStableBrewOrSymlinkExecutablePath(t *testing.T) {
-	root := t.TempDir()
+	// macOS can expose the temporary directory through the /var symlink.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cellarBinDir := filepath.Join(root, "Cellar", "agy-swap", "3.1.0", "bin")
 	brewBinDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(cellarBinDir, 0o755); err != nil {

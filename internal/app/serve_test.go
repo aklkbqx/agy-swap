@@ -155,8 +155,8 @@ func TestAppAgyBridgeSwitchResetAndQuotaLimits(t *testing.T) {
 			"reset_at":    isoTime(now.Add(15 * time.Minute)),
 		},
 	}
-	if err := app.store.Save(accs); err != nil {
-		t.Fatal(err)
+	if saveErr := app.store.Save(accs); saveErr != nil {
+		t.Fatal(saveErr)
 	}
 	st := AutoSwapState{
 		CircuitOpen:               true,

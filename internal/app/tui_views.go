@@ -235,10 +235,6 @@ func (s *tuiState) formKey(key string) (submit, cancel bool) {
 	return false, false
 }
 
-func (a *Application) tuiPaletteLines(state *tuiState, width int) []string {
-	return a.tuiPaletteContent(state, width, 0)
-}
-
 func (a *Application) tuiPaletteContent(state *tuiState, width, maxRows int) []string {
 	lang := tuiStateLang(state)
 	p := a.p

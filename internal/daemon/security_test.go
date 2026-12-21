@@ -120,14 +120,17 @@ func TestWSHubReleasesPendingAuthSemAfterFirstFrameAndCapsReadRate(t *testing.T)
 	// Connect 10 simultaneous clients (>8) using first-frame auth and hold them open.
 	var conns []*websocket.Conn
 	for i := 0; i < 10; i++ {
-		c, _, err := websocket.Dial(ctx, wsURL, nil)
+		c, resp, err := websocket.Dial(ctx, wsURL, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		if err != nil {
 			t.Fatalf("dial client %d: %v", i, err)
 		}
 		conns = append(conns, c)
 		authMsg, _ := json.Marshal(map[string]string{"type": "auth", "token": srv.Token()})
-		if err := c.Write(ctx, websocket.MessageText, authMsg); err != nil {
-			t.Fatalf("auth write client %d: %v", i, err)
+		if writeErr := c.Write(ctx, websocket.MessageText, authMsg); writeErr != nil {
+			t.Fatalf("auth write client %d: %v", i, writeErr)
 		}
 		_, _, err = c.Read(ctx) // initial snapshot confirms auth succeeded
 		if err != nil {

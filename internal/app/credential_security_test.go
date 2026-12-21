@@ -45,7 +45,8 @@ func TestPlatformCredentialSecurityStubFailure(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "args")
 	stub := filepath.Join(dir, "security")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shellQuote(logPath) + "\nif [ \"$1\" = \"-i\" ]; then\n  IFS= read -r line || true\n  printf 'stdin:%s\\n' \"$line\" >> " + shellQuote(logPath) + "\nfi\nprintf '\\n' >> " + shellQuote(logPath) + "\nexit 1\n"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shellQuote(logPath) + "\nif [ \"$1\" = \"-i\" ]; then\n  IFS= read -r line || true\n  printf 'stdin:%s\\n' \"$line\" >> " + shellQuote(logPath) + "\nfi\nprintf '\\n' >> " + shellQuote(logPath) + "\n" +
+		"if [ \"$1\" = find-generic-password ]; then exit 44; fi\nexit 1\n"
 	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +137,19 @@ func TestSwitchUpdatesAnExistingSessionItemWithoutTouchingItsAccess(t *testing.T
 	}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("security calls = %q, want %q", got, want)
+	}
+}
+
+func TestSwitchStopsOnSessionLookupFailure(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires the macOS security stub")
+	}
+	calls := securityStub(t, 1)
+	if platformCredentialSet(context.Background(), "stub-token") {
+		t.Fatal("unexpected success after lookup failure")
+	}
+	if got := calls(); len(got) != 1 || got[0] != "find-generic-password -a antigravity -s gemini" {
+		t.Fatalf("unexpected calls after lookup failure: %q", got)
 	}
 }
 

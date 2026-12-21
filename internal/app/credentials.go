@@ -297,12 +297,52 @@ func (c *Credentials) Set(ctx context.Context, token string) bool {
 }
 func (c *Credentials) Delete(ctx context.Context) bool { return c.backend.Delete(ctx) }
 
+// agy selects its unified file only while the adjacent marker exists.
+func (c *Credentials) unifiedTokenPath() string {
+	if c == nil || c.paths.OAuthToken == "" {
+		return ""
+	}
+	path := c.paths.OAuthToken + "-unified"
+	if info, err := os.Lstat(path + "-session"); err == nil && info.Mode().IsRegular() {
+		return path
+	}
+	return ""
+}
+
+// Login can create the marker for the first time. Snapshot both files even
+// before activation, without making inactive tokens a source for reads.
+func (c *Credentials) loginBackupPaths() []string {
+	paths := c.sessionFilePaths(true)
+	if c.paths.OAuthToken != "" {
+		path := c.paths.OAuthToken + "-unified"
+		if c.unifiedTokenPath() == "" {
+			paths = append(paths, path)
+		}
+		paths = append(paths, path+"-session")
+	}
+	return paths
+}
+
+// Derive identity from the target only. The previous file may belong to
+// a different account.
+func unifiedPayload(decoded map[string]any, email string) map[string]any {
+	out := make(map[string]any, len(decoded)+2)
+	for k, v := range decoded {
+		out[k] = v
+	}
+	out["unified"] = true
+	if email = strings.TrimSpace(email); email != "" {
+		out["id_token_email"] = email
+	}
+	return out
+}
+
 func (c *Credentials) oauthTokenPaths() []string {
 	if c == nil {
 		return nil
 	}
-	paths := make([]string, 0, 3)
-	for _, path := range []string{c.paths.OAuthToken, c.paths.IDEOAuthToken, c.paths.JetskiToken} {
+	paths := make([]string, 0, 4)
+	for _, path := range []string{c.unifiedTokenPath(), c.paths.OAuthToken, c.paths.IDEOAuthToken, c.paths.JetskiToken} {
 		if path != "" {
 			paths = append(paths, path)
 		}
@@ -500,8 +540,13 @@ func (c *Credentials) writeOAuthFiles(tokenData, email string) bool {
 	} else {
 		creds["expiry_date"] = 0
 	}
+	unifiedPath := c.unifiedTokenPath()
 	for _, tokenPath := range c.oauthTokenPaths() {
-		if err := atomicWriteJSON(tokenPath, decoded); err != nil {
+		var payload any = decoded
+		if unifiedPath != "" && tokenPath == unifiedPath {
+			payload = unifiedPayload(decoded, email)
+		}
+		if err := atomicWriteJSON(tokenPath, payload); err != nil {
 			_ = restoreFiles(snapshot)
 			return false
 		}
@@ -634,8 +679,18 @@ func (c *Credentials) applyUnlockedWithIdentity(ctx context.Context, tokenData, 
 }
 
 func tokenMatchesEmail(tokenData, email string) bool {
-	claimed := extractEmailHint(tokenData)
-	return claimed == "" || claimed == normalizeEmail(email)
+	target := normalizeEmail(email)
+	if claimed := extractEmailHint(tokenData); claimed != "" && claimed != target {
+		return false
+	}
+	// Unified sign-ins can lack an ID token. Unsigned metadata can veto a
+	// conflicting target, but must never identify an imported account.
+	decoded := decodeToken(tokenData)
+	if isUnifiedPayload(decoded) {
+		hint := normalizeEmail(getString(decoded, "id_token_email"))
+		return hint == "" || hint == target
+	}
+	return true
 }
 
 func (c *Credentials) Apply(ctx context.Context, tokenData, email string) bool {

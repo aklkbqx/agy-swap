@@ -356,9 +356,7 @@ func ParseSessionsOutput(output string) ([]GPURental, bool) {
 			case "variant":
 				rental.Variant = val
 			case "status":
-				if strings.HasPrefix(strings.ToUpper(val), "BUSY") {
-					rental.Running = val
-				} else if strings.EqualFold(val, "IDLE") {
+				if strings.EqualFold(val, "IDLE") {
 					rental.Load.Status = "idle"
 				} else {
 					rental.Running = val

@@ -74,12 +74,8 @@ func effective429Cooldown(fallback, resetIn time.Duration) time.Duration {
 	return fallback
 }
 
-// cool429AccountWithReset records a 429 cooldown preferring an extracted
+// cool429AccountWithResetAt records a 429 cooldown preferring an extracted
 // ResetIn duration over the configured fallback cooldown.
-func (a *Application) cool429AccountWithReset(email, family, model string, fallback, resetIn time.Duration) error {
-	return a.cool429AccountWithResetAt(email, family, model, fallback, resetIn, time.Time{})
-}
-
 func (a *Application) cool429AccountWithResetAt(email, family, model string, fallback, resetIn time.Duration, at time.Time) error {
 	now := autoSwapNow().UTC()
 	if at.IsZero() || at.After(now) {
@@ -88,12 +84,8 @@ func (a *Application) cool429AccountWithResetAt(email, family, model string, fal
 	return a.cool429AccountAt(email, family, model, effective429Cooldown(fallback, resetIn), at)
 }
 
-// cool429Account records a 429 cooldown on email in the account store,
+// cool429AccountAt records a 429 cooldown on email in the account store,
 // retrying once if another process saved the store in between.
-func (a *Application) cool429Account(email, family, model string, cooldown time.Duration) error {
-	return a.cool429AccountAt(email, family, model, cooldown, autoSwapNow().UTC())
-}
-
 func (a *Application) cool429AccountAt(email, family, model string, cooldown time.Duration, now time.Time) error {
 	if email == "" || cooldown <= 0 {
 		return nil

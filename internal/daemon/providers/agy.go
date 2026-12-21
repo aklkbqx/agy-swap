@@ -345,7 +345,6 @@ func buildAgyAccountSnapshot(key string, slot int, rawAcc map[string]any, meta a
 			qSnap = hot
 			if hotErr == nil {
 				snapObs = hotTS
-				hasSnapObs = true
 			}
 		}
 	}
@@ -448,10 +447,6 @@ func (a *AgyAdapter) snapshotFromFiles() (ProviderSnapshot, error) {
 	}
 	snap.RecommendedID = RecommendStickyFillFirst(snap.Accounts, 10)
 	return snap, nil
-}
-
-func extractAgyPools(rawGroups any) []PoolSnapshot {
-	return extractAgyPoolsAt(rawGroups, nil, time.Time{}, time.Time{})
 }
 
 func agyPoolResetPassed(resetAt, now time.Time) bool {

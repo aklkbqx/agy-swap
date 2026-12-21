@@ -121,14 +121,14 @@ func TestWSDBackupAADTampingLegacyAndSymlink(t *testing.T) {
 	if !env.AAD {
 		t.Fatal("expected newly encrypted backup to set AAD=true")
 	}
-	if _, err := decryptBackup(pass, env); err != nil {
-		t.Fatalf("valid AAD backup failed to decrypt: %v", err)
+	if _, decryptErr := decryptBackup(pass, env); decryptErr != nil {
+		t.Fatalf("valid AAD backup failed to decrypt: %v", decryptErr)
 	}
 
 	// Tampering AAD metadata must fail when AAD=true (no fallback downgrade allowed).
 	tampered := env
 	tampered.Schema = 99
-	if _, err := decryptBackup(pass, tampered); err == nil {
+	if _, decryptErr := decryptBackup(pass, tampered); decryptErr == nil {
 		t.Fatal("expected metadata tamper to fail AAD authentication")
 	}
 

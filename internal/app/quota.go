@@ -65,7 +65,11 @@ type quotaProject struct {
 	tierSource string
 	tierPaid   bool
 	tierTrial  bool
-	at         time.Time
+	// unified marks an account on agy's unified plan (agy >= 1.5.31): Google
+	// returns no Code Assist project for it, and quotas come from the
+	// project-less retrieveUserQuotaSummary / fetchAvailableModels calls.
+	unified bool
+	at      time.Time
 }
 
 type quotaBackoffState struct {
@@ -165,8 +169,8 @@ func (q *QuotaService) ProbeForAdd(ctx context.Context, acc *Account) error {
 	return nil
 }
 
-func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard bool) (quotaProject, bool, error) {
-	if memo, ok := q.rememberedProject(account, email); ok {
+func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard, unified bool) (quotaProject, bool, error) {
+	if memo, ok := q.rememberedProject(account, email); ok && memo.unified == unified {
 		return memo, true, nil
 	}
 	info, loadErr := q.http.cloudPostFor(ctx, access, authMethod, "loadCodeAssist", map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}})
@@ -180,6 +184,12 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 		return quotaProject{}, false, ineligible
 	}
 	project := extractCloudProject(info["cloudaicompanionProject"])
+	if project == "" && unified {
+		// agy 1.5.31 unified plans sign in without provisioning a legacy Code
+		// Assist project; onboardUser cannot create one either. The tier is
+		// whatever loadCodeAssist offers instead.
+		return unifiedQuotaProject(info, q.clock()), false, nil
+	}
 	var onboardedTier map[string]any
 	if project == "" && allowOnboard {
 		var onboardErr error
@@ -195,28 +205,29 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid, tierTrial: tierMapIsTrial(tier)}, false, nil
 }
 
-func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, err error) {
+func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, unified bool, err error) {
 	tokenData, err := accountToken(ctx, account, q.vault)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	access, refreshed, err := q.http.accessTokenData(ctx, tokenData)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	stored := tokenData
 	if refreshed != tokenData {
 		stored = refreshed
 	}
 	if !tokenMatchesEmail(stored, getString(account, "email")) {
-		return "", "", fmt.Errorf("refreshed token identity does not match the account")
+		return "", "", false, fmt.Errorf("refreshed token identity does not match the account")
 	}
 	if refreshed != tokenData {
 		account["token_data"] = refreshed
 		delete(account, "secret_ref")
 		rememberTokenExpiry(account, refreshed)
 	}
-	return access, oauthAuthMethod(decodeToken(stored)), nil
+	decoded := decodeToken(stored)
+	return access, oauthAuthMethod(decoded), isUnifiedPayload(decoded), nil
 }
 
 func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, allowOnboard bool) (map[string]any, error) {
@@ -241,6 +252,13 @@ func (q *QuotaService) fetchCloudOrHub(ctx context.Context, account Account, all
 	return snap, false, err
 }
 
+func quotaProjectBody(project string) map[string]any {
+	if project == "" {
+		return map[string]any{}
+	}
+	return map[string]any{"project": project}
+}
+
 type quotaSummaryAndModels struct {
 	summary      map[string]any
 	summaryErr   error
@@ -252,18 +270,18 @@ type quotaSummaryAndModels struct {
 func (q *QuotaService) fetchSummaryAndMaybeModels(ctx context.Context, access, authMethod, project string, multiplex bool) quotaSummaryAndModels {
 	var res quotaSummaryAndModels
 	if !multiplex {
-		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
+		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", quotaProjectBody(project))
 		return res
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", map[string]any{"project": project})
+		res.summary, res.summaryErr = q.http.cloudPostFor(ctx, access, authMethod, "retrieveUserQuotaSummary", quotaProjectBody(project))
 	}()
 	go func() {
 		defer wg.Done()
-		res.models, res.modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": project})
+		res.models, res.modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", quotaProjectBody(project))
 	}()
 	wg.Wait()
 	res.modelsLoaded = true
@@ -308,11 +326,11 @@ func (q *QuotaService) resolveGeminiGroup(account Account, groups []any, notes [
 func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Account, email string, allowOnboard, forceModels bool) (map[string]any, error) {
 	ctx, closeISO := q.http.withIsolatedAccountFor(ctx, email)
 	defer closeISO()
-	access, authMethod, err := q.resolveFetchAuth(ctx, account)
+	access, authMethod, unified, err := q.resolveFetchAuth(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	memo, remembered, err := q.fetchProjectAndTier(ctx, access, authMethod, account, email, allowOnboard)
+	memo, remembered, err := q.fetchProjectAndTier(ctx, access, authMethod, account, email, allowOnboard, unified)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +354,7 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 	}
 	loadModels := func() (map[string]any, error) {
 		if !modelsLoaded {
-			models, modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", map[string]any{"project": memo.project})
+			models, modelsErr = q.http.cloudPostFor(ctx, access, authMethod, "fetchAvailableModels", quotaProjectBody(memo.project))
 			modelsLoaded = true
 		}
 		return models, modelsErr
@@ -357,6 +375,11 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		tierName += " · Trial"
 	}
 	groups, notes := quotaGroupsFromSummaryAt(summary, now)
+	if memo.unified {
+		// Unified plans return one bucket per model (only remainingFraction),
+		// not the code-assist per-pool windows; fold them into pool groups.
+		groups, notes = unifiedQuotaGroupsFromSummary(summary)
+	}
 	groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
 	groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
 	if q.diagnostics != nil && len(notes) > 0 {

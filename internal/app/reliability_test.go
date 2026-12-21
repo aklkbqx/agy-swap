@@ -457,13 +457,13 @@ func TestBackupImportStripsMachineLocalSettingsAndFailsClosedOnVaultError(t *tes
 	}
 	backupPath := filepath.Join(t.TempDir(), "local-settings-backup.json")
 	envBytes, _ := json.Marshal(env)
-	if err := os.WriteFile(backupPath, envBytes, 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(backupPath, envBytes, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 
 	a := &Application{paths: paths, store: s, vault: fakeAccountVault{}, Out: io.Discard, Err: io.Discard}
-	if _, _, err := a.importBackup(ctx, backupPath, "secret-passphrase", true); err != nil {
-		t.Fatalf("merge import failed: %v", err)
+	if _, _, importErr := a.importBackup(ctx, backupPath, "secret-passphrase", true); importErr != nil {
+		t.Fatalf("merge import failed: %v", importErr)
 	}
 	merged, err := s.LoadSettings()
 	if err != nil {
@@ -484,8 +484,8 @@ func TestBackupImportStripsMachineLocalSettingsAndFailsClosedOnVaultError(t *tes
 	}
 
 	// Replace mode must strip all 5 machine-local fields rather than keeping incoming values.
-	if _, _, err := a.importBackup(ctx, backupPath, "secret-passphrase", false); err != nil {
-		t.Fatalf("replace import failed: %v", err)
+	if _, _, importErr := a.importBackup(ctx, backupPath, "secret-passphrase", false); importErr != nil {
+		t.Fatalf("replace import failed: %v", importErr)
 	}
 	replaced, err := s.LoadSettings()
 	if err != nil {
@@ -513,11 +513,11 @@ func TestBackupImportStripsMachineLocalSettingsAndFailsClosedOnVaultError(t *tes
 	}
 	secPath := filepath.Join(t.TempDir(), "secret-backup.json")
 	secBytes, _ := json.Marshal(secEnv)
-	if err := os.WriteFile(secPath, secBytes, 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(secPath, secBytes, 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	failApp := &Application{paths: paths, store: s, vault: failSetVault{newMemoryVault()}, Out: io.Discard, Err: io.Discard}
-	if _, _, err := failApp.importBackup(ctx, secPath, "secret-passphrase", true); err == nil {
+	if _, _, importErr := failApp.importBackup(ctx, secPath, "secret-passphrase", true); importErr == nil {
 		t.Fatal("expected importBackup to fail closed when vault.Set returns false")
 	}
 	after, err := s.Load(false)

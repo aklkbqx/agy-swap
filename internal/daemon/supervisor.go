@@ -244,8 +244,8 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		return HandoffResult{}, err
 	}
 	targetAccount := resolveHandoffTargetAccount(ctx, adapter, req.TargetAccount)
-	if err := providers.RejectControlChars("target_account", targetAccount); err != nil {
-		return HandoffResult{}, err
+	if validateErr := providers.RejectControlChars("target_account", targetAccount); validateErr != nil {
+		return HandoffResult{}, validateErr
 	}
 
 	prompt := fmt.Sprintf("Read %s immediately and continue the active task from current workspace state without repeating completed work.", handoffFile)
@@ -875,14 +875,6 @@ func formatCheckedShellCommand(argv []string) (string, error) {
 		quoted[i] = shQuote(arg)
 	}
 	return strings.Join(quoted, " "), nil
-}
-
-func formatShellCommand(argv []string) string {
-	quoted := make([]string, len(argv))
-	for i, arg := range argv {
-		quoted[i] = shQuote(arg)
-	}
-	return strings.Join(quoted, " ")
 }
 
 func shQuote(s string) string {

@@ -17,7 +17,7 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/hudcli"
 )
 
-var version = "3.1.2"
+var version = "3.1.3"
 var buildID = "dev"
 
 func main() {

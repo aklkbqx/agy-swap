@@ -210,3 +210,27 @@ func TestNewReactiveStateWatchIncludesSettingsAndPoolWake(t *testing.T) {
 		t.Fatal("expected .pool-wake touch to trigger newReactiveStateWatch")
 	}
 }
+
+func TestResumeCompletionBeforeFirstLogPoll(t *testing.T) {
+	original := autoSwapPollInterval
+	autoSwapPollInterval = time.Hour
+	t.Cleanup(func() { autoSwapPollInterval = original })
+	a, _, errOut := newPhaseTestApp(t)
+	path := filepath.Join(t.TempDir(), "child.log")
+	line := "I1202 10:00:01.000000 1 server.go:1351] Stream completed for 66666666-6666-6666-6666-666666666666\n"
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stop := make(chan struct{})
+	close(stop)
+	for _, tc := range []struct {
+		offset int64
+		want   bool
+	}{{0, true}, {int64(len(line)), false}} {
+		trig := &childTrigger{resumeFallbackActive: true}
+		a.watchChildLogFileWithOpts(context.Background(), stop, nil, nil, path, tc.offset, time.Now(), "", &sessionModel{}, trig, errOut, nil, managedRunOpts{})
+		if got := trig.snapshot().FirstTurnCompleted; got != tc.want {
+			t.Errorf("offset %d: completed = %v, want %v", tc.offset, got, tc.want)
+		}
+	}
+}

@@ -18,20 +18,20 @@ func TestSignAndVerifyChecksumsRoundtripAndTamper(t *testing.T) {
 	}
 	dir := t.TempDir()
 	checksums := filepath.Join(dir, "checksums.txt")
-	if err := os.WriteFile(checksums, []byte("abcd1234  agy-swap_v2.0.0_darwin_arm64\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(checksums, []byte("abcd1234  agy-swap_v2.0.0_darwin_arm64\n"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	keyPath := filepath.Join(dir, "signing.key")
-	if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())), 0o600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv.Seed())), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	sigPath := filepath.Join(dir, "checksums.txt.sig")
-	if err := run([]string{"sign-checksums", checksums, keyPath, sigPath}); err != nil {
-		t.Fatalf("sign-checksums: %v", err)
+	if signErr := run([]string{"sign-checksums", checksums, keyPath, sigPath}); signErr != nil {
+		t.Fatalf("sign-checksums: %v", signErr)
 	}
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
-	if err := run([]string{"verify-signature", checksums, sigPath, pubB64}); err != nil {
-		t.Fatalf("verify-signature (base64): %v", err)
+	if verifyErr := run([]string{"verify-signature", checksums, sigPath, pubB64}); verifyErr != nil {
+		t.Fatalf("verify-signature (base64): %v", verifyErr)
 	}
 
 	// PKCS8/PKIX PEM key formats must also work.

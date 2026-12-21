@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.1.3
+
+### Fixes
+
+- Detect the sign-in saved by agy 1.5.31 when adding an account. Prefer the active unified session when older sign-in files are still present, and restore the previous session if login is cancelled. Thanks to @tk166 for the fix in #120. Refs #119.
+- Refresh unified accounts and show remaining quota by model pool even when Google provides no Code Assist project or reset time.
+- Website update for v3.1.3.
+
 ## 3.1.2
 
 ### Fixes

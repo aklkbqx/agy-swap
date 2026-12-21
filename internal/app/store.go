@@ -276,11 +276,25 @@ func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 			window := getString(bucket, "window")
 			id, bucketName := cleanText(getString(bucket, "id")), cleanText(getString(bucket, "name"))
 			fraction, validFraction := getFloat(bucket["remaining_fraction"])
-			reset, resetErr := parseUTC(getString(bucket, "reset_at"))
-			if !validQuotaWindow(window) || id == "" || bucketName == "" || !validFraction || fraction < 0 || fraction > 1 || resetErr != nil {
+			resetRaw := getString(bucket, "reset_at")
+			reset := time.Time{}
+			if window != "plan" || resetRaw != "" {
+				var resetErr error
+				reset, resetErr = parseUTC(resetRaw)
+				if resetErr != nil {
+					return nil, fmt.Errorf("invalid quota bucket for %s", email)
+				}
+			}
+			if !validQuotaWindow(window) || id == "" || bucketName == "" || !validFraction || fraction < 0 || fraction > 1 {
 				return nil, fmt.Errorf("invalid quota bucket for %s", email)
 			}
-			buckets = append(buckets, map[string]any{"id": id, "name": bucketName, "window": window, "remaining_fraction": fraction, "reset_at": isoTime(reset)})
+			// A bucket may carry no reset time when the API exposes none (unified
+			// plans); an empty reset_at keeps reset-aware displays silent.
+			resetText := ""
+			if !reset.IsZero() {
+				resetText = isoTime(reset)
+			}
+			buckets = append(buckets, map[string]any{"id": id, "name": bucketName, "window": window, "remaining_fraction": fraction, "reset_at": resetText})
 		}
 		groups = append(groups, map[string]any{"id": groupID, "name": name, "buckets": buckets})
 	}

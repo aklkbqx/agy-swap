@@ -8,7 +8,7 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/app"
 )
 
-var version = "3.1.2"
+var version = "3.1.3"
 
 func main() {
 	home, err := os.UserHomeDir()

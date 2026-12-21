@@ -288,10 +288,6 @@ func sameAccountActiveModelAffected(acc Account, need autoSwapNeed, failingFamil
 	return familiesOverlap(acc, failingFamily, active)
 }
 
-func (a *Application) peekBackupAccountSummaryWithReason(settings AppSettings, accounts *Accounts, sessionEmail string, need autoSwapNeed, now time.Time) (bool, string, string) {
-	return a.peekBackupAccountSummaryWithReasonForProfile(settings, accounts, sessionEmail, "", need, now)
-}
-
 func (a *Application) peekBackupAccountSummaryWithReasonForProfile(settings AppSettings, accounts *Accounts, sessionEmail, profileName string, need autoSwapNeed, now time.Time) (bool, string, string) {
 	if accounts == nil {
 		return false, "", "no backup accounts"

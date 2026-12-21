@@ -732,7 +732,7 @@ func TestPTYInputTrailingEscapeDoesNotSwallowLaterEnter(t *testing.T) {
 }
 
 func TestPTYBridgeTypeAndSubmitDoesNotHoldInputMuAcrossTurnStateIO(t *testing.T) {
-	s := &screenTracker{now: func() time.Time { return time.Now() }}
+	s := &screenTracker{now: time.Now}
 	term := &echoTerm{screen: s}
 	_, _ = s.Write([]byte("⬢ ready"))
 	in := newPTYInput(term)

@@ -257,7 +257,7 @@ func (a *Application) addLoginFlow(ctx context.Context) int {
 	if !fileSession || mirrorKeyring {
 		backupSecure = a.credentials.Secure(ctx)
 	}
-	snapshot, snapErr := snapshotFiles(a.credentials.sessionFilePaths(true)...)
+	snapshot, snapErr := snapshotFiles(a.credentials.loginBackupPaths()...)
 	_ = lock.Close()
 	if snapErr != nil {
 		return a.storeError(snapErr)

@@ -169,7 +169,8 @@ func (s *Server) allowConnRate(ip string) bool {
 		bucket.hits = kept
 		return false
 	}
-	bucket.hits = append(kept, now)
+	kept = append(kept, now)
+	bucket.hits = kept
 	return true
 }
 

@@ -467,8 +467,10 @@ func TestRemoveSessionStateFileSerializesWithUpdateSessionStateFields(t *testing
 		removed <- RemoveSessionStateFile(paths, pid)
 	}()
 	select {
-	case <-removed:
-		t.Fatal("RemoveSessionStateFile returned while UpdateSessionStateFields still held lock")
+	case removeErr := <-removed:
+		close(release)
+		wg.Wait()
+		t.Fatalf("RemoveSessionStateFile returned while UpdateSessionStateFields still held lock: %v", removeErr)
 	case <-time.After(30 * time.Millisecond):
 	}
 	close(release)

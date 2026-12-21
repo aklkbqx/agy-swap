@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -23,8 +22,6 @@ const (
 	sessionWriteHeartbeatSec = 120
 	staleTempAge             = 60 * time.Second
 )
-
-var tempFileSeq atomic.Uint64
 
 func shortHash(s string) string {
 	sum := sha256.Sum256([]byte(s))

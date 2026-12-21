@@ -312,8 +312,8 @@ func (c *ExecHCClient) Send(ctx context.Context, addr, text string) error {
 	if err != nil {
 		return err
 	}
-	if err := providers.RejectControlChars("hc send text", text); err != nil {
-		return err
+	if validateErr := providers.RejectControlChars("hc send text", text); validateErr != nil {
+		return validateErr
 	}
 	bin, err := c.resolveBin()
 	if err != nil {

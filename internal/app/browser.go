@@ -22,7 +22,7 @@ func validateExternalBrowserURL(raw string) (string, error) {
 		return "", errors.New("browser URL must use a valid host without userinfo")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && !(scheme == "http" && isLoopbackRedirectHost(u.Hostname())) {
+	if scheme != "https" && (scheme != "http" || !isLoopbackRedirectHost(u.Hostname())) {
 		return "", fmt.Errorf("refusing unsafe browser URL scheme %q", u.Scheme)
 	}
 	return u.String(), nil

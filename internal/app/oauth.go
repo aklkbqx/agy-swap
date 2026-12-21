@@ -227,10 +227,6 @@ func (h *HTTPService) doNoRedirect(request *http.Request) (*http.Response, error
 	return h.doWithRedirectPolicyAndTLS(request, true, true, nil)
 }
 
-func (h *HTTPService) doWithRedirectPolicy(request *http.Request, noRedirect bool) (*http.Response, error) {
-	return h.doWithRedirectPolicyAndTLS(request, noRedirect, true, nil)
-}
-
 func (h *HTTPService) doWithRedirectPolicyAndTLS(request *http.Request, noRedirect, allowInsecure bool, extraCheck func(*http.Request, []*http.Request) error) (*http.Response, error) {
 	iso := h.activeAccountTransportFor(request)
 	primary := h.client
@@ -584,6 +580,25 @@ func tokenExpiry(inner map[string]any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// oauthRefreshClientCandidates lists the OAuth clients to try when refreshing
+// tokenData, most likely first. The token's id_token names its client when it
+// has one; unified-plan tokens have none, so the GCP client used by agy's
+// unified sign-in is tried right after the default guess.
+func oauthRefreshClientCandidates(decoded map[string]any) []string {
+	primary := oauthClientID(decoded)
+	out := []string{primary}
+	if primary == wifOAuthClientID || !isUnifiedPayload(decoded) {
+		return out
+	}
+	for _, id := range []string{gcpOAuthClientID, defaultOAuthClientID} {
+		if id == "" || id == primary {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
 func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (string, string, error) {
 	decoded := decodeToken(tokenData)
 	inner := tokenObject(decoded)
@@ -601,33 +616,57 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 	if refresh == "" {
 		return "", tokenData, fmt.Errorf("refresh token is unavailable")
 	}
-	clientID := oauthClientID(decoded)
-	values := url.Values{"client_id": {clientID}, "refresh_token": {refresh}, "grant_type": {"refresh_token"}}
-	if clientID != wifOAuthClientID {
-		if secret := oauthClientSecrets[clientID]; secret != "" {
-			values.Set("client_secret", secret)
+	// A unified-plan token (agy >= 1.5.31) carries no id_token, so the client
+	// that minted it cannot be read from the token itself. Try the known
+	// clients in turn; a token minted for another client answers
+	// invalid_client / unauthorized_client and the next one succeeds.
+	candidates := oauthRefreshClientCandidates(decoded)
+	var (
+		response *http.Response
+		retryNow time.Time
+		cancelFn context.CancelFunc
+	)
+	for i, clientID := range candidates {
+		values := url.Values{"client_id": {clientID}, "refresh_token": {refresh}, "grant_type": {"refresh_token"}}
+		if clientID != wifOAuthClientID {
+			if secret := oauthClientSecrets[clientID]; secret != "" {
+				values.Set("client_secret", secret)
+			}
 		}
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.oauthURL, strings.NewReader(values.Encode()))
-	if err != nil {
-		return "", tokenData, err
-	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Set("User-Agent", cloudUserAgent())
-	requestCtx, cancel := context.WithTimeout(request.Context(), 15*time.Second)
-	defer cancel()
-	response, err := h.doNoRedirect(request.WithContext(requestCtx))
-	if err != nil {
-		return "", tokenData, fmt.Errorf("OAuth refresh failed: %w", err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	retryNow := h.observeResponseDate(response)
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(response.Body, 64*1024))
-		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), retryNow)
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, h.oauthURL, strings.NewReader(values.Encode()))
+		if reqErr != nil {
+			return "", tokenData, reqErr
+		}
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("User-Agent", cloudUserAgent())
+		requestCtx, cancel := context.WithTimeout(request.Context(), 15*time.Second)
+		resp, doErr := h.doNoRedirect(request.WithContext(requestCtx))
+		if doErr != nil {
+			cancel()
+			return "", tokenData, fmt.Errorf("OAuth refresh failed: %w", doErr)
+		}
+		retryNow = h.observeResponseDate(resp)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// The response body is read after the loop, so its context has to
+			// stay alive until then.
+			response, cancelFn = resp, cancel
+			break
+		}
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		_ = resp.Body.Close()
+		cancel()
 		detail := summarizeOAuthErrorBody(errBody)
+		var failure struct {
+			Code string `json:"error"`
+		}
+		clientMismatch := json.Unmarshal(errBody, &failure) == nil && (failure.Code == "invalid_client" || failure.Code == "unauthorized_client") &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized)
+		if clientMismatch && i+1 < len(candidates) {
+			continue
+		}
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), retryNow)
 		statusErr := &httpStatusError{
-			Status:     response.StatusCode,
+			Status:     resp.StatusCode,
 			RetryAfter: retryAfter,
 		}
 		if detail != "" {
@@ -635,6 +674,11 @@ func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (st
 		}
 		return "", tokenData, fmt.Errorf("OAuth refresh failed (%w)", statusErr)
 	}
+	if response == nil {
+		return "", tokenData, fmt.Errorf("OAuth refresh failed")
+	}
+	defer cancelFn()
+	defer func() { _ = response.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 4*1024*1024+1))
 	if err != nil {
 		return "", tokenData, fmt.Errorf("OAuth refresh failed: %w", err)

@@ -437,7 +437,8 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 		st.LastSwapEmail = email
 		st.LastSwapFamily = req.Family
 		kept, _, _ := pruneRollingTimestamps(st.SwapTimestamps, now)
-		st.SwapTimestamps = append(kept, ts)
+		kept = append(kept, ts)
+		st.SwapTimestamps = kept
 		a.saveAutoSwapState(st)
 	}
 	return providers.SwapResult{

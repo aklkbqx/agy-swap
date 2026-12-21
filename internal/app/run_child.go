@@ -518,16 +518,17 @@ func teeScanChildStream(wg *sync.WaitGroup, r io.ReadCloser, dst io.Writer, retr
 	for {
 		frag, err := br.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			if overflow {
+			switch {
+			case overflow:
 				_, _ = dst.Write(frag)
-			} else if lineBuf.Len()+len(frag) > maxChildStreamInspectBytes {
+			case lineBuf.Len()+len(frag) > maxChildStreamInspectBytes:
 				if lineBuf.Len() > 0 {
 					_, _ = dst.Write(lineBuf.Bytes())
 					lineBuf.Reset()
 				}
 				_, _ = dst.Write(frag)
 				overflow = true
-			} else {
+			default:
 				_, _ = lineBuf.Write(frag)
 			}
 			continue

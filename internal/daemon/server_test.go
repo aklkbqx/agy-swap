@@ -658,7 +658,7 @@ func TestWSHubBoundsPendingAndMonotonicSeq(t *testing.T) {
 		}
 		seqs = append(seqs, ev.Seq)
 	}
-	if !(seqs[0] < seqs[1]) {
+	if seqs[0] >= seqs[1] {
 		t.Fatalf("WS broadcast Seq out of order across coalesced delta + immediate alert: %v", seqs)
 	}
 }
