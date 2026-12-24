@@ -1,9 +1,121 @@
 {
   "schemaVersion": 1,
   "repository": "aklkbqx/agy-swap",
-  "latestStableTag": "v3.1.3",
+  "latestStableTag": "v3.2.1",
   "siteTagObservation": "Complete private repository tags API read; public output contains tag-presence only.",
   "versions": [
+    {
+      "tag": "v3.2.1",
+      "toolCommit": "1bff684b4d193bfef1cfc4155966158d91429fa7",
+      "tagUrl": "https://github.com/aklkbqx/agy-swap/tree/v3.2.1",
+      "releaseState": "published",
+      "prerelease": false,
+      "publishedAt": "2026-12-24T19:21:38Z",
+      "releaseUrl": "https://github.com/aklkbqx/agy-swap/releases/tag/v3.2.1",
+      "assets": [
+        {
+          "name": "agy-swap_v3.2.1_darwin_amd64",
+          "size": 15054792,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_darwin_amd64",
+          "digest": "sha256:f754953161d75ded048cbbcaa27dd3183169ca92a66f9bbbf95d01e93c8ff9f6"
+        },
+        {
+          "name": "agy-swap_v3.2.1_darwin_arm64",
+          "size": 13541106,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_darwin_arm64",
+          "digest": "sha256:9fd6ca5cf9fb03f04eb6b4ccfc71131c7b647ed0f6821eb1bc6844710847297a"
+        },
+        {
+          "name": "agy-swap_v3.2.1_linux_amd64",
+          "size": 14905504,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_linux_amd64",
+          "digest": "sha256:a915b2f6b79f9257b291f59b1b6474d86b3683118ccff5b03fce2f0d275b5bbe"
+        },
+        {
+          "name": "agy-swap_v3.2.1_linux_arm64",
+          "size": 13369504,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_linux_arm64",
+          "digest": "sha256:fced96f914602b08c165ea0ebd12a69a58ed1cf92435e68217c771e4910cac74"
+        },
+        {
+          "name": "agy-swap_v3.2.1_windows_amd64.exe",
+          "size": 15075840,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_windows_amd64.exe",
+          "digest": "sha256:6f066a23488f69cf91e7b2f14efb49537af072d2c14ddcc65a66c3a8c849dd30"
+        },
+        {
+          "name": "agy-swap_v3.2.1_windows_arm64.exe",
+          "size": 13337088,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/agy-swap_v3.2.1_windows_arm64.exe",
+          "digest": "sha256:3e6c67b42197270a9df0a1a91fc967cf7dc102485295a4854a770603131038e5"
+        },
+        {
+          "name": "checksums.txt",
+          "size": 578,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.1/checksums.txt",
+          "digest": "sha256:87e75fd44ccc116065b680472b4872ee8aaecaa00ae8cd61505327c46ad32402"
+        }
+      ],
+      "siteTagPresent": true,
+      "evidence": "verified-delivery-summary",
+      "evidenceDocument": "v3.2.1.md"
+    },
+    {
+      "tag": "v3.2.0",
+      "toolCommit": "aa27adce0b82c05a2c4ad12b7b6a77f18abd3869",
+      "tagUrl": "https://github.com/aklkbqx/agy-swap/tree/v3.2.0",
+      "releaseState": "published",
+      "prerelease": false,
+      "publishedAt": "2026-12-21T15:51:59Z",
+      "releaseUrl": "https://github.com/aklkbqx/agy-swap/releases/tag/v3.2.0",
+      "assets": [
+        {
+          "name": "agy-swap_v3.2.0_darwin_amd64",
+          "size": 15042480,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_darwin_amd64",
+          "digest": "sha256:ae8074942e1a8700dcfca6fe075644939122118118ca6dfba8dde56504b70b3f"
+        },
+        {
+          "name": "agy-swap_v3.2.0_darwin_arm64",
+          "size": 13541074,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_darwin_arm64",
+          "digest": "sha256:95b3eef7b237a4d243b412a32902ca2a670358d1868e8ede16cdb64b0085c08e"
+        },
+        {
+          "name": "agy-swap_v3.2.0_linux_amd64",
+          "size": 14889120,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_linux_amd64",
+          "digest": "sha256:680750ec4c487b6f62aab4c3c8665482ad11eef501f19614fde1d7b9176084cb"
+        },
+        {
+          "name": "agy-swap_v3.2.0_linux_arm64",
+          "size": 13369504,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_linux_arm64",
+          "digest": "sha256:e6f7f0588b072c5c33154663cceaa7b8f41186d2b56648e5f7b2c0dc315996c5"
+        },
+        {
+          "name": "agy-swap_v3.2.0_windows_amd64.exe",
+          "size": 15065600,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_windows_amd64.exe",
+          "digest": "sha256:922c82fb59b1c6d58e4e4a328111c0fa4f4c630b4d51d973ffe119fe1c180b6f"
+        },
+        {
+          "name": "agy-swap_v3.2.0_windows_arm64.exe",
+          "size": 13326848,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/agy-swap_v3.2.0_windows_arm64.exe",
+          "digest": "sha256:06e0eeefbc4a9bf781d1f7703410d553191c892a0d49d2d7bd2bed01d6f3f5df"
+        },
+        {
+          "name": "checksums.txt",
+          "size": 578,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.2.0/checksums.txt",
+          "digest": "sha256:852ec808ae48cf874d12449c72e653dae8856671654f1c67db97d1a9c002df95"
+        }
+      ],
+      "siteTagPresent": true,
+      "evidence": "historical-metadata",
+      "evidenceDocument": null
+    },
     {
       "tag": "v3.1.3",
       "toolCommit": "74f05ad152dd156ebd47af601b63113b5cb541a2",
