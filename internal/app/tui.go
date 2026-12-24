@@ -10,9 +10,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
+	"github.com/aklkbqx/agy-swap/v3/internal/termsig"
 	"golang.org/x/term"
 )
 
@@ -517,9 +517,9 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		origTerm.Restore(false)
 		raw = false
 		// Distinguish os.Interrupt (cancel only the suspended action and return
-		// to the TUI) from SIGTERM or parent cancellation (exit cleanly).
+		// to the TUI) from termination signals or parent cancellation (exit cleanly).
 		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(sigCh, termsig.Terminate(os.Interrupt)...)
 		suspendCtx, cancelSuspend := context.WithCancel(context.WithoutCancel(tuiCtx))
 		var gotSigint, gotSigterm atomic.Bool
 		stopWatch := make(chan struct{})
@@ -569,12 +569,12 @@ func (a *Application) cmdInteractive(rootCtx context.Context) int {
 		}
 		if tuiCtx.Err() != nil && gotSigint.Load() {
 			// Caller's rootCtx cancelled on os.Interrupt too; recover with a
-			// SIGTERM-only context and clear in-flight worker flags tied to
+			// termination-only context and clear in-flight worker flags tied to
 			// the cancelled workerCtx so polling/switching never stall.
 			if stopRecreatedTUI != nil {
 				stopRecreatedTUI()
 			}
-			tuiCtx, stopRecreatedTUI = signal.NotifyContext(context.WithoutCancel(tuiCtx), syscall.SIGTERM)
+			tuiCtx, stopRecreatedTUI = signal.NotifyContext(context.WithoutCancel(tuiCtx), termsig.Terminate()...)
 			workerCtx, cancelWorkers = context.WithCancel(tuiCtx)
 			refreshCoord.setWorkerContext(workerCtx)
 			credentialPolling = false

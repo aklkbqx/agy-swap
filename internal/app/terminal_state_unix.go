@@ -11,8 +11,6 @@ import (
 	"golang.org/x/term"
 )
 
-const childTerminalResetSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h"
-
 type terminalSnapshot struct {
 	inFD   int
 	hasIn  bool
@@ -47,7 +45,7 @@ func (s *terminalSnapshot) Restore(resetChildModes bool) {
 		_ = term.Restore(s.inFD, s.state)
 	}
 	if resetChildModes && s.hasOut && s.out != nil {
-		_, _ = fmt.Fprint(s.out, childTerminalResetSeq)
+		_, _ = fmt.Fprint(s.out, childTerminalResetSequence(true))
 	}
 }
 
@@ -89,10 +87,14 @@ func ensureCookedTerminal(in io.Reader, out io.Writer) {
 	}
 }
 
-func resetChildTerminalModes(out io.Writer) {
-	if outFile, ok := out.(*os.File); ok && term.IsTerminal(int(outFile.Fd())) {
-		_, _ = fmt.Fprint(out, childTerminalResetSeq)
+// resetChildTerminalModes reports whether out is a terminal and was reset.
+func resetChildTerminalModes(out io.Writer, leaveAlt bool) bool {
+	outFile, ok := out.(*os.File)
+	if !ok || !term.IsTerminal(int(outFile.Fd())) {
+		return false
 	}
+	_, _ = fmt.Fprint(out, childTerminalResetSequence(leaveAlt))
+	return true
 }
 
 func resetPlatformInputState() {}

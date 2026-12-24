@@ -10,8 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const childTerminalResetSeq = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1049l\x1b[?7h\x1b[?25h"
-
 var (
 	procFlushConsoleInputBuffer = kernel32DLL.NewProc("FlushConsoleInputBuffer")
 )
@@ -79,7 +77,7 @@ func (s *terminalSnapshot) Restore(resetChildModes bool) {
 		if resetChildModes && s.out != nil {
 			// Ensure VT sequences are interpreted while closing any child alt-screen/mouse modes.
 			_ = windows.SetConsoleMode(s.outHandle, s.outMode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-			_, _ = fmt.Fprint(s.out, childTerminalResetSeq)
+			_, _ = fmt.Fprint(s.out, childTerminalResetSequence(true))
 		}
 		_ = windows.SetConsoleMode(s.outHandle, s.outMode)
 	}
@@ -122,19 +120,21 @@ func ensureCookedTerminal(in io.Reader, out io.Writer) {
 	}
 }
 
-func resetChildTerminalModes(out io.Writer) {
+// resetChildTerminalModes reports whether out is a console and was reset.
+func resetChildTerminalModes(out io.Writer, leaveAlt bool) bool {
 	outFile, ok := out.(*os.File)
 	if !ok {
-		return
+		return false
 	}
 	h := windows.Handle(outFile.Fd())
 	var mode uint32
 	if windows.GetConsoleMode(h, &mode) != nil {
-		return
+		return false
 	}
 	_ = windows.SetConsoleMode(h, sanitizeWindowsCookedOutputMode(mode)|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING)
-	_, _ = fmt.Fprint(out, childTerminalResetSeq)
+	_, _ = fmt.Fprint(out, childTerminalResetSequence(leaveAlt))
 	_ = windows.SetConsoleMode(h, sanitizeWindowsCookedOutputMode(mode))
+	return true
 }
 
 func resetPlatformInputState() {

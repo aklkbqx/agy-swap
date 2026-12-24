@@ -116,6 +116,11 @@ func classifySessionStates(rec SessionStateRecord) (turnState, autoSwapState, wa
 		autoSwapState = "ok"
 	}
 	waitReason = strings.TrimSpace(rec.WaitReason)
+	if autoSwapState == "blocked" {
+		if updated, err := parseUTC(rec.UpdatedAt); err == nil && autoSwapNow().Sub(updated) > blockedStateFreshness {
+			autoSwapState, waitReason = "ok", ""
+		}
+	}
 	return turnState, autoSwapState, waitReason
 }
 

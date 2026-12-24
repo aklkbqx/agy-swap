@@ -13,7 +13,13 @@ import (
 	"time"
 )
 
-const blockedTriggerTTL = 2 * time.Minute
+var (
+	blockedTriggerTTL = 2 * time.Minute
+	// A block with a known end stays armed until shortly after that end, but
+	// never longer than blockedWaitMaxAge.
+	blockedWaitGrace  = 30 * time.Second
+	blockedWaitMaxAge = time.Hour
+)
 
 type ptySessionActivity struct {
 	turnStarted atomic.Bool
@@ -37,6 +43,23 @@ type blockedTrigger struct {
 	reason  string
 	firstAt time.Time
 	at      time.Time
+	// waitUntil is when a minimum-dwell wait ends; zero for other blocks.
+	waitUntil time.Time
+}
+
+// expired reports whether a blocked trigger is too old to act on.
+func (b blockedTrigger) expired(now time.Time) bool {
+	since := b.firstAt
+	if since.IsZero() {
+		since = b.at
+	}
+	if since.IsZero() {
+		return false
+	}
+	if b.waitUntil.IsZero() {
+		return now.Sub(since) >= blockedTriggerTTL
+	}
+	return now.After(b.waitUntil.Add(blockedWaitGrace)) || now.Sub(since) >= blockedWaitMaxAge
 }
 
 // childTrigger records the first error that should end a managed child. Later
@@ -50,6 +73,32 @@ type childTrigger struct {
 	onFatal              func(info agyErrorInfo, line string)
 	onResumeFallback     func(reason string)
 	onTrigger            func()
+	onBlockedCleared     func()
+}
+
+// setOnBlockedCleared registers fn to run after a block is cleared. The first
+// registration wins.
+func (t *childTrigger) setOnBlockedCleared(fn func()) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.onBlockedCleared == nil {
+		t.onBlockedCleared = fn
+	}
+}
+
+// setBlockedWait records when the current block is known to end.
+func (t *childTrigger) setBlockedWait(until time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.blocked != nil {
+		t.blocked.waitUntil = until
+	}
 }
 
 func (t *childTrigger) armResumeFallback(armed bool) {
@@ -357,10 +406,14 @@ func (t *childTrigger) clearBlocked() {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.blocked = nil
 	t.outcome.BlockedStatus = ""
 	t.outcome.BlockedReason = ""
+	fn := t.onBlockedCleared
+	t.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func (t *childTrigger) notifyTrigger() {

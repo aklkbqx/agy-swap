@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.2.1
+
+### Fixes
+
+- Keep the resume command visible after leaving agy. The shell prompt no longer covers the last lines agy printed. Refs #122.
+- Stop showing a session as waiting to switch after its next turn succeeds. Refs #123.
+- Retry a delayed account switch when the minimum time between switches ends. A session that recovers first keeps its account. Refs #123.
+- End agy and remove the session entry when the terminal closes. Sessions started with `nohup` keep running. Refs #123.
+- Record a repeated blocked switch at most once every five minutes. Refs #123.
+- Keep a running session marked as working when agy redraws the screen or resumes after a quota reload.
+- Website update for v3.2.1.
+
 ## 3.2.0
 
 ### Features

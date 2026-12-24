@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/daemon"
 	"github.com/aklkbqx/agy-swap/v3/internal/daemon/providers"
+	"github.com/aklkbqx/agy-swap/v3/internal/termsig"
 )
 
 type serveOptions struct {
@@ -114,7 +114,7 @@ and herdr-core (hc) turn-boundary supervisor.`)
 		return 1
 	}
 
-	runCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	runCtx, stop := signal.NotifyContext(ctx, termsig.Terminate(os.Interrupt)...)
 	defer stop()
 
 	info, err := srv.Start(runCtx)

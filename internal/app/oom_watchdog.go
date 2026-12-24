@@ -20,7 +20,7 @@ const (
 	defaultWatchdogInterval    = 10 * time.Second
 	defaultWatchdogDwell       = 30 * time.Second
 	defaultWatchdogSwapMB      = int64(6144)
-	defaultWatchdogIdleMin     = 5 * time.Minute
+	defaultWatchdogIdleAfter   = 5 * time.Minute
 	defaultWatchdogNotifyGap   = 5 * time.Minute
 )
 
@@ -120,7 +120,7 @@ func parseWatchdogOptions(argv []string) (watchdogOptions, error) {
 		Interval: defaultWatchdogInterval,
 		Dwell:    defaultWatchdogDwell,
 		SwapMB:   defaultWatchdogSwapMB,
-		IdleMin:  defaultWatchdogIdleMin,
+		IdleMin:  defaultWatchdogIdleAfter,
 	}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]

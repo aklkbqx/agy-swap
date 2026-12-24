@@ -628,6 +628,7 @@ func (a *Application) startManagedWatchersWithOpts(
 	if opts.Notifier == nil {
 		opts.Notifier = newLiveBlockedNotifier(opts.OnBlockedChange)
 	}
+	trig.setOnBlockedCleared(opts.Notifier.clear)
 	if opts.GuardCache == nil {
 		opts.GuardCache = newReactiveGuardCache()
 	}

@@ -135,6 +135,8 @@ type reactiveSwapDecision struct {
 	Feasible bool
 	Status   string
 	Reason   string
+	// WaitSeconds is how long the block lasts when its end is known.
+	WaitSeconds int
 }
 
 type reactiveGuardKey struct {
@@ -395,6 +397,55 @@ func withVirtual429Cooldown(
 	return cloned
 }
 
+const (
+	blockedJournalInterval = 5 * time.Minute
+	blockedJournalMaxKeys  = 64
+)
+
+// blockedJournalKey identifies one kind of blocked result. The reason is left
+// out because it can carry a countdown.
+type blockedJournalKey struct {
+	status       string
+	class        agyErrorClass
+	family       string
+	activeFamily string
+	model        string
+	account      string
+}
+
+// blockedJournalGate keeps a waiting session from journaling the same blocked
+// result on every re-evaluation. The log and PTY watchers share it. A nil gate
+// admits everything.
+type blockedJournalGate struct {
+	mu   sync.Mutex
+	last map[blockedJournalKey]time.Time
+}
+
+func (g *blockedJournalGate) admit(key blockedJournalKey, now time.Time) bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if at, ok := g.last[key]; ok && now.Sub(at) < blockedJournalInterval {
+		return false
+	}
+	if g.last == nil || len(g.last) >= blockedJournalMaxKeys {
+		g.last = make(map[blockedJournalKey]time.Time)
+	}
+	g.last[key] = now
+	return true
+}
+
+func (g *blockedJournalGate) reset() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.last = nil
+}
+
 func (a *Application) assessDrainForRecovery(
 	ctx context.Context,
 	s *runNowSession,
@@ -438,8 +489,20 @@ func (a *Application) assessDrainForRecovery(
 	}
 	hint := reactiveFeasibilityHint{class: info.Class, resetIn: resetIn}
 	dec := a.evaluateReactiveSwapFeasibilityWithHint(ctx, s.settings, sessionEmail, s.opts.Profile, need, s.interactiveTTY, hint, now)
-	if !dec.Feasible {
-		a.traceJournal("guard", "blocked", sessionEmail, "", firstString(dec.Status, "blocked"), 0, 0, map[string]any{
+	if dec.Feasible {
+		s.blockedJournal.reset()
+		return dec
+	}
+	status := firstString(dec.Status, "blocked")
+	if s.blockedJournal.admit(blockedJournalKey{
+		status:       status,
+		class:        info.Class,
+		family:       need.Family,
+		activeFamily: need.ActiveModelFamily,
+		model:        need.Model,
+		account:      sessionEmail,
+	}, now) {
+		a.traceJournal("guard", "blocked", sessionEmail, "", status, 0, 0, map[string]any{
 			"class":         string(info.Class),
 			"family":        need.Family,
 			"active_family": need.ActiveModelFamily,
@@ -590,7 +653,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 	}
 	checkNow := now
 	if stopped {
-		return reactiveSwapDecision{Status: gateOutcome.Status, Reason: gateOutcome.Reason}
+		return reactiveSwapDecision{Status: gateOutcome.Status, Reason: gateOutcome.Reason, WaitSeconds: gateOutcome.WaitSeconds}
 	}
 
 	pool := a.collectAutoSwapCandidatesWithState(cfg, accounts, settings, &state, activeEmail, excludeEmail, profileName, need, checkNow)
@@ -967,7 +1030,14 @@ func admitReactiveRecoveryWithNotifier(
 		status := firstString(strings.TrimSpace(dec.Status), "no_candidate")
 		reason := strings.TrimSpace(dec.Reason)
 		trig.setBlockedTrigger(info, label, family, status, reason, now)
+		if status == "dwell_wait" && dec.WaitSeconds > 0 {
+			trig.setBlockedWait(now.Add(time.Duration(dec.WaitSeconds) * time.Second))
+		}
 		notifier.notify(status, reason, now)
+		if trig != nil && !trig.isBlocked() {
+			// A turn completed while the block was being published.
+			notifier.clear()
+		}
 		guardCache.block(key, now)
 		return false
 	}

@@ -11,10 +11,10 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/colab"
+	"github.com/aklkbqx/agy-swap/v3/internal/termsig"
 	"golang.org/x/term"
 )
 
@@ -110,12 +110,12 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		return a.cmdServe(ctx, argv[1:])
 	}
 	if len(argv) > 0 && argv[0] == "recover" {
-		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		cmdCtx, stopSignals := signal.NotifyContext(ctx, termsig.Terminate(os.Interrupt)...)
 		defer stopSignals()
 		return a.cmdRecover(cmdCtx, argv[1:])
 	}
 	if len(argv) > 0 && argv[0] == "watchdog" {
-		cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		cmdCtx, stopSignals := signal.NotifyContext(ctx, termsig.Terminate(os.Interrupt)...)
 		defer stopSignals()
 		return a.cmdWatchdog(cmdCtx, argv[1:])
 	}
@@ -124,9 +124,9 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		var cmdCtx context.Context
 		var stopSignals context.CancelFunc
 		if extendedCommandExcludesInterrupt(argv) {
-			cmdCtx, stopSignals = signal.NotifyContext(ctx, syscall.SIGTERM)
+			cmdCtx, stopSignals = signal.NotifyContext(ctx, termsig.Terminate()...)
 		} else {
-			cmdCtx, stopSignals = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+			cmdCtx, stopSignals = signal.NotifyContext(ctx, termsig.Terminate(os.Interrupt)...)
 		}
 		defer stopSignals()
 		return a.runExtended(cmdCtx, argv)
@@ -189,7 +189,7 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		}
 		return a.cmdRemove(ctx, args)
 	}
-	cmdCtx, stopSignals := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	cmdCtx, stopSignals := signal.NotifyContext(ctx, termsig.Terminate(os.Interrupt)...)
 	defer stopSignals()
 	ctx = cmdCtx
 	var code int

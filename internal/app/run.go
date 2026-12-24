@@ -100,6 +100,8 @@ type runChildOutcome struct {
 	ManualTargetAlias    string    // display alias for target account when stopped by manual switch
 	ExitedAt             time.Time // timestamp when child process exited/completed drain
 	WaitErr              error
+	ScreenKnown          bool // true when AltScreen reflects what the child's terminal showed
+	AltScreen            bool // true when the child ended on the alternate screen
 }
 
 func isRealAgyBinary(execPath string) bool {
@@ -359,6 +361,7 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	}
 	cwd, _ := os.Getwd()
 	s := &runNowSession{
+		blockedJournal: &blockedJournalGate{},
 		opts:           opts,
 		settings:       settings,
 		command:        command,
@@ -383,7 +386,8 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	// terminal state + harvesting refreshed session tokens afterward.
 	runTerm := captureTerminalState(a.In, a.Out)
 	defer func() {
-		runTerm.Restore(true)
+		// Each child's screen modes were already reset when it ended.
+		runTerm.Restore(false)
 		a.resetTerminalLineReader()
 	}()
 	sigintGuard := make(chan os.Signal, 1)
@@ -567,7 +571,8 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 			cmd.Stderr = errOut
 		}
 		if err := cmd.Start(); err != nil {
-			return runChildOutcome{WaitErr: err}
+			// Nothing ran, so the terminal is still on the screen it started on.
+			return runChildOutcome{WaitErr: err, ScreenKnown: true}
 		}
 		handle.attachStarted(cmd)
 	}
@@ -620,6 +625,10 @@ func (a *Application) runManagedChildSession(ctx context.Context, l managedLaunc
 	outcome := trig.snapshot()
 	outcome.ExitedAt = exitedAt
 	bridge.close()
+	if onPTY && bridge != nil && bridge.screen != nil {
+		outcome.ScreenKnown = true
+		outcome.AltScreen, _, _, _, _, _ = bridge.screen.mouseSnapshot()
+	}
 	var modelFam string
 	if outcome.ActiveModelLabel == "" || outcome.ActiveModelFamily == "" {
 		var lbl string
@@ -830,8 +839,12 @@ func (a *Application) watchChildLogFileWithOpts(
 		guardCache = newReactiveGuardCache()
 	}
 	notifier := opts.liveNotifier()
+	trig.setOnBlockedCleared(notifier.clear)
 	stateWatch := a.newReactiveStateWatch()
 	var lastReevalAt time.Time
+	// cleanTurn is set while a turn runs without an error so far.
+	var cleanTurn bool
+	var cleanTurnSince time.Time
 
 	drainChild := func() {
 		handle.snapshotDescendants(cmd)
@@ -900,18 +913,22 @@ func (a *Application) watchChildLogFileWithOpts(
 			if trig.snapshot().Class != agyErrClassNone {
 				return
 			}
+			if clean := st.turnActive && !st.sawTurnError; clean != cleanTurn {
+				cleanTurn, cleanTurnSince = clean, time.Now()
+			}
 			// Re-evaluate a previously blocked reactive trigger periodically
 			// (every reactiveGuardReevalInterval) or immediately when disk
 			// state (accounts, quota cache, or runtime state) changes.
 			if assessRecover != nil && trig.isBlocked() {
 				if blocked, ok := trig.blockedSnapshot(); ok {
 					now := time.Now()
-					firstAt := blocked.firstAt
-					if firstAt.IsZero() {
-						firstAt = blocked.at
-					}
-					if !firstAt.IsZero() && now.Sub(firstAt) >= blockedTriggerTTL {
+					if blocked.expired(now) {
 						trig.clearBlocked()
+						continue
+					}
+					// The user moved on to a new turn during the wait. Let it
+					// finish: success clears the block, another error keeps it.
+					if !blocked.waitUntil.IsZero() && cleanTurn && cleanTurnSince.After(blocked.at) {
 						continue
 					}
 					filesChanged := stateWatch != nil && stateWatch.Changed()

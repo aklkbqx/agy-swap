@@ -9,15 +9,15 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/aklkbqx/agy-swap/v3/internal/app"
 	"github.com/aklkbqx/agy-swap/v3/internal/hud"
 	"github.com/aklkbqx/agy-swap/v3/internal/hudcli"
+	"github.com/aklkbqx/agy-swap/v3/internal/termsig"
 )
 
-var version = "3.2.0"
+var version = "3.2.1"
 var buildID = "dev"
 
 func main() {
@@ -32,7 +32,7 @@ func main() {
 	}
 	application.BuildID = buildID
 
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(context.Background(), termsig.Terminate()...)
 	code := application.Run(ctx, resolveAppArgs(os.Args))
 	cancel()
 	os.Exit(code)

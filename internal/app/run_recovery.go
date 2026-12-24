@@ -39,6 +39,7 @@ type runNowSession struct {
 	sessionStartedAt      string
 	lastManualSwitchEmail string
 	lastManualSwitchAt    time.Time
+	blockedJournal        *blockedJournalGate
 }
 
 // runRecovery is what the next launch needs after a recovery.
@@ -528,12 +529,7 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 				}
 			},
 		})
-		ensureCookedTerminal(a.In, a.Err)
-		resetChildTerminalModes(a.Err)
-		if a.Out != nil && a.Out != a.Err {
-			ensureCookedTerminal(nil, a.Out)
-			resetChildTerminalModes(a.Out)
-		}
+		a.restoreTerminalAfterChild(child)
 		if bootLease != nil {
 			bootLease.Release()
 		}
