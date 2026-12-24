@@ -486,3 +486,82 @@ func TestCrossFamilyActiveModelFamilyPropagationEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleChildLogLineKeepsWorkingOnRedrawAndResumesAfterMidTurnQuotaReload(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	launchTime := time.Now().Add(-10 * time.Second)
+	model := &sessionModel{}
+	retried := newRetriedErrorGate()
+	swarmPaused := newSwarmWorkerQuotaTracker()
+	guardCache := newReactiveGuardCache()
+
+	t.Run("RerenderAll during active turn never flips turnState to idle", func(t *testing.T) {
+		var states []string
+		st := &childLogWatchState{
+			onTurnStateChange: func(_, turnState, _, _ string) { states = append(states, turnState) },
+		}
+		trig := &childTrigger{}
+		lines := []string{
+			`I1223 22:47:09.000000 100 server.go:1887] Sending user message to conversation a4ec7dfb-b3f3-4303-968d-4725d69fead9 (items=1, media=0)`,
+			`I1223 22:47:12.000000 100 http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: resp1`,
+			`I1223 22:47:56.150211 14120 manager.go:1599] Full redraw completed (RerenderAll) for conversation a4ec7dfb-b3f3-4303-968d-4725d69fead9`,
+		}
+		for _, line := range lines {
+			a.handleChildLogLine(context.Background(), st, line, launchTime, "a@example.invalid", model, trig, retried, swarmPaused, guardCache, nil)
+		}
+		if !st.turnActive || st.turnState != "working" {
+			t.Fatalf("after RerenderAll turnActive=%v turnState=%q, want true / working (states=%v)", st.turnActive, st.turnState, states)
+		}
+		if trig.snapshot().CompletedTurns != 0 {
+			t.Fatalf("CompletedTurns=%d after RerenderAll, want 0", trig.snapshot().CompletedTurns)
+		}
+	})
+
+	t.Run("streamGenerateContent after mid-turn doRefreshQuota restores working state", func(t *testing.T) {
+		var states []string
+		st := &childLogWatchState{
+			onTurnStateChange: func(_, turnState, _, _ string) { states = append(states, turnState) },
+		}
+		trig := &childTrigger{}
+		trig.armResumeFallback(true)
+		lines := []string{
+			`I1223 22:35:00.000000 100 server.go:1887] Sending user message to conversation e6910628-e48c-47b0-8f80-52e6635204ff (items=1, media=0)`,
+			`I1223 22:35:02.213256 9654 http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: resp1`,
+			`I1223 22:35:02.214261 243 quota_manager.go:74] doRefreshQuota: starting reload (force=false)`,
+			`I1223 22:35:24.398273 9654 http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x2 ResponseID: resp2`,
+		}
+		for _, line := range lines {
+			a.handleChildLogLine(context.Background(), st, line, launchTime, "a@example.invalid", model, trig, retried, swarmPaused, guardCache, nil)
+		}
+		if trig.resumeFallbackArmed() {
+			t.Fatal("ResumeFallbackArmed must still disarm on healthy doRefreshQuota")
+		}
+		if !st.turnActive || !st.sawStreamGen || st.turnState != "working" {
+			t.Fatalf("after resumed streamGenerateContent turnActive=%v sawStreamGen=%v turnState=%q, want true / true / working (states=%v)", st.turnActive, st.sawStreamGen, st.turnState, states)
+		}
+		if len(states) == 0 || states[len(states)-1] != "working" {
+			t.Fatalf("expected final emitted state working, got states=%v", states)
+		}
+	})
+
+	t.Run("streamGenerateContent does not clobber waiting_user", func(t *testing.T) {
+		var states []string
+		st := &childLogWatchState{
+			onTurnStateChange: func(_, turnState, _, _ string) { states = append(states, turnState) },
+		}
+		trig := &childTrigger{}
+		lines := []string{
+			`I1223 22:35:00.000000 100 server.go:1887] Sending user message to conversation e6910628-e48c-47b0-8f80-52e6635204ff (items=1, media=0)`,
+			`I1223 22:35:01.000000 100 http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x1 ResponseID: resp1`,
+			`I1223 22:35:02.000000 100 prompt.go:42] surfacing ask_question for user input`,
+			`I1223 22:35:02.100000 243 quota_manager.go:74] doRefreshQuota: starting reload (force=false)`,
+			`I1223 22:35:03.000000 100 http_helpers.go:930] URL: https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse Trace: 0x2 ResponseID: resp2`,
+		}
+		for _, line := range lines {
+			a.handleChildLogLine(context.Background(), st, line, launchTime, "a@example.invalid", model, trig, retried, swarmPaused, guardCache, nil)
+		}
+		if st.turnState != "waiting_user" {
+			t.Fatalf("turnState=%q, want waiting_user (states=%v)", st.turnState, states)
+		}
+	})
+}

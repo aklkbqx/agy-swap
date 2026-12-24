@@ -508,8 +508,9 @@ func isAgyStreamGenerateLine(line string) bool {
 }
 
 func isAgyTurnCompletionSignalLine(line string) bool {
-	return strings.Contains(line, "doRefreshQuota: starting reload") ||
-		strings.Contains(line, "Full redraw completed (RerenderAll)")
+	// Only quota reloads approximate turn completion when "Stream completed" is
+	// omitted. UI redraws (RerenderAll) fire on resize/tab switch mid-turn.
+	return strings.Contains(line, "doRefreshQuota: starting reload")
 }
 
 func (st *childLogWatchState) recordHealthyTurn(trig *childTrigger) {
@@ -706,12 +707,15 @@ func (a *Application) handleChildLogLineWithNotifier(
 		st.ptyActivity.markTurnStarted()
 		if st.turnActive {
 			st.sawStreamGen = true
-		} else if !st.sawTurnError && trig.isBlocked() {
+		} else if !st.sawTurnError && !st.waitingUser && !st.shuttingDown {
 			// A multi-step agent turn can resume streamGenerateContent after a
-			// mid-turn doRefreshQuota cleared turnActive; allow subsequent healthy
-			// steps to clear a blocked trigger without double-counting turns.
+			// mid-turn doRefreshQuota cleared turnActive; restore working state
+			// without double-counting turns or clobbering waiting/error states.
 			st.turnActive = true
 			st.sawStreamGen = true
+			if st.turnState != "working" {
+				st.emitTurnState(st.primaryConvID, "working", "")
+			}
 		}
 	}
 	if streamConvID, isComplete, isExited := extractStreamLifecycleConvID(line); (isComplete || isExited) && !st.sawTurnError && !st.shuttingDown {
