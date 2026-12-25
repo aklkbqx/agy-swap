@@ -396,14 +396,22 @@ const liveVerifyStubs = `#!/bin/sh
 printf '%s %s\n' "$(basename "$0")" "$*" >> "$STUB_LOG"
 case "$(basename "$0"):$1" in
 git:-C)
-  if [ "$3:$4" = "worktree:add" ]; then mkdir -p "$6"; fi;;
+  case "$3:$4" in
+  worktree:add) mkdir -p "$6";;
+  rev-parse:*) [ "$LIVE_HISTORY" != unknown ] || exit 1;;
+  merge-base:*) case "$LIVE_HISTORY:$5" in before-tag:v*|off-main:"$LIVE_RELEASE") exit 1;; esac;;
+  esac;;
 bun:run) mkdir -p dist/client;;
-curl:*) printf '{"softwareVersion": "v%s"}' "$LIVE_VERSION";;
+curl:*)
+  case "$*" in
+  */version.json*) printf '{\n  "version": "%s",\n  "release": "%s"\n}\n' "$LIVE_VERSION" "$LIVE_RELEASE";;
+  *) printf '{"softwareVersion": "v%s"}' "$LIVE_VERSION";;
+  esac;;
 esac
 exit 0
 `
 
-func runSiteVerifyLive(t *testing.T, liveVersion string) (string, error) {
+func runSiteVerifyLive(t *testing.T, liveVersion, liveRelease, history string) (string, error) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX release scripts require the macOS release builder")
@@ -421,14 +429,14 @@ func runSiteVerifyLive(t *testing.T, liveVersion string) (string, error) {
 	log := filepath.Join(root, "calls.log")
 	cmd := exec.Command("sh", "./scripts/site-verify-live.sh", "2.0.0")
 	cmd.Dir = "../.."
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_LOG="+log, "LIVE_VERSION="+liveVersion, "AGY_SITE_WAIT=0", "AGY_SITE_URL=https://site.example.invalid")
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "STUB_LOG="+log, "LIVE_VERSION="+liveVersion, "LIVE_RELEASE="+liveRelease, "LIVE_HISTORY="+history, "AGY_SITE_WAIT=0", "AGY_SITE_URL=https://site.example.invalid")
 	out, err := cmd.CombinedOutput()
 	calls, _ := os.ReadFile(log)
 	return string(out) + "\n--- calls\n" + string(calls), err
 }
 
-func TestSiteVerifyLiveChecksTheTagBuildOncePublished(t *testing.T) {
-	out, err := runSiteVerifyLive(t, "2.0.0")
+func TestSiteVerifyLiveChecksTheTagBuildWithoutADeployedCommit(t *testing.T) {
+	out, err := runSiteVerifyLive(t, "2.0.0", "dev", "")
 	if err != nil {
 		t.Fatalf("verification failed: %v\n%s", err, out)
 	}
@@ -440,8 +448,35 @@ func TestSiteVerifyLiveChecksTheTagBuildOncePublished(t *testing.T) {
 	}
 }
 
+func TestSiteVerifyLiveChecksTheDeployedCommit(t *testing.T) {
+	out, err := runSiteVerifyLive(t, "2.0.0", "0a1b2c3d4e5f", "")
+	if err != nil {
+		t.Fatalf("verification failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "/src 0a1b2c3d4e5f\n") || strings.Contains(out, "/src v2.0.0\n") {
+		t.Fatalf("deployed commit was not checked out:\n%s", out)
+	}
+	if !strings.Contains(out, "go run ./cmd/releasetool verify-live 2.0.0 ") {
+		t.Fatalf("live comparison not run:\n%s", out)
+	}
+}
+
+func TestSiteVerifyLiveRejectsCommitsOutsideTheReleaseHistory(t *testing.T) {
+	for _, history := range []string{"unknown", "before-tag", "off-main"} {
+		t.Run(history, func(t *testing.T) {
+			out, err := runSiteVerifyLive(t, "2.0.0", "0a1b2c3d4e5f", history)
+			if err == nil {
+				t.Fatalf("commit accepted:\n%s", out)
+			}
+			if !strings.Contains(out, "production reports commit 0a1b2c3d4e5f") || strings.Contains(out, "worktree add") {
+				t.Fatalf("want a clear refusal before building:\n%s", out)
+			}
+		})
+	}
+}
+
 func TestSiteVerifyLiveStopsWhenProductionNeverUpdates(t *testing.T) {
-	out, err := runSiteVerifyLive(t, "1.9.0")
+	out, err := runSiteVerifyLive(t, "1.9.0", "0a1b2c3d4e5f", "")
 	if err == nil {
 		t.Fatalf("stale production accepted:\n%s", out)
 	}

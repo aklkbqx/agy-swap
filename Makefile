@@ -28,7 +28,7 @@ help:
 	@echo "  live            Run AGY Live locally (demo gateway + Vite, first free ports)"
 	@echo "  site-preview    Build and serve the production site image locally on :4796"
 	@echo "  site-release    Build, smoke-test, and (PUSH=1) publish the site image for VERSION"
-	@echo "  site-verify-live  Wait for production to serve VERSION, then compare it with the tag build"
+	@echo "  site-verify-live  Wait for production to serve VERSION, then compare it with a build of the deployed commit"
 	@echo "  media           Record the VHS showcase clips (switch, dashboard, cli) with the demo binary"
 
 ifeq ($(shell uname -s),Darwin)

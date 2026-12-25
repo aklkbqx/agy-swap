@@ -151,7 +151,7 @@ Push the commit and tag, then publish the matching GitHub release and assets bef
 
 ## 6. Live Site Verification
 
-After `make site-release VERSION=X.Y.Z PUSH=1`, run `make site-verify-live VERSION=X.Y.Z`. It builds Site tag `vX.Y.Z` in a temporary worktree, waits up to ten minutes (`AGY_SITE_WAIT`) for production to report that version, then runs `releasetool verify-live`: health and page status codes, `softwareVersion`, both installer redirects and the version of the installers they promote, the production demo endpoint returning 404, and byte equality of every built file. `sitemap.xml` carries its build date and is skipped; the Cloudflare Web Analytics beacon that the edge injects into HTML is removed before comparison, and any other difference fails. `AGY_SITE_URL` points it at another deployment.
+After `make site-release VERSION=X.Y.Z PUSH=1`, run `make site-verify-live VERSION=X.Y.Z`. It waits up to ten minutes (`AGY_SITE_WAIT`) for production to report that version, reads the deployed commit from `/version.json` and builds that commit in a temporary worktree. The commit must include tag `vX.Y.Z` and be on the website's `main` branch; otherwise the check fails. If production reports no commit, the tag itself is built. The script then runs `releasetool verify-live`: health and page status codes, `softwareVersion`, both installer redirects and the version of the installers they promote, the production demo endpoint returning 404, and byte equality of every built file. `sitemap.xml` carries its build date and is skipped; the Cloudflare Web Analytics beacon that the edge injects into HTML is removed before comparison, and any other difference fails. `AGY_SITE_URL` points it at another deployment.
 
 ## Native Windows installer regression
 
