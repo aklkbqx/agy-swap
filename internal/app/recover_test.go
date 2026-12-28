@@ -25,6 +25,7 @@ type statusCall struct {
 	Agent     string
 	SessionID string
 	Detail    string
+	Park      bool
 }
 
 type notifyCall struct {
@@ -75,11 +76,11 @@ func (f *fakeRecoverDriver) CaptureScreen(_ context.Context, paneID string, _ in
 	return f.captures[paneID], nil
 }
 
-func (f *fakeRecoverDriver) SetPaneStatus(_ context.Context, paneID, status, agent, sessionID, detail string) error {
+func (f *fakeRecoverDriver) SetPaneStatus(_ context.Context, paneID, status, agent, sessionID, detail string, park bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.statuses = append(f.statuses, statusCall{
-		PaneID: paneID, Status: status, Agent: agent, SessionID: sessionID, Detail: detail,
+		PaneID: paneID, Status: status, Agent: agent, SessionID: sessionID, Detail: detail, Park: park,
 	})
 	return nil
 }
@@ -527,15 +528,19 @@ func TestRecoverSlotWaveGateAutoParkPromoteAndPromptFallback(t *testing.T) {
 		t.Fatalf("waiting_user pane4 must NEVER receive /exit, got %d", pane4ExitCount)
 	}
 
-	// Parked panes must call syshold pane status done --session ...
+	// Parked panes must call syshold pane status --park done --session ...
 	doneCount := 0
 	for _, st := range drv.statuses {
-		if st.Status == "done" && st.Agent == "agy" && st.SessionID != "" {
+		if st.Status == "done" && st.Agent == "agy" && st.SessionID != "" && st.Park {
 			doneCount++
 		}
 	}
 	if doneCount != 3 {
-		t.Fatalf("expected 3 syshold done status calls for parked panes, got %d (%+v)", doneCount, drv.statuses)
+		t.Fatalf("expected 3 syshold --park done status calls for parked panes, got %d (%+v)", doneCount, drv.statuses)
+	}
+	args := paneStatusArgs("p1", "done", "agy", "conv-1", "parked", true)
+	if len(args) < 4 || args[2] != "--park" {
+		t.Fatalf("paneStatusArgs missing --park: %v", args)
 	}
 }
 

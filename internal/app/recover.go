@@ -1035,7 +1035,7 @@ func parkRecoveredSlot(ctx context.Context, deps recoverDeps, slot *activeRecove
 		cp = fresh
 	}
 	convID := firstString(cp.ConversationID, slot.Candidate.ConversationID)
-	_ = deps.driver.SetPaneStatus(ctx, slot.Candidate.PaneID, "done", "agy", convID, "parked after recovery")
+	_ = deps.driver.SetPaneStatus(ctx, slot.Candidate.PaneID, "done", "agy", convID, "parked after recovery", true)
 	cp.PaneID = slot.Candidate.PaneID
 	cp.ConversationID = convID
 	cp.TurnState = "idle"

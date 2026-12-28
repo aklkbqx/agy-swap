@@ -607,7 +607,7 @@ func parkWatchdogVictim(ctx context.Context, deps watchdogDeps, cp PaneCheckpoin
 	if fresh, ok := ReadPaneCheckpoint(deps.paths, cp.PaneID); ok {
 		cp = fresh
 	}
-	_ = deps.driver.SetPaneStatus(ctx, cp.PaneID, "done", "agy", cp.ConversationID, "parked by memory watchdog")
+	_ = deps.driver.SetPaneStatus(ctx, cp.PaneID, "done", "agy", cp.ConversationID, "parked by memory watchdog", true)
 	_ = deps.driver.Notify(
 		ctx,
 		"Parked Idle Session: "+firstString(cp.Project, cp.PaneID),

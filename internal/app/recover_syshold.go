@@ -50,7 +50,7 @@ type recoverPaneDriver interface {
 	ListPanes(ctx context.Context) ([]sysHoldPaneInfo, error)
 	SendText(ctx context.Context, paneID, text string, enter bool) error
 	CaptureScreen(ctx context.Context, paneID string, lines int) (string, error)
-	SetPaneStatus(ctx context.Context, paneID, status, agent, sessionID, detail string) error
+	SetPaneStatus(ctx context.Context, paneID, status, agent, sessionID, detail string, park bool) error
 	Notify(ctx context.Context, title, body, level, group string) error
 }
 
@@ -128,8 +128,11 @@ func (d *sysHoldCLIDriver) CaptureScreen(ctx context.Context, paneID string, lin
 	return string(out), nil
 }
 
-func (d *sysHoldCLIDriver) SetPaneStatus(ctx context.Context, paneID, status, agent, sessionID, detail string) error {
+func paneStatusArgs(paneID, status, agent, sessionID, detail string, park bool) []string {
 	args := []string{"pane", "status"}
+	if park {
+		args = append(args, "--park")
+	}
 	if strings.TrimSpace(agent) != "" {
 		args = append(args, "--agent", strings.TrimSpace(agent))
 	}
@@ -139,7 +142,11 @@ func (d *sysHoldCLIDriver) SetPaneStatus(ctx context.Context, paneID, status, ag
 	if strings.TrimSpace(detail) != "" {
 		args = append(args, "--detail", strings.TrimSpace(detail))
 	}
-	args = append(args, "--", paneID, status)
+	return append(args, "--", paneID, status)
+}
+
+func (d *sysHoldCLIDriver) SetPaneStatus(ctx context.Context, paneID, status, agent, sessionID, detail string, park bool) error {
+	args := paneStatusArgs(paneID, status, agent, sessionID, detail, park)
 	_, err := d.runCommand(ctx, 4*time.Second, args...)
 	return err
 }
