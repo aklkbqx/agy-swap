@@ -171,3 +171,29 @@ func TestUnifiedEmailOnlyRejectsConflicts(t *testing.T) {
 		t.Fatal("unsigned metadata must not establish identity")
 	}
 }
+
+// agy 1.5.32 writes the marker to ~/.gemini, not beside the token file.
+func TestUnifiedSessionMarkerOfNewerAgy(t *testing.T) {
+	c := NewCredentials(testPaths(t))
+	path := c.paths.OAuthToken + "-unified"
+	marker := c.unifiedMarkerPaths()[1]
+	fresh := decodeToken(tokenBlob(t, "new@example.com", true, "new", time.Time{}))
+	if err := atomicWriteJSON(path, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !c.writeOAuthFiles(tokenBlob(t, "old@example.com", true, "legacy", time.Time{}), "old@example.com") {
+		t.Fatal("switch")
+	}
+	if got := decodeToken(readOAuthTokenFromFile(path)); got["id_token_email"] != "old@example.com" {
+		t.Error("switch left the previous account in the unified file")
+	}
+	if !c.deleteOAuthFiles() {
+		t.Fatal("clear")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("credential survived logout")
+	}
+}

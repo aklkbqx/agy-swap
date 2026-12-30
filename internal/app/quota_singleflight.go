@@ -395,6 +395,9 @@ func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Accou
 	hadProj := getMap(account["cloud_project_cache"]) != nil
 	hadBackoff := getString(account, "backoff_until") != "" || !q.persistedBackoffUntil(email).IsZero()
 	snap, fetchErr := q.fetchCloudWithOptions(ctx, account, email, allowOnboard, forceModels)
+	if fetchErr == nil {
+		snap, fetchErr = q.withRealLimits(ctx, account, email, snap)
+	}
 	backoffUntil, hasBackoff := q.noteRead(email, fetchErr)
 	if fetchErr == nil && hadBackoff {
 		delete(account, "backoff_until")
