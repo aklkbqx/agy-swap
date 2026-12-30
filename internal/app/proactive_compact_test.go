@@ -24,7 +24,7 @@ const compactTestEmail = "a@example.invalid"
 // conversation lookups are fixed by the test; transcripts come from home.
 func newTestCompactor(home, convID string, pct float64, possible bool) *proactiveCompactor {
 	return &proactiveCompactor{
-		cfg:                AutoSwapConfig{Mode: "turn-boundary", PreCompactPct: 12, PreCompactMinContextTokens: 50000},
+		cfg:                AutoSwapConfig{Mode: "turn-boundary", SwitchOutPct: 5, PreCompactPct: 12, PreCompactMinContextTokens: 50000},
 		poll:               20 * time.Millisecond,
 		checkpointDeadline: 3 * time.Second,
 		timing:             injectTiming{Idle: 30 * time.Millisecond, Deadline: 2 * time.Second, Echo: time.Second, Poll: 5 * time.Millisecond},

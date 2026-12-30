@@ -568,7 +568,7 @@ func tuiLedgerResetText(view tuiAccountView, lang string, width int, now time.Ti
 	case view.verify != nil:
 		return "action"
 	case view.status == statusNoToken:
-		return "no tok"
+		return tuiT(lang, "sign_in_short")
 	}
 	if d := accountBackIn(view.pools); d > 0 {
 		return durationFor(d.Seconds(), width)
@@ -736,30 +736,52 @@ func (a *Application) tuiHorizonCompactRow(state *tuiState, email, lang string, 
 			rightTxt = "agy"
 		}
 		rightFg = p.Red
-	case view.status == statusNoToken || view.status == statusAttention:
-		rightTxt = "no tok"
+	case view.status == statusNoToken || accountTokenReauthRequired(state.accounts.ByEmail[email]):
+		rightTxt = firstFitting(rowW-12, tuiT(lang, "sign_in"), tuiT(lang, "sign_in_short"))
+		rightFg = p.Red
+	case view.status == statusAttention:
+		rightTxt = tuiT(lang, "status_attention")
 		rightFg = p.Red
 	case view.status == statusLimited:
-		if d, win := accountBackInWindow(view.pools); d > 0 {
-			rightTxt = formatDuration(d.Seconds())
-			if win == "5h" && rowW >= 42 {
-				rightTxt = "5h " + rightTxt
-			}
-		} else {
-			rightTxt = "0%"
+		rightTxt = "0%"
+		if d := accountBackIn(view.pools); d > 0 {
+			wait := strings.TrimSuffix(compactDuration(d.Seconds()), " 0m")
+			rightTxt = firstFitting(rowW-10, tuiT(lang, "back_in")+" "+wait, wait)
 		}
-		rightFg = muted
 	case len(view.pools) > 0:
-		pv := view.pools[0]
-		for _, cand := range view.pools {
-			if cand.limiting.fraction < pv.limiting.fraction {
-				pv = cand
+		var parts []string
+		for _, pv := range view.pools {
+			label := ""
+			switch pv.id {
+			case poolGemini:
+				label = "Gem"
+			case poolThirdParty:
+				label = "C/G"
+			default:
+				continue
 			}
+			if rowW >= 56 {
+				label = pv.label
+			}
+			if rowW < 28 {
+				label = map[string]string{poolGemini: "G", poolThirdParty: "C/G"}[pv.id]
+			}
+			frac := pv.limiting.fraction
+			if pv.cooldownActive {
+				frac = 0
+			}
+			parts = append(parts, label+" "+poolPercent(frac))
 		}
-		rightTxt = fmt.Sprintf("%3s", poolPercent(pv.limiting.fraction))
-		rightFg = tuiHorizonPoolTone(p, pv.state, pv.limiting.fraction)
+		if len(parts) > 0 {
+			rightTxt = strings.Join(parts, "  ")
+		} else {
+			pv := view.pools[0]
+			rightTxt = pv.label + " " + poolPercent(pv.limiting.fraction)
+		}
 		if view.active {
 			rightFg = p.Blue
+		} else {
+			rightFg = p.White
 		}
 	}
 	rightStr := rightFg + rightTxt + p.Reset

@@ -142,6 +142,11 @@ func collectSameAccountModelOptions(acc Account, cfg AutoSwapConfig, failingFami
 		return nil, false
 	}
 	catalog, _, ok := storedModelCatalog(acc)
+	if snap := getMap(acc["quota_snapshot"]); getMap(snap["tier"])["aicode"] == true {
+		catalog, ok = normalizeModelCatalog(snap["quota_models"])
+		observed, _ := parseUTC(getString(catalog, "observed_at"))
+		ok = ok && !observed.After(now) && now.Sub(observed) < modelCatalogTTL
+	}
 	if !ok {
 		return nil, true
 	}
@@ -235,8 +240,13 @@ func overlayAccountSnapshot(acc Account, liveSnap map[string]any) Account {
 	if liveSnap == nil {
 		return acc
 	}
+	// The account can change between polling the Hub and choosing a model.
+	checked, usable := checkedHubSnapshot(acc, liveSnap)
+	if !usable {
+		return acc
+	}
 	copied := copyAccount(acc)
-	snap := deepCopyMap(liveSnap)
+	snap := deepCopyMap(checked)
 	if _, hasModels := normalizeModelCatalog(snap["models"]); !hasModels {
 		snap = withStoredModelCatalog(snap, acc)
 	}
@@ -420,27 +430,28 @@ func (a *Application) prepareSameAccountCrossPoolSummaryWithProfile(
 		return sameAccountModelSummary{}, false
 	}
 
-	staleWindow := candidateStaleWindow(settings)
-	age, hasSnap := quotaAge(effectiveAcc, now)
-	if liveSnap == nil && (!hasSnap || age > staleWindow) && a.quota != nil {
+	refresh := func() {
 		a.applyQuotaSettings(settings)
 		a.refreshSameAccountModelCatalog(ctx, accounts, sessionEmail, true)
-		if refreshed, ok := accounts.Get(sessionEmail); ok && refreshed != nil {
-			effectiveAcc = refreshed
+		if refreshed, found := accounts.Get(sessionEmail); found && refreshed != nil {
+			if after := a.quota.clock(); after.After(now) {
+				now = after
+			}
+			effectiveAcc = overlayAccountSnapshot(refreshed, liveSnap)
 		}
 	}
-
+	age, hasSnap := quotaAge(effectiveAcc, now)
+	refreshed := liveSnap == nil && (!hasSnap || age > candidateStaleWindow(settings)) && a.quota != nil
+	if refreshed {
+		refresh()
+	}
 	opts, hasPool := collectSameAccountModelOptions(effectiveAcc, settings.AutoSwap, failingFamily, now)
 	if !hasPool {
 		return sameAccountModelSummary{}, false
 	}
-	if len(opts) == 0 && !modelCatalogFresh(effectiveAcc, now) && a.quota != nil {
-		a.applyQuotaSettings(settings)
-		a.refreshSameAccountModelCatalog(ctx, accounts, sessionEmail, true)
-		if refreshed, ok := accounts.Get(sessionEmail); ok && refreshed != nil {
-			effectiveAcc = overlayAccountSnapshot(refreshed, liveSnap)
-			opts, hasPool = collectSameAccountModelOptions(effectiveAcc, settings.AutoSwap, failingFamily, now)
-		}
+	if len(opts) == 0 && !refreshed && !modelCatalogFresh(effectiveAcc, now) && a.quota != nil {
+		refresh()
+		opts, hasPool = collectSameAccountModelOptions(effectiveAcc, settings.AutoSwap, failingFamily, now)
 	}
 	if !hasPool || len(opts) == 0 {
 		return sameAccountModelSummary{}, false

@@ -749,15 +749,25 @@ func TestSupersededManualSwitchDoesNotResurrectOnCycleBack(t *testing.T) {
 		t.Fatal("manual switch to A failed")
 	}
 
+	// Keep quota current as the simulated session advances by three hours.
+	refresh := func(email string) {
+		snap := deepCopyMap(getMap(accs.ByEmail[email]["quota_snapshot"]))
+		snap["observed_at"] = isoTime(curNow)
+		if err := a.store.SaveQuotaCache(map[string]QuotaCacheUpdate{email: {Snapshot: snap, HasSnapshot: true}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	curNow = t0.Add(10 * time.Minute)
 	need := autoSwapNeed{Family: "gemini", Class: string(agyErrClassQuota)}
-	outAB := a.commitAutoSwapTarget(context.Background(), settings.AutoSwap, settings, accs, a.loadAutoSwapState(), "a@example.invalid", "b@example.invalid", need, curNow, curNow, false)
+	refresh("b@example.invalid")
+	outAB := a.commitAutoSwapTarget(context.Background(), settings.AutoSwap, "", accs, a.loadAutoSwapState(), "a@example.invalid", "b@example.invalid", need, curNow, time.Now(), false)
 	if !outAB.Swapped || outAB.TargetEmail != "b@example.invalid" {
 		t.Fatalf("auto-swap A->B failed: %+v", outAB)
 	}
 
 	curNow = t0.Add(3 * time.Hour)
-	outBA := a.commitAutoSwapTarget(context.Background(), settings.AutoSwap, settings, accs, a.loadAutoSwapState(), "b@example.invalid", "a@example.invalid", need, curNow, curNow, false)
+	refresh("a@example.invalid")
+	outBA := a.commitAutoSwapTarget(context.Background(), settings.AutoSwap, "", accs, a.loadAutoSwapState(), "b@example.invalid", "a@example.invalid", need, curNow, time.Now(), false)
 	if !outBA.Swapped || outBA.TargetEmail != "a@example.invalid" {
 		t.Fatalf("auto-swap B->A failed: %+v", outBA)
 	}
@@ -922,7 +932,7 @@ func TestPoolWakeAndExplicitFallbackDualFamilyParity(t *testing.T) {
 		_ = a.credentials.ApplyWithoutReload(context.Background(), getString(active, "token_data"), "active@example.invalid")
 
 		need := autoSwapNeed{Family: "claude", ActiveModelFamily: "gemini", Model: "Orchestrator (Neon)", Class: string(agyErrClassQuota)}
-		out := a.attemptExplicitFallbackSwap(context.Background(), "active@example.invalid", "fallback@example.invalid", need, now)
+		out := a.attemptExplicitFallbackSwap(context.Background(), "active@example.invalid", "fallback@example.invalid", "", need, now)
 		if out.Swapped || out.Status != "no_candidate" {
 			t.Fatalf("attemptExplicitFallbackSwap must reject 0%% Gemini fallback when ActiveModelFamily is gemini, got %+v", out)
 		}

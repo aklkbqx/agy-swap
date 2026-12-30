@@ -821,6 +821,9 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 	if fallback && activeEmail != "" && excludeEmail != "" &&
 		!strings.EqualFold(activeEmail, excludeEmail) &&
 		strings.EqualFold(chosenEmail, activeEmail) {
+		if _, _, err := a.recheckAutoSwapTarget(ctx, triggerEmail, chosenEmail, profileName, need, now.Add(time.Since(wallStart)), true, adoptFloorSwitchIn); err != nil {
+			return autoSwapOutcome{Status: "no_candidate", Reason: err.Error()}
+		}
 		out := autoSwapOutcome{
 			Swapped:     true,
 			Adopted:     true,
@@ -832,7 +835,7 @@ func (a *Application) attemptGuardrailedAutoSwapWithOptions(ctx context.Context,
 		a.traceResolveOutcome(triggerEmail, chosenEmail, pool, out, time.Since(wallStart).Milliseconds(), need)
 		return out
 	}
-	out := a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, triggerEmail, chosenEmail, need, now, wallStart, fallback)
+	out := a.commitAutoSwapTarget(ctx, cfg, profileName, accounts, state, triggerEmail, chosenEmail, need, now, wallStart, fallback)
 	a.traceResolveOutcome(triggerEmail, out.TargetEmail, pool, out, time.Since(wallStart).Milliseconds(), need)
 	return out
 }
@@ -876,7 +879,7 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 			if bucket == nil {
 				continue
 			}
-			resetAt, err := parseUTC(getString(bucket, "reset_at"))
+			resetAt, err := parseUTC(confirmedQuotaReset(bucket))
 			if err != nil {
 				continue
 			}
@@ -904,7 +907,27 @@ func accountHadPoolResetSince(acc Account, family string, since, now time.Time) 
 	return false
 }
 
-func (a *Application) commitAutoSwapTarget(ctx context.Context, cfg AutoSwapConfig, settings AppSettings, accounts *Accounts, state AutoSwapState, fromEmail, chosenEmail string, need autoSwapNeed, now, wallStart time.Time, fallback bool) autoSwapOutcome {
+// Re-read both files after prompts, quota verification and pacing. Never refresh
+// again here: a changed or stale target must be ranked again by the next attempt.
+func (a *Application) recheckAutoSwapTarget(ctx context.Context, from, email, profile string, need autoSwapNeed, now time.Time, fallback bool, floor adoptFloorMode) (Account, AppSettings, error) {
+	settings, err := a.loadSettings()
+	if err != nil {
+		return nil, settings, err
+	}
+	accounts, err := a.store.Load(true)
+	if err != nil {
+		return nil, settings, err
+	}
+	acc := accounts.ByEmail[email]
+	state := a.loadAutoSwapState()
+	if state.CircuitOpen || !freshCandidateQuota(acc, now, candidateStaleWindow(settings)) ||
+		!a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, email, from, profile, need, fallback, floor, false, now) {
+		return nil, settings, errors.New("selected account is no longer eligible")
+	}
+	return acc, settings, nil
+}
+
+func (a *Application) commitAutoSwapTarget(ctx context.Context, cfg AutoSwapConfig, profileName string, accounts *Accounts, state AutoSwapState, fromEmail, chosenEmail string, need autoSwapNeed, now, wallStart time.Time, fallback bool) autoSwapOutcome {
 	toResetSince := func(prevAt time.Time) bool {
 		return accountHadPoolResetSince(accounts.ByEmail[chosenEmail], need.Family, prevAt, now)
 	}
@@ -912,13 +935,21 @@ func (a *Application) commitAutoSwapTarget(ctx context.Context, cfg AutoSwapConf
 		a.tripAutoSwapCircuit(&state, now, reason)
 		return autoSwapOutcome{Status: "circuit_open", Reason: reason}
 	}
-	token, tokenErr := a.accountToken(ctx, accounts.ByEmail[chosenEmail])
-	if tokenErr != nil {
-		return autoSwapOutcome{Status: "error", Reason: fmt.Sprintf("read credential for %s: %v", chosenEmail, tokenErr)}
-	}
 	autoSwapPaceSleep(ctx, autoSwapJitter(cfg))
 	if ctx.Err() != nil {
 		return autoSwapOutcome{Status: "cancelled", Reason: ctx.Err().Error()}
+	}
+	floor := adoptFloorSwitchIn
+	if need.allowsLowWaterFallback() && !fallback {
+		floor = adoptFloorLowWater
+	}
+	current, settings, err := a.recheckAutoSwapTarget(ctx, fromEmail, chosenEmail, profileName, need, now.Add(time.Since(wallStart)), fallback, floor)
+	if err != nil {
+		return autoSwapOutcome{Status: "no_candidate", Reason: err.Error()}
+	}
+	token, tokenErr := a.accountToken(ctx, current)
+	if tokenErr != nil {
+		return autoSwapOutcome{Status: "error", Reason: fmt.Sprintf("read credential for %s: %v", chosenEmail, tokenErr)}
 	}
 	reloadMode := settings.IDE.ReloadMode
 	if reloadMode == "app-restart" {

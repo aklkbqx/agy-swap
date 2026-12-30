@@ -22,6 +22,7 @@ const (
 	TUIAutoRefresh   = 60 * time.Second
 	CloudCodeAPI     = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
 	GCPCloudCodeAPI  = "https://cloudcode-pa.googleapis.com/v1internal:"
+	AICodeAPI        = "https://aicode.googleapis.com/v1alpha:"
 	OAuthTokenURL    = "https://oauth2.googleapis.com/token"
 	GithubRepo       = "aklkbqx/agy-swap"
 )

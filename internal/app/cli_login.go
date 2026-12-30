@@ -582,11 +582,12 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 	}
 
 	var (
-		savedAccount Account
-		oldRef       string
-		savedVault   bool
-		secretFields map[string]any
-		vaultWritten bool
+		savedAccount     Account
+		oldRef           string
+		savedVault       bool
+		secretFields     map[string]any
+		vaultWritten     bool
+		clearedProjCache bool
 	)
 	for attempt := 0; attempt < 2; attempt++ {
 		accounts, loadErr := a.store.Load(false)
@@ -599,6 +600,13 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 		} else {
 			account["name"] = name
 			account["token_data"] = token
+			if !probed {
+				delete(account, "cloud_project_cache")
+				clearedProjCache = true
+				if a.quota != nil {
+					a.quota.forgetProject(nil, email)
+				}
+			}
 		}
 		clearAccountReauthRequiredOnAccount(account)
 		delete(account, "backoff_until")
@@ -633,14 +641,21 @@ func (a *Application) saveTokenAccountDetail(ctx context.Context, token string) 
 	if savedVault {
 		a.deleteReplacedSecrets(ctx, []string{oldRef})
 	}
-	if hadBackoff && a.store != nil {
-		zero := time.Time{}
-		_ = a.store.SaveQuotaCache(map[string]QuotaCacheUpdate{email: {BackoffUntil: &zero}})
+	if (hadBackoff || clearedProjCache) && a.store != nil {
+		upd := QuotaCacheUpdate{ClearProjectCache: clearedProjCache}
+		if hadBackoff {
+			zero := time.Time{}
+			upd.BackoffUntil = &zero
+		}
+		_ = a.store.SaveQuotaCache(map[string]QuotaCacheUpdate{email: upd})
 	}
 	if a.quota != nil {
 		a.quota.noteRead(email, nil)
 	}
 	fmt.Fprintf(a.Out, "\n%s✓ Successfully saved account: %s <%s>%s [%s]\n", a.p.Green, name, email, a.p.Reset, tierBadge(savedAccount, a.p))
+	if resolveAccountTier(savedAccount).UnifiedFallback {
+		fmt.Fprintf(a.Out, "%sNote: %s%s\n", a.p.Yellow, unifiedTierUnverifiedNote, a.p.Reset)
+	}
 	if inelig, hasInelig := a.presentNewAccountEligibility(ctx, email, savedAccount); hasInelig {
 		if inelig.Suspended {
 			touchPoolWake(a.paths, "account_suspended")

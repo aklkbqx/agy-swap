@@ -236,13 +236,27 @@ func (s *Store) SaveQuotaCache(updates map[string]QuotaCacheUpdate) error {
 
 func mergeQuotaCacheEntry(existing QuotaCacheEntry, email string, upd QuotaCacheUpdate, now time.Time) QuotaCacheEntry {
 	entry := existing
+	// A delayed writer can report a recent observation for an older license.
+	// Reject its associated usage and model hints together, even on downgrade.
+	if upd.HasProjectCache && upd.CloudProjectCache != nil && !acceptProjectCache(existing.CloudProjectCache, upd.CloudProjectCache, upd.ClearProjectCache) {
+		upd = QuotaCacheUpdate{BackoffUntil: upd.BackoffUntil}
+	}
 	if upd.HasSnapshot && upd.Snapshot != nil {
-		entry.QuotaSnapshot = mergeQuotaSnapshot(entry.QuotaSnapshot, upd.Snapshot, email)
+		// A Hub read for the previous plan can finish during a license
+		// refresh. Its usage cannot describe the newly verified plan.
+		previous := entry.QuotaSnapshot
+		if upd.HasProjectCache && (upd.CloudProjectCache["aicode"] == true || upd.ClearProjectCache) &&
+			getString(getMap(upd.Snapshot["tier"]), "id") != getString(getMap(previous["tier"]), "id") &&
+			getMap(previous["tier"])["hub"] == true && getMap(upd.Snapshot["tier"])["hub"] != true {
+			previous = nil
+		}
+		entry.QuotaSnapshot = mergeQuotaSnapshot(previous, upd.Snapshot, email)
 	}
 	if upd.ClearProjectCache {
 		entry.CloudProjectCache = nil
-	} else if upd.HasProjectCache && upd.CloudProjectCache != nil {
-		entry.CloudProjectCache = mergeCloudProjectCache(entry.CloudProjectCache, upd.CloudProjectCache)
+	}
+	if upd.HasProjectCache && upd.CloudProjectCache != nil {
+		entry.CloudProjectCache = deepCopyMap(upd.CloudProjectCache)
 	}
 	if upd.GeminiAbsentInModels != nil {
 		trimmed := strings.TrimSpace(*upd.GeminiAbsentInModels)
@@ -280,18 +294,50 @@ func mergeQuotaSnapshot(existing, incoming map[string]any, email string) map[str
 	}
 	inObs, _ := parseUTC(getString(normIn, "observed_at"))
 	exObs, _ := parseUTC(getString(normEx, "observed_at"))
-	if !inObs.Before(exObs) {
+	inTier := getMap(normIn["tier"])
+	if inTier["hub"] == true || getString(inTier, "source") == "hub" {
+		checked, ok := checkedHubSnapshot(Account{"quota_snapshot": normEx}, normIn)
+		if !ok {
+			return normEx
+		}
+		normIn = checked
+	}
+	future := time.Now().Add(quotaFutureTolerance)
+	if !inObs.Before(exObs) || (exObs.After(future) && !inObs.After(future)) {
 		out := deepCopyMap(normIn)
-		if cat, ok := pickNewerModelCatalog(normEx["models"], out["models"]); ok {
-			out["models"] = cat
+		if shouldPreserveModelCatalog(getMap(normEx["tier"]), getMap(normIn["tier"]), out["models"]) {
+			if cat, ok := pickNewerModelCatalog(normEx["models"], out["models"]); ok {
+				out["models"] = cat
+			}
 		}
 		return out
 	}
 	out := deepCopyMap(normEx)
-	if cat, ok := pickNewerModelCatalog(out["models"], normIn["models"]); ok {
-		out["models"] = cat
+	if shouldPreserveModelCatalog(getMap(normIn["tier"]), getMap(normEx["tier"]), out["models"]) {
+		if cat, ok := pickNewerModelCatalog(out["models"], normIn["models"]); ok {
+			out["models"] = cat
+		}
 	}
 	return out
+}
+
+// shouldPreserveModelCatalog prevents a stale model catalog (for example from
+// an older tier or CCPA's experimentIds=[91] fallback on unified accounts) from
+// sticking to a snapshot whose tier changed or whose AICode/unified refresh
+// intentionally omitted models.
+func shouldPreserveModelCatalog(oldTier, newTier map[string]any, newModels any) bool {
+	if newModels != nil {
+		return true
+	}
+	if getString(oldTier, "id") != getString(newTier, "id") {
+		return false
+	}
+	if unified, _ := newTier["unified"].(bool); unified {
+		if aicode, _ := newTier["aicode"].(bool); aicode || oneOf(getString(newTier, "source"), "paid", "fallback") {
+			return false
+		}
+	}
+	return true
 }
 
 func pickNewerModelCatalog(existingRaw, incomingRaw any) (map[string]any, bool) {
@@ -313,16 +359,25 @@ func pickNewerModelCatalog(existingRaw, incomingRaw any) (map[string]any, bool) 
 	return deepCopyMap(inCat), true
 }
 
-func mergeCloudProjectCache(existing, incoming map[string]any) map[string]any {
-	if incoming == nil {
-		return existing
-	}
+func acceptProjectCache(existing, incoming map[string]any, explicitDowngrade bool) bool {
 	if existing == nil {
-		return deepCopyMap(incoming)
+		return true
+	}
+	if existing["aicode"] == true && !explicitDowngrade {
+		// v3.2.1 saved unified project-less tiers without the aicode field.
+		// A new client explicitly clears the old license when access is lost.
+		_, hasMarker := incoming["aicode"]
+		if (!hasMarker && incoming["unified"] == true && getString(incoming, "project_id") == "") || (incoming["aicode"] != true && getString(incoming, "tier_source") == "fallback") {
+			return false
+		}
 	}
 	inAt, inErr := parseUTC(getString(incoming, "cached_at"))
 	exAt, exErr := parseUTC(getString(existing, "cached_at"))
-	if exErr != nil || (inErr == nil && !inAt.Before(exAt)) {
+	return exErr != nil || (inErr == nil && !inAt.Before(exAt))
+}
+
+func mergeCloudProjectCache(existing, incoming map[string]any) map[string]any {
+	if incoming != nil && acceptProjectCache(existing, incoming, false) {
 		return deepCopyMap(incoming)
 	}
 	return existing
@@ -466,7 +521,11 @@ func (s *Store) syncQuotaCacheFromSave(accounts *Accounts) error {
 		_, hasUpd := updatesByNorm[email]
 		existing := cache.Accounts[email]
 		if h, hadH := accounts.hydratedHot[email]; hadH && acc != nil {
-			if getMap(acc["cloud_project_cache"]) == nil && h.hasProjectCache &&
+			pc := getMap(acc["cloud_project_cache"])
+			// A successful re-login can replace an AICode license with a verified
+			// fallback. Only clear the version this account actually loaded.
+			downgrade := existing.CloudProjectCache["aicode"] == true && pc["aicode"] == false && upd.HasSnapshot && getMap(upd.Snapshot["tier"])["aicode"] != true
+			if (pc == nil || downgrade) && h.hasProjectCache &&
 				existing.CloudProjectCache != nil && getString(existing.CloudProjectCache, "cached_at") == h.projectCacheAt {
 				upd.ClearProjectCache = true
 				hasUpd = true

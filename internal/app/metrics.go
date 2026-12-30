@@ -170,7 +170,9 @@ func (a *Application) metricsSnapshot(ctx context.Context, refresh bool) (map[st
 				if previous, ok := item[key].(float64); !ok || fraction < previous {
 					item[key] = fraction
 				}
-				item["reset_"+getString(bucket, "id")] = getString(bucket, "reset_at")
+				if reset := confirmedQuotaReset(bucket); reset != "" {
+					item["reset_"+getString(bucket, "id")] = reset
+				}
 			}
 		}
 		if failure := failures[email]; failure != "" {

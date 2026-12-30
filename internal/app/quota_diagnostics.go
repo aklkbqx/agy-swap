@@ -81,6 +81,46 @@ func (q *QuotaService) describeModelList(models map[string]any, err error) {
 	}
 }
 
+func oauthClientKind(clientID string) string {
+	switch clientID {
+	case "":
+		return "none"
+	case wifOAuthClientID:
+		return "wif"
+	case gcpOAuthClientID:
+		return "gcp"
+	case defaultOAuthClientID:
+		return "default"
+	default:
+		return "other"
+	}
+}
+
+func safeAuthMethodLabel(authMethod string) string {
+	switch strings.ToLower(strings.TrimSpace(authMethod)) {
+	case "":
+		return "none"
+	case "consumer":
+		return "consumer"
+	case "gcp":
+		return "gcp"
+	case "wif":
+		return "wif"
+	case "oauth":
+		return "oauth"
+	default:
+		return "other"
+	}
+}
+
+func (q *QuotaService) describeRequestContext(authMethod string, unified bool, clientKind string) {
+	host := "(unparsed)"
+	if u, err := url.Parse(q.http.cloudEndpointFor(authMethod)); err == nil && u.Hostname() != "" {
+		host = cleanText(u.Hostname())
+	}
+	fmt.Fprintf(q.diagnostics, "quota: request authMethod=%s unified=%v oauthClient=%s endpointHost=%s\n", safeAuthMethodLabel(authMethod), unified, cleanText(clientKind), host)
+}
+
 // describeLoadCodeAssist writes the shape of Google's answer, its reason codes
 // and the hosts of any links: never a token, email, project or full link.
 func (q *QuotaService) describeLoadCodeAssist(info map[string]any, err error) {
@@ -104,7 +144,13 @@ func (q *QuotaService) describeLoadCodeAssist(info map[string]any, err error) {
 	lines := []string{"loadCodeAssist fields: " + shapeOf(info, 2)}
 	for _, raw := range getSlice(info["ineligibleTiers"]) {
 		tier := getMap(raw)
-		lines = append(lines, "ineligible tier reason: "+cleanText(getString(tier, "reasonCode")))
+		tierID := cleanText(getString(tier, "tierId"))
+		reason := cleanText(getString(tier, "reasonCode"))
+		if tierID != "" {
+			lines = append(lines, "ineligible tier id="+tierID+" reason: "+reason)
+		} else {
+			lines = append(lines, "ineligible tier reason: "+reason)
+		}
 		lines = append(lines, linkHosts(tier)...)
 	}
 	fmt.Fprint(q.diagnostics, "quota: "+strings.Join(lines, "\n  ")+"\n")

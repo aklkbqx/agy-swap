@@ -227,3 +227,47 @@ func TestQuotaDiagnosticsDescribeAnIneligibleAccountWithoutSecrets(t *testing.T)
 		}
 	}
 }
+
+func TestQuotaDiagnosticsDescribeRequestContextWithoutSecrets(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/loadCodeAssist":
+			fmt.Fprint(w, `{"allowedTiers":[{"id":"standard-tier","name":"Antigravity","isDefault":true}],"ineligibleTiers":[{"tierId":"free-tier","reasonCode":"UNSUPPORTED_LOCATION","reasonMessage":"not for secret-user@example.com"}]}`)
+		case "/retrieveUserQuotaSummary":
+			fmt.Fprint(w, `{"groups":[{"displayName":"All","buckets":[{"bucketId":"gemini-4-carbon-medium","displayName":"Gemini 4 Carbon (Medium)","remainingFraction":1}]}]}`)
+		case "/fetchAvailableModels":
+			fmt.Fprint(w, `{"models":{}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	var diagnostics bytes.Buffer
+	httpService := NewHTTPService(io.Discard)
+	httpService.cloudAPI = server.URL + "/"
+	quota := NewQuotaService(httpService, nil)
+	quota.SetDiagnostics(&diagnostics)
+	account := Account{
+		"email":      "secret-user@example.com",
+		"token_data": `{"unified":true,"auth_method":"gcp","id_token_email":"secret-user@example.com","token":{"access_token":"super-secret-token","refresh_token":"super-secret-refresh","expiry":"2099-01-01T00:00:00Z"}}`,
+	}
+	if _, err := quota.Fetch(context.Background(), account); err != nil {
+		t.Fatal(err)
+	}
+	got := diagnostics.String()
+	for _, want := range []string{
+		"quota: request authMethod=gcp unified=true oauthClient=gcp endpointHost=127.0.0.1",
+		"quota: summary request projectSent=false",
+		"ineligible tier id=free-tier reason: UNSUPPORTED_LOCATION",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("diagnostics miss %q:\n%s", want, got)
+		}
+	}
+	for _, secret := range []string{"secret-user@example.com", "super-secret-token", "super-secret-refresh", gcpOAuthClientID, defaultOAuthClientID} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("diagnostics leak %q:\n%s", secret, got)
+		}
+	}
+}

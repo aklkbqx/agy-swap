@@ -239,7 +239,16 @@ func normalizeSnapshotTier(tier map[string]any) (map[string]any, bool) {
 	if trial, hasTrial := tier["trial"].(bool); hasTrial && trial {
 		out["trial"] = true
 	}
-	if source := cleanText(getString(tier, "source")); oneOf(source, "paid", "current", "hub") {
+	if unified, hasUnified := tier["unified"].(bool); hasUnified && unified {
+		out["unified"] = true
+	}
+	if aicode, hasAICode := tier["aicode"].(bool); hasAICode && aicode {
+		out["aicode"] = true
+	}
+	if tier["hub"] == true {
+		out["hub"] = true
+	}
+	if source := cleanText(getString(tier, "source")); oneOf(source, "paid", "current", "hub", "fallback") {
 		out["source"] = source
 	}
 	return out, true
@@ -278,7 +287,7 @@ func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 			fraction, validFraction := getFloat(bucket["remaining_fraction"])
 			resetRaw := getString(bucket, "reset_at")
 			reset := time.Time{}
-			if window != "plan" || resetRaw != "" {
+			if resetRaw != "" || (window != "plan" && tier["aicode"] != true) {
 				var resetErr error
 				reset, resetErr = parseUTC(resetRaw)
 				if resetErr != nil {
@@ -294,11 +303,20 @@ func normalizeQuotaSnapshot(raw any, email string) (map[string]any, error) {
 			if !reset.IsZero() {
 				resetText = isoTime(reset)
 			}
-			buckets = append(buckets, map[string]any{"id": id, "name": bucketName, "window": window, "remaining_fraction": fraction, "reset_at": resetText})
+			normBucket := map[string]any{"id": id, "name": bucketName, "window": window, "remaining_fraction": fraction, "reset_at": resetText}
+			if est, hasEst := bucket["reset_estimated"].(bool); hasEst && est {
+				normBucket["reset_estimated"] = true
+			}
+			buckets = append(buckets, normBucket)
 		}
 		groups = append(groups, map[string]any{"id": groupID, "name": name, "buckets": buckets})
 	}
 	out := map[string]any{"observed_at": isoTime(observed), "tier": tier, "groups": groups}
+	if tier["aicode"] == true {
+		if candidates, ok := normalizeModelCatalog(snapshot["quota_models"]); ok {
+			out["quota_models"] = candidates
+		}
+	}
 	if catalog, ok := normalizeModelCatalog(snapshot["models"]); ok {
 		out["models"] = catalog
 	}
@@ -349,41 +367,6 @@ const (
 	auto429SnapshotSupersedeMinPct = 25.0
 )
 
-func isLimitSupersededBySnapshot(account Account, limit map[string]any, pctFn func(Account, string) (float64, bool)) bool {
-	if account == nil || limit == nil || pctFn == nil {
-		return false
-	}
-	src := getString(limit, "source")
-	if src != "log" && src != cooldown429Source {
-		return false
-	}
-	snapshot := getMap(account["quota_snapshot"])
-	if snapshot == nil {
-		return false
-	}
-	snapObs, err1 := parseUTC(getString(snapshot, "observed_at"))
-	limitObs, err2 := parseUTC(getString(limit, "observed_at"))
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	minPct := 5.0
-	if src == cooldown429Source {
-		if snapObs.Sub(limitObs) < auto429SnapshotSupersedeMinAge {
-			return false
-		}
-		minPct = auto429SnapshotSupersedeMinPct
-	} else if !snapObs.After(limitObs) {
-		return false
-	}
-	limitFamily := getString(limit, "family")
-	wait, matched := quotaWait(account, snapObs, limitFamily)
-	if !matched || wait > 0 {
-		return false
-	}
-	pct, known := pctFn(account, limitFamily)
-	return known && pct >= minPct
-}
-
 // canProbeStaleAuto429Cooldown reports whether account has an active auto_429
 // limit whose observed_at is at least auto429SnapshotSupersedeMinAge in the
 // past while the stored quota_snapshot predates limitObs +
@@ -417,7 +400,7 @@ func canProbeStaleAuto429Cooldown(account Account, family string, now time.Time)
 		}
 		if getString(limit, "source") != cooldown429Source {
 			// A non-auto_429 cooldown (manual or active log) would still block.
-			if !isStaleLogLimitSupersededBySnapshot(account, limit) {
+			if !isStaleLogLimitSupersededBySnapshotAt(account, limit, now) {
 				return false
 			}
 			continue
@@ -435,17 +418,53 @@ func canProbeStaleAuto429Cooldown(account Account, family string, now time.Time)
 	return hasProbableAuto429
 }
 
-// isStaleLogLimitSupersededBySnapshot reports whether a log-derived or
+// isStaleLogLimitSupersededBySnapshotAt reports whether a log-derived or
 // auto_429 cooldown is older than a healthy live quota_snapshot for the same
-// model family. Fresh auto_429 cooldowns (<15m) remain enforced against lagging
-// remote snapshots.
-func isStaleLogLimitSupersededBySnapshot(account Account, limit map[string]any) bool {
-	return isLimitSupersededBySnapshot(account, limit, accountFamilyRemainingPct)
+// model family at now. Log superseding reads raw snapshot capacity so a newer
+// manual cooldown on the same family never blocks pruning an obsolete log limit.
+// Fresh auto_429 cooldowns (<15m) remain enforced against lagging remote snapshots.
+func isStaleLogLimitSupersededBySnapshotAt(account Account, limit map[string]any, now time.Time) bool {
+	if account == nil || limit == nil {
+		return false
+	}
+	src := getString(limit, "source")
+	if src != "log" && src != cooldown429Source {
+		return false
+	}
+	snapshot := getMap(account["quota_snapshot"])
+	if snapshot == nil {
+		return false
+	}
+	snapObs, err1 := parseUTC(getString(snapshot, "observed_at"))
+	limitObs, err2 := parseUTC(getString(limit, "observed_at"))
+	if err1 != nil || err2 != nil || unverifiedPlanQuota(account) || (!now.IsZero() && snapObs.After(now.Add(quotaFutureTolerance))) {
+		return false
+	}
+	minPct := 5.0
+	if src == cooldown429Source {
+		if snapObs.Sub(limitObs) < auto429SnapshotSupersedeMinAge {
+			return false
+		}
+		minPct = auto429SnapshotSupersedeMinPct
+	} else if !snapObs.After(limitObs) {
+		return false
+	}
+	limitFamily := getString(limit, "family")
+	wait, matched := quotaWait(account, snapObs, limitFamily)
+	if !matched || wait > 0 {
+		return false
+	}
+	pct, known := rawAccountFamilyRemainingPct(account, limitFamily)
+	return known && pct >= minPct
 }
 
-// reconcileSnapshotLogLimits removes stale source="log" limits once a newer
-// live quota_snapshot confirms the family has healthy remaining quota.
-func reconcileSnapshotLogLimits(account Account) bool {
+func isStaleLogLimitSupersededBySnapshot(account Account, limit map[string]any) bool {
+	return isStaleLogLimitSupersededBySnapshotAt(account, limit, autoSwapNow())
+}
+
+// reconcileSnapshotLogLimitsAt removes stale source="log" limits (and aged
+// auto_429 limits meeting supersede rules) at now.
+func reconcileSnapshotLogLimitsAt(account Account, now time.Time) bool {
 	if account == nil {
 		return false
 	}
@@ -455,7 +474,7 @@ func reconcileSnapshotLogLimits(account Account) bool {
 	}
 	changed := false
 	for key, raw := range limits {
-		if isStaleLogLimitSupersededBySnapshot(account, getMap(raw)) {
+		if isStaleLogLimitSupersededBySnapshotAt(account, getMap(raw), now) {
 			delete(limits, key)
 			changed = true
 		}
@@ -466,6 +485,12 @@ func reconcileSnapshotLogLimits(account Account) bool {
 		account["quota_limits"] = limits
 	}
 	return changed
+}
+
+// reconcileSnapshotLogLimits removes stale source="log" limits once a newer
+// live quota_snapshot confirms the family has healthy remaining quota.
+func reconcileSnapshotLogLimits(account Account) bool {
+	return reconcileSnapshotLogLimitsAt(account, autoSwapNow())
 }
 
 func limitMapsEqual(a, b map[string]any) bool {

@@ -180,7 +180,7 @@ func nextQuotaReset(account Account, observed time.Time) (time.Time, bool) {
 	var earliest time.Time
 	for _, rawGroup := range quotaGroups(account) {
 		for _, rawBucket := range getSlice(getMap(rawGroup)["buckets"]) {
-			reset, err := parseUTC(getString(getMap(rawBucket), "reset_at"))
+			reset, err := parseUTC(confirmedQuotaReset(getMap(rawBucket)))
 			if err != nil || !reset.After(observed) {
 				continue
 			}

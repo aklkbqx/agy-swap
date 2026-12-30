@@ -479,7 +479,11 @@ type recommendation struct {
 }
 
 func accountRemaining(account Account, family string) (float64, bool, string) {
-	groups := quotaGroupHealths(account)
+	return accountRemainingAt(account, family, time.Time{})
+}
+
+func accountRemainingAt(account Account, family string, now time.Time) (float64, bool, string) {
+	groups := quotaGroupHealthsAt(account, now)
 	var limiting *quotaGroupHealth
 	for i := range groups {
 		group := &groups[i]
@@ -511,22 +515,27 @@ func candidateStaleWindow(settings AppSettings) time.Duration {
 	return 10 * time.Minute
 }
 
+// A named profile is an allowlist, even when its reserve list is empty.
+func inRecommendationScope(settings AppSettings, profileName, tag, email string) bool {
+	if tag != "" && !containsStringValue(settings.Tags[email], tag) {
+		return false
+	}
+	if profileName == "" {
+		return true
+	}
+	profile, ok := settings.Profiles[profileName]
+	return ok && (strings.EqualFold(email, profile.Account) || containsStringValue(profile.ReserveAccounts, email))
+}
+
 // scopedEligibleEmails returns only accounts matching profile/tag that are not
 // already known to be suspended or awaiting Google verification.
 func scopedEligibleEmails(accounts *Accounts, settings AppSettings, profileName, tag string) []string {
 	if accounts == nil {
 		return nil
 	}
-	profile, hasProfile := settings.Profiles[profileName]
 	var out []string
 	for _, email := range accounts.Order {
-		if tag != "" && !containsStringValue(settings.Tags[email], tag) {
-			continue
-		}
-		if hasProfile && len(profile.ReserveAccounts) > 0 && email != profile.Account && !containsStringValue(profile.ReserveAccounts, email) {
-			continue
-		}
-		if hasProfile && len(profile.ReserveAccounts) == 0 && email != profile.Account {
+		if !inRecommendationScope(settings, profileName, tag, email) {
 			continue
 		}
 		account := accounts.ByEmail[email]
@@ -564,10 +573,7 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 		}
 	}
 	for index, email := range accounts.Order {
-		if tag != "" && !containsStringValue(settings.Tags[email], tag) {
-			continue
-		}
-		if hasProfile && len(profile.ReserveAccounts) > 0 && email != profile.Account && !containsStringValue(profile.ReserveAccounts, email) {
+		if !inRecommendationScope(settings, profileName, tag, email) {
 			continue
 		}
 		account := accounts.ByEmail[email]
@@ -577,9 +583,9 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 		tierInfo := resolveAccountTier(account)
 		restricted := catalogLooksRestricted(account) || accountExcludesThirdParty(account)
 		usablePct, usableKnown := bestUsableSharedPoolRemainingPctAt(account, now)
-		remaining, known, group := accountRemaining(account, family)
+		remaining, known, group := accountRemainingAt(account, family, now)
 		wait, waitKnown := accountCooldown(account, now, family)
-		age, ageKnown := quotaAge(account, now)
+		age, ageKnown := candidateQuotaAge(account, now)
 		elig, ineligible := accountEligibility(account)
 		isSuspended := ineligible && elig.Suspended
 		isProtected := accountIsProtected(account)
@@ -598,7 +604,10 @@ func rankAccounts(accounts *Accounts, settings AppSettings, active, profileName,
 			u := usablePct
 			item.UsableRemaining = &u
 		}
-		item.Ready = !ineligible && known && ageKnown && age <= staleWindow && (!waitKnown || wait <= 0) && remaining > 0 && remaining >= float64(settings.Policy.MinRemainingPct)
+		if accountTokenReauthRequired(account) {
+			item.Reasons = append(item.Reasons, "sign in required")
+		}
+		item.Ready = !ineligible && !accountTokenReauthRequired(account) && (!isProtected || strings.EqualFold(email, active)) && known && ageKnown && age <= staleWindow && (!waitKnown || wait <= 0) && remaining > 0 && remaining >= float64(settings.Policy.MinRemainingPct)
 		if isSuspended {
 			item.Reasons = append(item.Reasons, "account suspended (TOS)")
 		} else if ineligible {
@@ -701,7 +710,7 @@ func (a *Application) verifyTopCandidatesLazy(
 	accounts *Accounts,
 	settings AppSettings,
 	active, profileName, family, tag string,
-	excludeProtected, preferNonActive, forceTop, clearOnFailure bool,
+	preferNonActive, forceTop, clearOnFailure bool,
 ) map[string]string {
 	failures := make(map[string]string)
 	if a == nil || a.quota == nil || accounts == nil || accounts.Len() == 0 {
@@ -709,7 +718,7 @@ func (a *Application) verifyTopCandidatesLazy(
 	}
 	a.applyQuotaSettings(settings)
 	ranked := rankAccounts(accounts, settings, active, profileName, family, tag)
-	ordered := orderLazyCandidateEmails(accounts, ranked, active, excludeProtected, preferNonActive)
+	ordered := orderLazyCandidateEmails(accounts, ranked, active, preferNonActive)
 	if len(ordered) == 0 {
 		return failures
 	}
@@ -726,7 +735,7 @@ func (a *Application) verifyTopCandidatesLazy(
 		if acc == nil {
 			continue
 		}
-		age, hasSnap := quotaAge(acc, now)
+		age, hasSnap := candidateQuotaAge(acc, now)
 		needRefresh := !hasSnap || age > staleWindow || (forceTop && !forced)
 		if needRefresh {
 			forced = true
@@ -763,7 +772,7 @@ func effectiveRecommendationFamily(settings AppSettings, profileName, family str
 	return family
 }
 
-func orderLazyCandidateEmails(accounts *Accounts, ranked []recommendation, active string, excludeProtected, preferNonActive bool) []string {
+func orderLazyCandidateEmails(accounts *Accounts, ranked []recommendation, active string, preferNonActive bool) []string {
 	var primary, deferred []string
 	for _, item := range ranked {
 		acc := accounts.ByEmail[item.Email]
@@ -774,7 +783,7 @@ func orderLazyCandidateEmails(accounts *Accounts, ranked []recommendation, activ
 			continue
 		}
 		isActive := strings.EqualFold(item.Email, active)
-		if excludeProtected && accountIsProtected(acc) && !isActive {
+		if accountTokenReauthRequired(acc) || (accountIsProtected(acc) && !isActive) {
 			continue
 		}
 		if preferNonActive && isActive {
@@ -787,15 +796,15 @@ func orderLazyCandidateEmails(accounts *Accounts, ranked []recommendation, activ
 }
 
 func candidateAccountReady(account Account, settings AppSettings, family string, staleWindow time.Duration, now time.Time) bool {
-	if account == nil {
+	if account == nil || accountTokenReauthRequired(account) || accountIsProtected(account) || (settings.AutoSwap.ExcludeFreeTier && accountIsFreeTier(account)) {
 		return false
 	}
 	if _, ineligible := accountEligibility(account); ineligible {
 		return false
 	}
-	remaining, known, _ := accountRemaining(account, family)
+	remaining, known, _ := accountRemainingAt(account, family, now)
 	wait, waitKnown := accountCooldown(account, now, family)
-	age, ageKnown := quotaAge(account, now)
+	age, ageKnown := candidateQuotaAge(account, now)
 	return known && ageKnown && age <= staleWindow && (!waitKnown || wait <= 0) && remaining > 0 && remaining >= float64(settings.Policy.MinRemainingPct)
 }
 
@@ -826,7 +835,7 @@ func (a *Application) cmdRecommend(ctx context.Context, opts extendedOptions, po
 		if a.credentials != nil {
 			active = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 		}
-		failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, profile, opts.Family, opts.Tag, false, false, opts.Refresh, true)
+		failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, profile, opts.Family, opts.Tag, false, opts.Refresh, true)
 		if failure := failures["store"]; failure != "" {
 			return a.extendedError("recommend", opts, errors.New(failure))
 		}
@@ -842,7 +851,10 @@ func (a *Application) cmdRecommend(ctx context.Context, opts extendedOptions, po
 		if !recommendations[0].Ready {
 			return a.extendedError("recommend", opts, errors.New("no eligible account with fresh quota above the policy reserve"))
 		}
-		chosen := accounts.ByEmail[recommendations[0].Email]
+		chosen, err := a.recheckRecommendation(ctx, recommendations[0].Email, profile, opts.Family, opts.Tag, true)
+		if err != nil {
+			return a.extendedError("recommend", opts, err)
+		}
 		token, tokenErr := a.accountToken(ctx, chosen)
 		if tokenErr != nil || !a.applyAccount(ctx, token, recommendations[0].Email) {
 			if tokenErr == nil {
@@ -862,4 +874,26 @@ func (a *Application) cmdRecommend(ctx context.Context, opts extendedOptions, po
 		fmt.Fprintf(a.Out, "%s %s  %-30s  %3.0f%%  %s\n", marker, item.Email, item.Name, item.Remaining, strings.Join(item.Reasons, "; "))
 	}
 	return 0
+}
+
+// Prompts and network refreshes may outlive the settings and account snapshot
+// used for ranking. Check the chosen identity against current state before use.
+func (a *Application) recheckRecommendation(ctx context.Context, email, profile, family, tag string, requireApply bool) (Account, error) {
+	settings, err := a.loadSettings()
+	if err != nil {
+		return nil, err
+	}
+	if requireApply && !settings.Policy.AllowApply {
+		return nil, errors.New("policy.allow_apply is false")
+	}
+	accounts, err := a.store.Load(true)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range a.buildRecommendations(ctx, accounts, settings, profile, family, tag) {
+		if item.Email == email && item.Ready {
+			return accounts.ByEmail[email], nil
+		}
+	}
+	return nil, errors.New("selected account is no longer eligible")
 }

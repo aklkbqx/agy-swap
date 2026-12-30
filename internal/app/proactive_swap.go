@@ -23,6 +23,13 @@ func (a *Application) isProactiveBlockedByManualSwitch(ctx context.Context, acco
 	if activeEmail != "" && !strings.EqualFold(diskActive, activeEmail) {
 		return true
 	}
+	return manualDwellActive(state, diskActive, cfg, now)
+}
+
+func manualDwellActive(state AutoSwapState, diskActive string, cfg AutoSwapConfig, now time.Time) bool {
+	if !isManualSwitchActiveOnDiskAt(state, diskActive, now) {
+		return false
+	}
 	if cfg.MinDwellSeconds > 0 {
 		if manualAt, err := parseUTC(state.LastManualSwitchAt); err == nil && now.Sub(manualAt) < time.Duration(cfg.MinDwellSeconds)*time.Second {
 			return true
@@ -98,7 +105,7 @@ func (a *Application) proactiveSwapPossible(activeEmail, profileName string, nee
 			if !ok || acc == nil || isAccountReauthRequired(acc) {
 				continue
 			}
-			age, hasSnap := quotaAge(acc, now)
+			age, hasSnap := candidateQuotaAge(acc, now)
 			if !hasSnap || age > staleWindow {
 				return true
 			}
@@ -189,7 +196,7 @@ func (a *Application) ensureProactiveSwapReadyFor(ctx context.Context, accounts 
 			if !ok || acc == nil || isAccountReauthRequired(acc) {
 				continue
 			}
-			age, hasSnap := quotaAge(acc, now)
+			age, hasSnap := candidateQuotaAge(acc, now)
 			if !hasSnap || age > freshWindow {
 				continue
 			}
@@ -277,7 +284,7 @@ func (a *Application) verifyProactiveCandidatesOnEdgeLocked(ctx context.Context,
 				if isAccountReauthRequired(acc) {
 					continue
 				}
-				age, hasSnap := quotaAge(acc, now)
+				age, hasSnap := candidateQuotaAge(acc, now)
 				needsDiskCatalog := checkModel && !modelCatalogFresh(acc, now)
 				if hasSnap && age <= freshWindow && !needsDiskCatalog {
 					refreshedFromDisk = true
@@ -312,7 +319,7 @@ func (a *Application) verifyProactiveCandidatesOnEdgeLocked(ctx context.Context,
 		if isAccountReauthRequired(acc) {
 			continue
 		}
-		if (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
+		if accountIsProtected(acc) || !freshCandidateQuota(acc, now, freshWindow) || (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
 			(cfg.TierPolicy == "same-tier-only" && pool.activeTierRank >= 0 && accountTierRank(acc) != pool.activeTierRank) {
 			continue
 		}
@@ -375,14 +382,14 @@ func (a *Application) verifyProactiveFallbacksOnEdgeLocked(
 				if isAccountReauthRequired(acc) {
 					continue
 				}
-				age, hasSnap := quotaAge(acc, now)
+				age, hasSnap := candidateQuotaAge(acc, now)
 				if hasSnap && age <= freshWindow {
 					refreshedFromDisk = true
 				}
 			}
 		}
 		if !refreshedFromDisk {
-			age, hasSnap := quotaAge(acc, now)
+			age, hasSnap := candidateQuotaAge(acc, now)
 			if !hasSnap || age > freshWindow {
 				probes++
 				if err := batch.refreshOne(ctx, fb.email, false, false); err != nil {
@@ -404,7 +411,7 @@ func (a *Application) verifyProactiveFallbacksOnEdgeLocked(
 		if _, ineligible := accountEligibility(acc); ineligible || isAccountReauthRequired(acc) {
 			continue
 		}
-		if (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
+		if accountIsProtected(acc) || !freshCandidateQuota(acc, now, freshWindow) || (cfg.ExcludeFreeTier && accountIsFreeTier(acc)) ||
 			(cfg.TierPolicy == "same-tier-only" && pool.activeTierRank >= 0 && accountTierRank(acc) != pool.activeTierRank) {
 			continue
 		}

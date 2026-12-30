@@ -25,6 +25,7 @@ const (
 	tuiAutoRefresh             = config.TUIAutoRefresh
 	cloudCodeAPI               = config.CloudCodeAPI
 	gcpCloudCodeAPI            = config.GCPCloudCodeAPI
+	aicodeAPI                  = config.AICodeAPI
 	oauthTokenURL              = config.OAuthTokenURL
 	githubRepo                 = config.GithubRepo
 )

@@ -551,3 +551,17 @@ type fakeBridgeSwitch struct {
 func (f *fakeBridgeSwitch) Switch(_ context.Context, req SwapRequest) (SwapResult, error) {
 	return f.fn(req)
 }
+
+func TestPolicyZeroStickyFloor(t *testing.T) {
+	accounts := []AccountSnapshot{
+		{ID: "active", Active: true, Eligible: true, RemainingPct: FloatPtr(4)},
+		{ID: "other", Eligible: true, RemainingPct: FloatPtr(95)},
+	}
+	if got := RecommendStickyFillFirst(accounts, 0); got != "active" {
+		t.Errorf("zero threshold got %s", got)
+	}
+	accounts[0].RemainingPct = FloatPtr(0)
+	if got := RecommendStickyFillFirst(accounts, 0); got != "other" {
+		t.Errorf("exhausted active got %s", got)
+	}
+}

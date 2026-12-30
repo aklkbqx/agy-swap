@@ -61,7 +61,7 @@ type AutoSwapConfig struct {
 	Mode               string `json:"mode,omitempty"`         // turn-boundary, reactive-only
 	HandoffMode        string `json:"handoff_mode,omitempty"` // clean-summary, resume
 	TierPolicy         string `json:"tier_policy,omitempty"`  // same-tier-first, same-tier-only, highest-paid
-	SwitchOutPct       int    `json:"switch_out_pct,omitempty"`
+	SwitchOutPct       int    `json:"switch_out_pct"`
 	SwitchInPct        int    `json:"switch_in_pct,omitempty"`
 	MinDwellSeconds    int    `json:"min_dwell_seconds,omitempty"`
 	MaxSwapsPerHour    int    `json:"max_swaps_per_hour,omitempty"`
@@ -154,7 +154,7 @@ type Binding struct {
 
 type PolicyConfig struct {
 	Name            string `json:"name,omitempty"`
-	MinRemainingPct int    `json:"min_remaining_pct,omitempty"`
+	MinRemainingPct int    `json:"min_remaining_pct"`
 	PreferFamily    string `json:"prefer_family,omitempty"`
 	AllowApply      bool   `json:"allow_apply,omitempty"`
 }
@@ -169,7 +169,7 @@ type NotificationConfig struct {
 }
 
 type HistoryConfig struct {
-	Enabled       bool `json:"enabled,omitempty"`
+	Enabled       bool `json:"enabled"`
 	RetentionDays int  `json:"retention_days,omitempty"`
 	MaxBytes      int  `json:"max_bytes,omitempty"`
 }

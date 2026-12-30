@@ -136,6 +136,7 @@ func parseStatuslineBucketReset(bucket map[string]any, now time.Time) time.Time 
 }
 
 type statuslineBucketEntry struct {
+	estimated        bool
 	id, name, window string
 	fraction         float64
 	resetAt          time.Time
@@ -226,7 +227,11 @@ func buildStatuslineQuotaGroups(byGroup map[string]*statuslineGroupEntry) []any 
 		buckets := make([]any, 0, len(grp.buckets))
 		for _, win := range []string{"weekly", "5h"} {
 			if b, ok := grp.buckets[win]; ok {
-				buckets = append(buckets, map[string]any{"id": b.id, "name": b.name, "window": b.window, "remaining_fraction": b.fraction, "reset_at": isoTime(b.resetAt)})
+				bucket := map[string]any{"id": b.id, "name": b.name, "window": b.window, "remaining_fraction": b.fraction, "reset_at": isoTime(b.resetAt)}
+				if b.estimated {
+					bucket["reset_estimated"] = true
+				}
+				buckets = append(buckets, bucket)
 			}
 		}
 		if len(buckets) > 0 {
@@ -266,6 +271,7 @@ func canonicalStatuslineTierID(planTier string) (string, bool) {
 func statuslineSnapshotTier(existing Account, planTier string) map[string]any {
 	if existing != nil {
 		if tier, ok := normalizeSnapshotTier(getMap(getMap(existing["quota_snapshot"])["tier"])); ok {
+			delete(tier, "hub")
 			return tier
 		}
 	}
@@ -297,7 +303,7 @@ func indexStatuslineGroups(rawGroups []any) map[string]*statuslineGroupEntry {
 			if !ok || err != nil || !validQuotaWindow(win) {
 				continue
 			}
-			entry.buckets[win] = statuslineBucketEntry{id: firstString(cleanText(getString(b, "id")), id+"-"+win), name: firstString(cleanText(getString(b, "name")), win), window: win, fraction: max(0, min(1, frac)), resetAt: resetAt}
+			entry.buckets[win] = statuslineBucketEntry{estimated: b["reset_estimated"] == true, id: firstString(cleanText(getString(b, "id")), id+"-"+win), name: firstString(cleanText(getString(b, "name")), win), window: win, fraction: max(0, min(1, frac)), resetAt: resetAt}
 		}
 		if len(entry.buckets) > 0 {
 			byGroup[id] = entry
@@ -361,6 +367,9 @@ func (a *Application) persistStatuslineQuota(email, planTier string, parsed pars
 		"observed_at": isoTime(now),
 		"tier":        statuslineSnapshotTier(existing, planTier),
 		"groups":      mergedGroups,
+	}
+	if getMap(snap["tier"])["aicode"] == true {
+		snap = withStoredModelCatalog(snap, existing)
 	}
 	norm, err := normalizeQuotaSnapshot(snap, email)
 	if err != nil {

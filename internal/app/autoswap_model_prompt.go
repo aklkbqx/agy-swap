@@ -368,13 +368,15 @@ func defaultModelMismatchChoice(hasWait bool) modelMismatchChoice {
 
 const mismatchCatalogFreshSkipWindow = 5 * time.Minute
 
-func (a *Application) refreshModelCatalogsForMismatchFor(ctx context.Context, excludeEmail, requiredModel string) int {
+func (a *Application) refreshModelCatalogsForMismatchFor(ctx context.Context, excludeEmail, requiredModel, profileName string) int {
 	if a.quota == nil || a.store == nil {
 		return 0
 	}
-	if settings, loadErr := a.loadSettings(); loadErr == nil {
-		a.applyQuotaSettings(settings)
+	settings, loadErr := a.loadSettings()
+	if loadErr != nil {
+		return 0
 	}
+	a.applyQuotaSettings(settings)
 	accs, err := a.store.Load(false)
 	if err != nil || accs == nil {
 		return 0
@@ -382,11 +384,11 @@ func (a *Application) refreshModelCatalogsForMismatchFor(ctx context.Context, ex
 	now := time.Now().UTC()
 	var targets []string
 	for _, email := range accs.Order {
-		if strings.EqualFold(email, excludeEmail) {
+		if strings.EqualFold(email, excludeEmail) || !inRecommendationScope(settings, profileName, "", email) {
 			continue
 		}
 		acc := accs.ByEmail[email]
-		if accountIsProtected(acc) || accountIsSuspended(acc) {
+		if accountIsProtected(acc) || accountIsSuspended(acc) || isAccountReauthRequired(acc) {
 			continue
 		}
 		if _, inelig := accountEligibility(acc); inelig {
@@ -409,7 +411,7 @@ func (a *Application) refreshModelCatalogsForMismatchFor(ctx context.Context, ex
 // attemptExplicitFallbackSwap switches to a user-approved fallback account
 // while preserving all non-bypassable safety guardrails (circuit breaker, TOS
 // halt, eligibility, protected exclusion, budgets, and pacing).
-func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEmail, targetEmail string, need autoSwapNeed, now time.Time) autoSwapOutcome {
+func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEmail, targetEmail, profileName string, need autoSwapNeed, now time.Time) autoSwapOutcome {
 	wallStart := time.Now()
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -445,7 +447,7 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 		return halt
 	}
 	acc, ok := accounts.Get(targetEmail)
-	if !ok || acc == nil {
+	if !ok || acc == nil || !inRecommendationScope(settings, profileName, "", targetEmail) {
 		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account not found: " + targetEmail}
 	}
 	if accountIsProtected(acc) || accountIsSuspended(acc) {
@@ -461,7 +463,7 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 		return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is Free-tier (exclude_free_tier is enabled): " + targetEmail}
 	}
 	staleWindow := candidateStaleWindow(settings)
-	age, hasSnap := quotaAge(acc, now)
+	age, hasSnap := candidateQuotaAge(acc, now)
 	if (!hasSnap || age > staleWindow) && a.quota != nil {
 		refreshed, failure := a.refreshReactiveCandidateLocked(ctx, accounts, targetEmail, false, staleWindow, now)
 		checkedAcc := refreshed
@@ -490,6 +492,9 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 			return autoSwapOutcome{Status: "no_candidate", Reason: "selected fallback account is Free-tier (exclude_free_tier is enabled): " + targetEmail}
 		}
 	}
+	if accountIsProtected(acc) || !freshCandidateQuota(acc, now, staleWindow) {
+		return autoSwapOutcome{Status: "no_candidate", Reason: "fallback account unavailable or quota unverified"}
+	}
 	if !accountHasDualFamilyHeadroom(acc, cfg, need, now) {
 		return autoSwapOutcome{
 			Status: "no_candidate",
@@ -509,7 +514,7 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 			Reason: fmt.Sprintf("selected fallback account %s does not meet switch_in_pct (>= %d%%)", targetEmail, cfg.SwitchInPct),
 		}
 	}
-	return a.commitAutoSwapTarget(ctx, cfg, settings, accounts, state, activeEmail, targetEmail, need, now, wallStart, true)
+	return a.commitAutoSwapTarget(ctx, cfg, profileName, accounts, state, activeEmail, targetEmail, need, now, wallStart, true)
 }
 
 func (a *Application) resolveModelMismatchInteractive(
@@ -548,7 +553,7 @@ func (a *Application) resolveModelMismatchInteractive(
 			}
 			return outcome, false, false
 		case "fallback":
-			fb := a.attemptExplicitFallbackSwap(ctx, sessionEmail, choice.FallbackEmail, need, autoSwapNow())
+			fb := a.attemptExplicitFallbackSwap(ctx, sessionEmail, choice.FallbackEmail, s.opts.Profile, need, autoSwapNow())
 			return fb, false, fb.Status == "cancelled"
 		case "wake":
 			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())
@@ -562,7 +567,7 @@ func (a *Application) resolveModelMismatchInteractive(
 			}
 			outcome = next
 		case "refresh":
-			if a.refreshModelCatalogsForMismatchFor(ctx, sessionEmail, need.Model) == 0 {
+			if a.refreshModelCatalogsForMismatchFor(ctx, sessionEmail, need.Model, s.opts.Profile) == 0 {
 				a.emitRuntimeNotice(s, runToneInfo, "all backup model catalogs were already checked within the last 5m.", "")
 			}
 			next := a.resolveOrAttemptAutoSwapFor(ctx, sessionEmail, s.opts.Profile, need, autoSwapNow())

@@ -57,6 +57,55 @@ func (a *Application) tuiHorizonLedgerColumnHeaders(lang string, width, longestE
 	return fitVisible(row, width, p)
 }
 
+func (a *Application) tuiSwapMode(state *tuiState, lang string) (string, bool) {
+	cfg := state.settings.AutoSwap
+	paused := state.circuitOpen
+	if state.circuitOpenCheckedAt.IsZero() && a.store != nil {
+		paused = a.loadAutoSwapState().CircuitOpen
+	}
+	if paused {
+		return tuiT(lang, "swap_paused"), false
+	}
+	if !cfg.Enabled {
+		return tuiT(lang, "swap_off"), false
+	}
+	if cfg.Mode == "reactive-only" || cfg.SwitchOutPct <= 0 {
+		return tuiT(lang, "swap_reactive"), false
+	}
+	return fmt.Sprintf(tuiT(lang, "swap_threshold"), cfg.SwitchOutPct), true
+}
+
+// Keep status visible even when a long display name fills the row.
+func tuiStatusRow(left, right string, width int, p palette) string {
+	space := width - visibleWidth(right) - 1
+	if space <= 0 {
+		return fitVisible(right, width, p)
+	}
+	if visibleWidth(left) > space {
+		left = fitVisible(left, space, p)
+	}
+	return rowSpread(left, right, width, p)
+}
+
+func tuiQuotaWarning(state *tuiState, email string, hasPools bool, now time.Time) string {
+	lang := tuiStateLang(state)
+	account := state.accounts.ByEmail[email]
+	age, hasAge := quotaAge(account, now)
+	switch {
+	case isAccountReauthRequired(account):
+		return tuiT(lang, "sign_in")
+	case state.quotaErrors[email] != "":
+		return tuiT(lang, "quota_failed")
+	case !hasAge || !hasPools:
+		return tuiT(lang, "quota_unknown")
+	case unverifiedPlanQuota(account):
+		return tuiT(lang, "quota_unverified")
+	case age > tuiStaleQuotaAge || age > candidateStaleWindow(state.settings):
+		return fmt.Sprintf(tuiT(lang, "quota_updated"), formatDuration(age.Seconds()))
+	}
+	return ""
+}
+
 func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string {
 	lang := tuiStateLang(state)
 	p := a.p
@@ -76,24 +125,22 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 	}
 	view := a.tuiAccountView(state, selectedEmail, now)
 	tierFull := accountTierFullLabel(account)
+	sessionLabel := tuiT(lang, "active_session")
+	if !view.active {
+		sessionLabel = tuiT(lang, "selected_account")
+	}
 	metaLeft := fmt.Sprintf("%02d / %02d · %s · %s · %s",
-		idx, len(emails), tuiT(lang, "active_session"), tierFull, tuiT(lang, "vault_sealed"))
+		idx, len(emails), sessionLabel, tierFull, tuiT(lang, "vault_sealed"))
 	metaRight := p.Green + "● " + tuiT(lang, "live") + " · " + tuiT(lang, "synced") + p.Reset
-	if age, hasAge := quotaAge(account, now); hasAge && age > tuiStaleQuotaAge {
-		metaRight = p.Yellow + "updated " + formatDuration(age.Seconds()) + " ago" + p.Reset
+	warning := tuiQuotaWarning(state, selectedEmail, len(view.pools) > 0, now)
+	if warning != "" {
+		metaRight = p.Yellow + warning + p.Reset
 	}
 
 	nameLeft := p.White + p.Bold + view.name + p.Reset + "  " + p.Gray + view.email + p.Reset
-	relayRight := muted + tuiT(lang, "relay_standby") + p.Reset
-	circuitOpen := false
-	if state != nil && !state.circuitOpenCheckedAt.IsZero() {
-		circuitOpen = state.circuitOpen
-	} else if a.store != nil {
-		circuitOpen = a.loadAutoSwapState().CircuitOpen
-	}
-	if circuitOpen {
-		relayRight = p.Red + "! breaker OPEN" + p.Reset
-	} else {
+	mode, proactive := a.tuiSwapMode(state, lang)
+	relayRight := muted + tuiT(lang, "relay_prefix") + " " + mode + p.Reset
+	if proactive && view.active && warning == "" && !view.needsAttention && view.verify == nil {
 		cfg := state.settings.AutoSwap
 		switchIn := float64(cfg.SwitchInPct)
 		if cfg.SwitchInPct <= 0 {
@@ -110,6 +157,9 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 			}
 			candAcc := state.accounts.ByEmail[em]
 			if candAcc == nil || accountIsProtected(candAcc) || accountIsSuspended(candAcc) || accountTokenReauthRequired(candAcc) {
+				continue
+			}
+			if state.quotaErrors[em] != "" || !freshCandidateQuota(candAcc, now, candidateStaleWindow(state.settings)) {
 				continue
 			}
 			if cfg.ExcludeFreeTier && accountIsFreeTier(candAcc) {
@@ -143,16 +193,16 @@ func (a *Application) tuiHorizonRelayStrip(state *tuiState, width int) []string 
 			}
 		}
 		if bestName != "" {
-			relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, cfg.SwitchOutPct)) + p.Reset +
+			relayRight += muted + "  →  " + p.Reset +
 				p.secondary() + "○ " + bestName + " (" + poolPercent(bestPct) + ")" + p.Reset
 		} else if fbName != "" {
-			relayRight = muted + fmt.Sprintf("%s < %d%%  →  ", tuiT(lang, "relay_prefix"), maxInt(5, cfg.SwitchOutPct)) + p.Reset +
-				p.Yellow + "○ " + fbName + " (" + poolPercent(fbPct) + " · limited models)" + p.Reset
+			relayRight += muted + "  →  " + p.Reset +
+				p.Yellow + "○ " + fbName + " (" + poolPercent(fbPct) + " · " + tuiT(lang, "limited_models") + ")" + p.Reset
 		}
 	}
 	return []string{
-		rowSpread(p.Gray+metaLeft+p.Reset, metaRight, width, p),
-		rowSpread(nameLeft, relayRight, width, p),
+		tuiStatusRow(p.Gray+metaLeft+p.Reset, metaRight, width, p),
+		tuiStatusRow(nameLeft, relayRight, width, p),
 	}
 }
 
@@ -307,16 +357,16 @@ func (a *Application) tuiHorizonCompactBody(state *tuiState, g tuiGeometry, _ tu
 			rightTag = view.status.colorOf(a) + view.status.localized(lang) + p.Reset
 		}
 		leftHead := tuiStatusGlyph(view, p) + " " + p.White + p.Bold + view.name + p.Reset
-		if age, hasAge := quotaAge(account, now); hasAge && age > tuiStaleQuotaAge {
-			stale := p.Yellow + formatDuration(age.Seconds()) + " ago" + p.Reset
+		if warning := tuiQuotaWarning(state, email, len(view.pools) > 0, now); warning != "" {
+			stale := p.Yellow + warning + p.Reset
 			combined := rightTag + muted + " · " + p.Reset + stale
-			if visibleWidth(leftHead)+2+visibleWidth(combined) <= g.contentWidth {
+			if visibleWidth(combined)+12 <= g.contentWidth {
 				rightTag = combined
-			} else if visibleWidth(leftHead)+2+visibleWidth(stale) <= g.contentWidth {
+			} else {
 				rightTag = stale
 			}
 		}
-		header := rowSpread(leftHead, rightTag, g.contentWidth, p)
+		header := tuiStatusRow(leftHead, rightTag, g.contentWidth, p)
 		lines = append(lines, frameRow(header, g, p))
 	}
 

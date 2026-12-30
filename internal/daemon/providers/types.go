@@ -94,6 +94,9 @@ type PoolSnapshot struct {
 
 // AccountSnapshot represents one non-secret account/profile entry.
 type AccountSnapshot struct {
+	// SkipRecommendation excludes an automated target without implying that
+	// the user must leave an otherwise healthy active session.
+	SkipRecommendation bool           `json:"-"`
 	Provider           string         `json:"provider"`
 	ID                 string         `json:"id"`
 	Label              string         `json:"label"`
@@ -132,6 +135,8 @@ type ProviderCapabilities struct {
 
 // ProviderSnapshot is the normalized read model for one provider.
 type ProviderSnapshot struct {
+	// Nil uses the supervisor default for providers without a local policy.
+	SwitchOutPct    *float64             `json:"-"`
 	ID              string               `json:"id"`
 	Name            string               `json:"name"`
 	Available       bool                 `json:"available"`
@@ -289,22 +294,22 @@ func FinalizePools(pools []PoolSnapshot) (*float64, string) {
 //  2. Otherwise pick the best eligible, non-protected, non-disabled candidate
 //     with the highest remaining_pct (tie-break: earliest reset, then stable ID).
 func RecommendStickyFillFirst(accounts []AccountSnapshot, stickyFloorPct float64) string {
-	if stickyFloorPct <= 0 {
+	if stickyFloorPct < 0 {
 		stickyFloorPct = 10
 	}
 	// Sticky check: stay on active account while it still has usable headroom.
 	for _, acc := range accounts {
-		if !acc.Active || !acc.Eligible || acc.Disabled {
+		if acc.SkipRecommendation || !acc.Active || !acc.Eligible || acc.Disabled {
 			continue
 		}
-		if acc.RemainingPct == nil || *acc.RemainingPct >= stickyFloorPct {
+		if acc.RemainingPct == nil || (*acc.RemainingPct > 0 && *acc.RemainingPct >= stickyFloorPct) {
 			return acc.ID
 		}
 	}
 	// Fill-first candidate selection among eligible non-protected accounts.
 	candidates := make([]AccountSnapshot, 0, len(accounts))
 	for _, acc := range accounts {
-		if !acc.Eligible || acc.Protected || acc.Disabled {
+		if acc.SkipRecommendation || !acc.Eligible || acc.Protected || acc.Disabled {
 			continue
 		}
 		if acc.RemainingPct != nil && *acc.RemainingPct <= 0 {
@@ -315,7 +320,7 @@ func RecommendStickyFillFirst(accounts []AccountSnapshot, stickyFloorPct float64
 	if len(candidates) == 0 {
 		// Allow active account as last resort if eligible.
 		for _, acc := range accounts {
-			if acc.Active && acc.Eligible && !acc.Disabled && (acc.RemainingPct == nil || *acc.RemainingPct > 0) {
+			if !acc.SkipRecommendation && acc.Active && acc.Eligible && !acc.Disabled && (acc.RemainingPct == nil || *acc.RemainingPct > 0) {
 				return acc.ID
 			}
 		}

@@ -18,22 +18,27 @@ const (
 )
 
 type accountTierInfo struct {
-	ID       string
-	Name     string
-	Class    accountTierClass
-	Paid     bool
-	Trial    bool
-	Source   string // "paid", "current", "hub", "manual", ""
-	Override string // "", "paid", "unpaid"
+	ID              string
+	Name            string
+	Class           accountTierClass
+	Paid            bool
+	Trial           bool
+	Unified         bool
+	UnifiedFallback bool
+	Source          string // "paid", "current", "hub", "fallback", "manual", ""
+	Override        string // "", "paid", "unpaid"
 }
 
 type rawAccountTier struct {
+	aicode          bool
 	id              string
 	name            string
 	source          string
 	explicitPaid    bool
 	hasExplicitPaid bool
 	trial           bool
+	unified         bool
+	legacyFallback  bool
 }
 
 func isPlaceholderTierToken(raw string) bool {
@@ -54,7 +59,7 @@ func classifyTierToken(raw string) accountTierClass {
 	if isPlaceholderTierToken(s) {
 		return tierClassUnknown
 	}
-	if s == "free-tier" {
+	if s == "free-tier" || s == "g1-plus-tier" || strings.Contains(s, "starter quota") {
 		return tierClassFree
 	}
 	switch {
@@ -186,23 +191,33 @@ func resolveCodeAssistTier(info, onboardedTier map[string]any) (map[string]any, 
 }
 
 func extractRawAccountTier(account Account) rawAccountTier {
+	cached := getMap(account["cloud_project_cache"])
+	cachedUnified, _ := cached["unified"].(bool)
+	cachedProject := strings.TrimSpace(getString(cached, "project_id"))
 	if snap := getMap(account["quota_snapshot"]); snap != nil {
 		if tier := getMap(snap["tier"]); tier != nil {
 			id, name := cleanText(getString(tier, "id")), cleanText(getString(tier, "name"))
 			if !isPlaceholderTier(id, name) {
 				explicit, hasExplicit := tierMapExplicitPaid(tier)
+				source := cleanText(getString(tier, "source"))
+				tierUnified, _ := tier["unified"].(bool)
+				unified := tierUnified || cachedUnified
+				legacyFallback := unified && cachedProject == "" && source == "current" && strings.EqualFold(id, "standard-tier") && strings.EqualFold(name, "Antigravity")
 				return rawAccountTier{
 					id:              id,
 					name:            firstString(name, tierNames[id]),
-					source:          cleanText(getString(tier, "source")),
+					source:          source,
 					explicitPaid:    explicit,
 					hasExplicitPaid: hasExplicit,
 					trial:           tierMapIsTrial(tier),
+					unified:         unified,
+					aicode:          tier["aicode"] == true,
+					legacyFallback:  legacyFallback,
 				}
 			}
 		}
 	}
-	if cached := getMap(account["cloud_project_cache"]); cached != nil {
+	if cached != nil {
 		if tier := getMap(cached["tier"]); tier != nil {
 			id, name := cleanText(getString(tier, "id")), cleanText(getString(tier, "name"))
 			if !isPlaceholderTier(id, name) {
@@ -210,13 +225,18 @@ func extractRawAccountTier(account Account) rawAccountTier {
 				if !hasExplicit {
 					explicit, hasExplicit = tierMapExplicitPaid(tier)
 				}
+				source := cleanText(getString(cached, "tier_source"))
+				legacyFallback := cachedUnified && cachedProject == "" && source == "current" && strings.EqualFold(id, "standard-tier") && strings.EqualFold(name, "Antigravity")
 				return rawAccountTier{
 					id:              id,
 					name:            firstString(name, tierNames[id]),
-					source:          cleanText(getString(cached, "tier_source")),
+					source:          source,
 					explicitPaid:    explicit,
 					hasExplicitPaid: hasExplicit,
 					trial:           tierMapIsTrial(tier) || tierMapIsTrial(cached),
+					unified:         cachedUnified,
+					aicode:          cached["aicode"] == true,
+					legacyFallback:  legacyFallback,
 				}
 			}
 		}
@@ -244,7 +264,7 @@ func resolveTierPaid(account Account, raw rawAccountTier, cls accountTierClass, 
 	if raw.trial {
 		return false
 	}
-	if raw.source == "manual" || raw.source == "current" {
+	if raw.source == "manual" || raw.source == "current" || raw.source == "fallback" {
 		return false
 	}
 	if raw.hasExplicitPaid && !raw.explicitPaid {
@@ -252,6 +272,10 @@ func resolveTierPaid(account Account, raw rawAccountTier, cls accountTierClass, 
 	}
 	switch cls {
 	case tierClassPro:
+		// A verified license survives usage-only updates that omit the 5h window.
+		if raw.aicode && raw.hasExplicitPaid && raw.explicitPaid {
+			return true
+		}
 		if catalogLooksRestricted(account) {
 			return false
 		}
@@ -277,14 +301,18 @@ func resolveAccountTier(account Account) accountTierInfo {
 	raw := extractRawAccountTier(account)
 	cls := tierClassFromText(raw.id, raw.name)
 	override := accountPaidOverride(account)
+	paid := resolveTierPaid(account, raw, cls, override)
+	unifiedFallback := raw.unified && !paid && !raw.trial && override == "" && (raw.source == "fallback" || raw.legacyFallback)
 	return accountTierInfo{
-		ID:       raw.id,
-		Name:     raw.name,
-		Class:    cls,
-		Paid:     resolveTierPaid(account, raw, cls, override),
-		Trial:    raw.trial,
-		Source:   raw.source,
-		Override: override,
+		ID:              raw.id,
+		Name:            raw.name,
+		Class:           cls,
+		Paid:            paid,
+		Trial:           raw.trial,
+		Unified:         raw.unified,
+		UnifiedFallback: unifiedFallback,
+		Source:          raw.source,
+		Override:        override,
 	}
 }
 
@@ -459,6 +487,9 @@ func accountTierBadgeForWidth(account Account, width int) string {
 	case tierClassOther:
 		label := firstString(info.Name, info.ID)
 		if !info.Paid && width >= 8 && len([]rune(label))+2 <= width {
+			if info.UnifiedFallback {
+				return label + "·u"
+			}
 			return label + "·f"
 		}
 		return truncateVisible(label, maxInt(1, width), palette{})
@@ -500,6 +531,9 @@ func accountTierFullLabel(account Account) string {
 					return base
 				}
 				return base + " · Trial"
+			}
+			if info.UnifiedFallback {
+				return base + " (unified)"
 			}
 			return base + " (non-paid)"
 		}
@@ -574,6 +608,9 @@ func accountTierGroupFor(account Account) accountTierGroup {
 	case tierClassOther:
 		if info.Paid {
 			return accountTierGroup{Key: "other-paid", TUILabel: "PAID PLAN", CLILabel: "Paid Plan", Paid: true}
+		}
+		if info.UnifiedFallback {
+			return accountTierGroup{Key: "other-unified", TUILabel: "UNIFIED", CLILabel: "Unified (tier unverified)"}
 		}
 		return accountTierGroup{Key: "other-unpaid", TUILabel: "OTHER · NON-PAID", CLILabel: "Other (non-paid)"}
 	case tierClassFree:

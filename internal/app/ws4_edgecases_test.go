@@ -64,7 +64,7 @@ func TestProactiveSwapsNeverTripFailureCascadeBreaker(t *testing.T) {
 	for i, pair := range pairs {
 		ts := now.Add(time.Duration(i*3) * time.Minute)
 		state := a.loadAutoSwapState()
-		out := a.commitAutoSwapTarget(ctx, settings.AutoSwap, settings, accs, state, pair[0], pair[1], need, ts, time.Now(), false)
+		out := a.commitAutoSwapTarget(ctx, settings.AutoSwap, "", accs, state, pair[0], pair[1], need, ts, time.Now(), false)
 		if !out.Swapped || out.Status != "swapped" {
 			t.Fatalf("proactive swap %d (%s -> %s) failed: %+v", i+1, pair[0], pair[1], out)
 		}
@@ -299,12 +299,12 @@ func TestExplicitFallbackSwapEnforcesReauthCooldownPctAndExcludeFree(t *testing.
 	ctx := context.Background()
 	need := autoSwapNeed{Family: "gemini", Model: "Orchestrator (Neon)"}
 	for _, bad := range []string{"reauth@example.invalid", "cooled@example.invalid", "low@example.invalid", "free@example.invalid"} {
-		out := a.attemptExplicitFallbackSwap(ctx, "active@example.invalid", bad, need, now)
+		out := a.attemptExplicitFallbackSwap(ctx, "active@example.invalid", bad, "", need, now)
 		if out.Swapped {
 			t.Fatalf("explicit fallback to %s must be rejected, got %+v", bad, out)
 		}
 	}
-	okOut := a.attemptExplicitFallbackSwap(ctx, "active@example.invalid", "good@example.invalid", need, now)
+	okOut := a.attemptExplicitFallbackSwap(ctx, "active@example.invalid", "good@example.invalid", "", need, now)
 	if !okOut.Swapped || okOut.TargetEmail != "good@example.invalid" {
 		t.Fatalf("explicit fallback to healthy good@ must succeed, got %+v", okOut)
 	}
@@ -339,7 +339,7 @@ func TestExplicitFallbackSwapEnforcesReauthCooldownPctAndExcludeFree(t *testing.
 			t.Fatal(err)
 		}
 
-		resHalt := a2.attemptExplicitFallbackSwap(ctx, "active@example.invalid", "susp@example.invalid", need, now)
+		resHalt := a2.attemptExplicitFallbackSwap(ctx, "active@example.invalid", "susp@example.invalid", "", need, now)
 		if resHalt.Swapped || resHalt.Status != "circuit_open" {
 			t.Fatalf("expected circuit_open on suspended fallback refresh, got %+v", resHalt)
 		}
@@ -757,7 +757,8 @@ func TestTUIHorizonRelayStripReflectsEligibilityAndCircuitBreaker(t *testing.T) 
 		t.Fatal(err)
 	}
 	state := newTUIState(accs, "active@example.invalid")
-	state.selectedEmail = "active@example.invalid"
+	state.active = "active@example.invalid"
+	state.selectedEmail = state.active
 	state.settings = defaultSettings()
 	state.settings.AutoSwap.Enabled = true
 
@@ -794,7 +795,8 @@ func TestTUIHorizonRelayStripReflectsEligibilityAndCircuitBreaker(t *testing.T) 
 	accs.Set("cooled@example.invalid", cooled)
 
 	state2 := newTUIState(accs, "active@example.invalid")
-	state2.selectedEmail = "active@example.invalid"
+	state2.active = "active@example.invalid"
+	state2.selectedEmail = state2.active
 	state2.settings = defaultSettings()
 	state2.settings.AutoSwap.Enabled = true
 	rowsMixed := a.tuiHorizonRelayStrip(state2, 110)

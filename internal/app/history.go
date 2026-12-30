@@ -339,7 +339,11 @@ func (a *Application) cmdHistoryStats(opts extendedOptions) int {
 // snapshotMinimum is the tightest shared pool (see familyPools), so a used-up
 // Argon pool does not read as an empty account.
 func snapshotMinimum(account Account) (float64, string, time.Time, bool) {
-	groups := quotaGroupHealths(account)
+	return snapshotMinimumAt(account, time.Time{})
+}
+
+func snapshotMinimumAt(account Account, now time.Time) (float64, string, time.Time, bool) {
+	groups := quotaGroupHealthsAt(account, now)
 	var best *quotaGroupHealth
 	for i := range groups {
 		group := &groups[i]
@@ -383,6 +387,7 @@ func (a *Application) cmdForecast(ctx context.Context, opts extendedOptions, pos
 			return a.extendedError("forecast", opts, err)
 		}
 	}
+	now := a.renderTime().UTC()
 	result := make([]map[string]any, 0)
 	for _, email := range accounts.Order {
 		if resolvedTarget != "" {
@@ -391,32 +396,15 @@ func (a *Application) cmdForecast(ctx context.Context, opts extendedOptions, pos
 			}
 		}
 		account := accounts.ByEmail[email]
-		remaining, group, reset, known := snapshotMinimum(account)
-		item := map[string]any{"email": email, "known": known, "remaining_pct": remaining, "group": group, "confidence": "low"}
-		if known {
-			item["confidence"] = "observed"
-			if !reset.IsZero() {
-				item["reset_at"] = isoTime(reset)
-				if reset.Before(time.Now()) {
-					item["confidence"] = "stale"
-				}
-			}
+		if opts.JSON {
+			result = append(result, forecastItem(account, email, settings, now))
+			continue
 		}
-		result = append(result, item)
+		fmt.Fprintln(a.Out, email)
+		printQuotaReport(a.Out, quotaReports(account, settings, "", now), false, resolveRunTUIWidth(a.Out))
 	}
 	if opts.JSON {
 		return a.extendedResult("forecast", opts, result, nil)
-	}
-	for _, item := range result {
-		if known, _ := item["known"].(bool); known {
-			fmt.Fprintf(a.Out, "%s: %.1f%% remaining", item["email"], item["remaining_pct"])
-		} else {
-			fmt.Fprintf(a.Out, "%s: unknown remaining", item["email"])
-		}
-		if value, ok := item["reset_at"].(string); ok {
-			fmt.Fprintf(a.Out, " · reset %s", value)
-		}
-		fmt.Fprintf(a.Out, " · confidence %s\n", item["confidence"])
 	}
 	return 0
 }
@@ -624,7 +612,7 @@ func (a *Application) watchAccountSummary(email string, account Account, setting
 	if needsVerify {
 		summary["verify_required"] = true
 	}
-	if known {
+	if known && !reset.IsZero() {
 		summary["reset_at"] = isoTime(reset)
 	}
 	key := email + ":" + group
@@ -644,7 +632,11 @@ func (a *Application) watchAccountSummary(email string, account Account, setting
 			a.notifyIfDue(state, key+":stale", "agy-swap quota stale", fmt.Sprintf("%s: %s data is %s old", email, group, formatDuration(age.Seconds())), cooldown)
 		}
 		if !previouslyKnown || previous != remaining {
-			_ = a.appendHistory("quota", email, map[string]any{"remaining_pct": remaining, "group": group, "reset_at": isoTime(reset)})
+			event := map[string]any{"remaining_pct": remaining, "group": group}
+			if !reset.IsZero() {
+				event["reset_at"] = isoTime(reset)
+			}
+			_ = a.appendHistory("quota", email, event)
 		}
 		if settings.Notifications.Enabled && remaining <= float64(threshold) {
 			a.notifyIfDue(state, key+":low", "agy-swap quota warning", fmt.Sprintf("%s: %.1f%% remaining", email, remaining), cooldown)

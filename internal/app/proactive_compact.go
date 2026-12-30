@@ -120,11 +120,12 @@ const (
 // once per ActiveMinGapSeconds, falling back to stored disk quota snapshots
 // whenever no matching hub is available.
 type proactiveQuotaPoller struct {
-	home        string
-	minGap      time.Duration
-	now         func() time.Time
-	fetchHub    func(ctx context.Context, home, email string) (map[string]any, bool)
-	fallbackPct func(email, family string) (float64, bool)
+	home         string
+	minGap       time.Duration
+	now          func() time.Time
+	fetchHub     func(ctx context.Context, home, email string) (map[string]any, bool)
+	storeAccount func(email string) (Account, bool)
+	fallbackPct  func(email, family string) (float64, bool)
 
 	mu         sync.Mutex
 	lastEmail  string
@@ -201,7 +202,13 @@ func (q *proactiveQuotaPoller) fetchSnapshot(ctx context.Context, email string) 
 }
 
 func (q *proactiveQuotaPoller) snapshot(ctx context.Context, email string) (map[string]any, bool) {
-	return q.fetchSnapshot(ctx, email)
+	snap, ok := q.fetchSnapshot(ctx, email)
+	if ok && q.storeAccount != nil {
+		if acc, found := q.storeAccount(email); found {
+			return checkedHubSnapshot(acc, snap)
+		}
+	}
+	return snap, ok
 }
 
 func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family string) (float64, bool) {
@@ -210,7 +217,7 @@ func (q *proactiveQuotaPoller) remainingPct(ctx context.Context, email, family s
 	if q == nil || email == "" || family == "" {
 		return 0, false
 	}
-	if snap, ok := q.fetchSnapshot(ctx, email); ok {
+	if snap, ok := q.snapshot(ctx, email); ok {
 		nowFn := q.now
 		if nowFn == nil {
 			nowFn = autoSwapNow
@@ -389,6 +396,13 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 		poolWatch.Changed() // prime baseline fingerprints
 	}
 	quotaPoller := newProactiveQuotaPoller(home, minGap, fetchLocalHubQuota, quotaReader.familyRemainingPct)
+	quotaPoller.storeAccount = func(email string) (Account, bool) {
+		accs, err := quotaReader.loadAccounts()
+		if err != nil || accs == nil {
+			return nil, false
+		}
+		return accs.Get(email)
+	}
 	lockedFamily := strings.TrimSpace(s.opts.Family) != ""
 	interactiveTTY := s.interactiveTTY
 	return &proactiveCompactor{
@@ -553,7 +567,7 @@ func (p *proactiveCompactor) eligible(sess *monitorSession) (compactPlan, bool) 
 
 func (p *proactiveCompactor) eligibleWithContext(ctx context.Context, sess *monitorSession) (compactPlan, bool) {
 	cfg := p.currentConfig()
-	if !isProactiveCompactMode(cfg.Mode) {
+	if !isProactiveCompactMode(cfg.Mode) || cfg.SwitchOutPct <= 0 {
 		return compactPlan{}, false
 	}
 	p.refreshPoolWatch()

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"strings"
 	"time"
 )
@@ -39,7 +40,7 @@ func (a *Application) tuiGaugeDetail(state *tuiState, width, maxRows int, plan t
 	width = maxInt(1, width)
 	email, account, ok := state.selectedAccount()
 	if !ok {
-		return []string{fitVisible(a.tuiSecondary("Select an account to inspect usage."), width, a.p)}
+		return []string{fitVisible(a.tuiSecondary(tuiT(tuiStateLang(state), "quota_select")), width, a.p)}
 	}
 	now := a.renderTime()
 	view := a.tuiAccountView(state, email, now)
@@ -53,7 +54,7 @@ func (a *Application) tuiGaugeDetail(state *tuiState, width, maxRows int, plan t
 	// Quota refreshes in the background every minute, so its age is news only
 	// when refreshes have stopped landing.
 	if age, ok := quotaAge(account, now); ok && age > tuiStaleQuotaAge && !plan.tight {
-		rows = append(rows, a.p.Yellow+"updated "+formatDuration(age.Seconds())+" ago"+a.p.Reset)
+		rows = append(rows, a.p.Yellow+fmt.Sprintf(tuiT(tuiStateLang(state), "quota_updated"), formatDuration(age.Seconds()))+a.p.Reset)
 	}
 	if !plan.tight {
 		rows = append(rows, "")

@@ -125,7 +125,7 @@ func TestPrepareBoundRunAutoModeDoesNotRecordManualSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.prepareBoundRun(context.Background(), settings, ""); err != nil {
+	if err := a.prepareBoundRun(context.Background(), settings, &extendedOptions{}); err != nil {
 		t.Fatalf("prepareBoundRun(auto) failed: %v", err)
 	}
 	st := a.loadAutoSwapState()

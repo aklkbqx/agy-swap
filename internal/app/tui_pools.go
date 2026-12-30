@@ -54,6 +54,7 @@ type poolView struct {
 	weekly         poolLimit
 	fiveHour       poolLimit
 	other          poolLimit
+	otherWindow    string
 	limiting       poolLimit
 	limitingWindow string
 	state          poolState
@@ -87,6 +88,7 @@ func poolViews(account Account, now time.Time) []poolView {
 			weekly:              st.Weekly,
 			fiveHour:            st.FiveHour,
 			other:               st.other,
+			otherWindow:         st.otherWindow,
 			limiting:            st.Limiting,
 			limitingWindow:      st.LimitingWindow,
 			state:               poolStateFor(st.Limiting.fraction),
@@ -173,7 +175,7 @@ func accountStatusFor(pools []poolView, needsToken bool) tuiAccountStatus {
 	usable, usedUp, low := 0, 0, false
 	var geminiUsable, otherUsable bool
 	for _, pool := range pools {
-		if pool.state == poolUsedUp {
+		if pool.state == poolUsedUp || pool.cooldownActive {
 			usedUp++
 			continue
 		}

@@ -290,19 +290,8 @@ func (a *Application) isAdoptableAccountForSessionWithOptions(ctx context.Contex
 	if accounts == nil || strings.TrimSpace(email) == "" {
 		return false
 	}
-	if profileName != "" && len(settings.Profiles) > 0 {
-		if _, ok := settings.Profiles[profileName]; ok {
-			inProfile := false
-			for _, allowedEmail := range scopedEligibleEmails(accounts, settings, profileName, "") {
-				if strings.EqualFold(allowedEmail, email) {
-					inProfile = true
-					break
-				}
-			}
-			if !inProfile {
-				return false
-			}
-		}
+	if !inRecommendationScope(settings, profileName, "", email) {
+		return false
 	}
 	acc, ok := accounts.Get(email)
 	if !ok || accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) || (settings.AutoSwap.ExcludeFreeTier && accountIsFreeTier(acc)) {
@@ -322,7 +311,7 @@ func (a *Application) isAdoptableAccountForSessionWithOptions(ctx context.Contex
 	}
 	staleWindow := candidateStaleWindow(settings)
 	checkModel := need.checksModel(accounts)
-	age, hasSnap := quotaAge(acc, now)
+	age, hasSnap := candidateQuotaAge(acc, now)
 	if settings.AutoSwap.TierPolicy == "same-tier-only" && sessionTierRank >= 0 && accountTierRank(acc) != sessionTierRank {
 		if hasSnap || resolveAccountTier(acc).Class != tierClassUnknown {
 			return false
@@ -352,6 +341,13 @@ func (a *Application) isAdoptableAccountForSessionWithOptions(ctx context.Contex
 			if failure != "" || refreshed == nil {
 				return false
 			}
+			// Refresh may outlive a profile edit. Check membership again before adoption.
+			if profileName != "" {
+				current, err := a.loadSettings()
+				if err != nil || !inRecommendationScope(current, profileName, "", email) {
+					return false
+				}
+			}
 			acc = refreshed
 		}
 		if checkModel && !allowModelFallback {
@@ -365,7 +361,7 @@ func (a *Application) isAdoptableAccountForSessionWithOptions(ctx context.Contex
 			}
 		}
 	}
-	if accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
+	if !freshCandidateQuota(acc, now, staleWindow) || accountIsProtected(acc) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 		return false
 	}
 	if _, ineligAfter := accountEligibility(acc); ineligAfter {
@@ -421,8 +417,8 @@ func (a *Application) tryRestoreLastSwapEmailForSession(ctx context.Context, set
 	if !a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, lastEmail, sessionEmail, profileName, need, allowModelFallback, adoptFloorLowWater, true, now) {
 		return autoSwapOutcome{}, false
 	}
-	acc, ok := accounts.Get(lastEmail)
-	if !ok {
+	acc, settings, err := a.recheckAutoSwapTarget(ctx, sessionEmail, lastEmail, profileName, need, now, allowModelFallback, adoptFloorLowWater)
+	if err != nil {
 		return autoSwapOutcome{}, false
 	}
 	token, err := a.accountToken(ctx, acc)
@@ -629,16 +625,6 @@ func (a *Application) collectAutoSwapCandidates(cfg AutoSwapConfig, accounts *Ac
 func (a *Application) collectAutoSwapCandidatesWithState(cfg AutoSwapConfig, accounts *Accounts, settings AppSettings, state *AutoSwapState, activeEmail, excludeEmail, profileName string, need autoSwapNeed, now time.Time) autoSwapPool {
 	family := need.Family
 	checkModel := need.checksModel(accounts)
-	allowed := map[string]bool{}
-	hasProfileScope := false
-	if profileName != "" && len(settings.Profiles) > 0 {
-		if _, ok := settings.Profiles[profileName]; ok {
-			hasProfileScope = true
-			for _, e := range scopedEligibleEmails(accounts, settings, profileName, "") {
-				allowed[strings.ToLower(e)] = true
-			}
-		}
-	}
 	tierRefEmail := firstString(excludeEmail, activeEmail)
 	activeTierRank := -1
 	if activeAcc, ok := accounts.ByEmail[tierRefEmail]; ok && activeAcc != nil {
@@ -657,7 +643,7 @@ func (a *Application) collectAutoSwapCandidatesWithState(cfg AutoSwapConfig, acc
 		if !isUnadoptedDiskActive && strings.EqualFold(email, activeEmail) {
 			continue
 		}
-		if hasProfileScope && !allowed[strings.ToLower(email)] {
+		if !inRecommendationScope(settings, profileName, "", email) {
 			pool.recordRejected(email, "profile_scope")
 			continue
 		}
@@ -683,7 +669,7 @@ func (a *Application) collectAutoSwapCandidatesWithState(cfg AutoSwapConfig, acc
 			continue
 		}
 		rank := accountTierRank(acc)
-		age, hasSnap := quotaAge(acc, now)
+		age, hasSnap := candidateQuotaAge(acc, now)
 		if cfg.TierPolicy == "same-tier-only" && activeTierRank >= 0 && rank != activeTierRank {
 			if hasSnap || resolveAccountTier(acc).Class != tierClassUnknown {
 				pool.recordRejected(email, "tier_policy")
@@ -879,7 +865,7 @@ func (a *Application) pickVerifiedAutoSwapCandidate(ctx context.Context, cfg Aut
 		if circuitErr != nil {
 			return "", circuitErr
 		}
-		if !ok {
+		if !ok || accountIsProtected(verified) || !freshCandidateQuota(verified, now, staleWindow) {
 			continue
 		}
 		match := modelMatchUnknown
@@ -1015,12 +1001,12 @@ func (a *Application) pickVerifiedFallbackCandidate(
 		if acc == nil {
 			continue
 		}
-		age, hasSnap := quotaAge(acc, now)
+		age, hasSnap := candidateQuotaAge(acc, now)
 		verified, ok, circuitErr := a.verifyCandidateAccount(ctx, cfg, accounts, batch, state, pool.activeTierRank, cand.email, !hasSnap || age > staleWindow, false, &attemptFailures, now)
 		if circuitErr != nil {
 			return "", circuitErr
 		}
-		if !ok {
+		if !ok || accountIsProtected(verified) || !freshCandidateQuota(verified, now, staleWindow) {
 			continue
 		}
 		if wait, hasWait := accountCooldown(verified, now, need.Family); hasWait && wait > 0 {

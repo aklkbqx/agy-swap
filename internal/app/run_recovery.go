@@ -72,18 +72,18 @@ func (a *Application) resolveRunExecutable(settings AppSettings, target string) 
 
 // prepareRunAccounts signs in the requested or bound account before launch.
 // ok is false when the run must stop with code.
-func (a *Application) prepareRunAccounts(ctx context.Context, opts extendedOptions, settings AppSettings) (code int, ok bool) {
+func (a *Application) prepareRunAccounts(ctx context.Context, opts *extendedOptions, settings AppSettings) (code int, ok bool) {
 	err := a.prepareRunAccount(ctx, opts.Account, settings)
 	if err == nil && opts.Account == "" {
-		err = a.prepareBoundRun(ctx, settings, opts.Profile)
+		err = a.prepareBoundRun(ctx, settings, opts)
 	}
 	if err == nil {
 		return 0, true
 	}
 	if errors.Is(err, context.Canceled) {
-		return a.cancelledRunExit(opts, err), false
+		return a.cancelledRunExit(*opts, err), false
 	}
-	return a.extendedError("run now", opts, err), false
+	return a.extendedError("run now", *opts, err), false
 }
 
 // repairRunSessionToken restores StoredActiveEmail's credential on disk when
@@ -1916,17 +1916,6 @@ func (a *Application) poolChangeRevealedViableCandidate(
 		}
 	}
 
-	allowed := map[string]bool{}
-	hasProfileScope := false
-	if profileName != "" && len(settings.Profiles) > 0 {
-		if _, ok := settings.Profiles[profileName]; ok {
-			hasProfileScope = true
-			for _, e := range scopedEligibleEmails(accs, settings, profileName, "") {
-				allowed[strings.ToLower(e)] = true
-			}
-		}
-	}
-
 	activeTierRank := -1
 	if sessionEmail != "" {
 		if activeAcc, ok := accs.Get(sessionEmail); ok && activeAcc != nil {
@@ -1951,7 +1940,7 @@ func (a *Application) poolChangeRevealedViableCandidate(
 			continue
 		}
 		isSelf := sessionEmail != "" && strings.EqualFold(email, sessionEmail)
-		if !isSelf && hasProfileScope && !allowed[strings.ToLower(email)] {
+		if !isSelf && !inRecommendationScope(settings, profileName, "", email) {
 			continue
 		}
 		if !isSelf && accountIsProtected(acc) {

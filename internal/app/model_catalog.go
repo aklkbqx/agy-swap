@@ -196,6 +196,15 @@ func modelCatalogFresh(account Account, now time.Time) bool {
 // withStoredModelCatalog copies the account's stored catalog into a snapshot
 // built without the model list.
 func withStoredModelCatalog(snapshot map[string]any, account Account) map[string]any {
+	if tier := getMap(snapshot["tier"]); tier["aicode"] == true {
+		prior := getMap(account["quota_snapshot"])
+		if getString(getMap(prior["tier"]), "id") == getString(tier, "id") {
+			if candidates, ok := normalizeModelCatalog(prior["quota_models"]); ok {
+				snapshot["quota_models"] = candidates
+			}
+		}
+		return snapshot
+	}
 	if catalog, _, ok := storedModelCatalog(account); ok {
 		snapshot["models"] = catalog
 	}

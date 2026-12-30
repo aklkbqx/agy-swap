@@ -5,6 +5,17 @@ import (
 	"time"
 )
 
+func compactWindowTag(name string) string {
+	switch name {
+	case "daily":
+		return "1d"
+	case "monthly":
+		return "mo"
+	default:
+		return "pln"
+	}
+}
+
 func compactPoolShortName(poolID, winTag string) string {
 	switch poolID {
 	case "gemini":
@@ -62,11 +73,13 @@ func renderCompactPoolResetRow(p palette, shortName string, innerW int) string {
 	return " " + p.Gray + fitVisible(shortName, labelW, p) + p.Reset + " " + muted + note + p.Reset
 }
 
-func tuiHorizonCompactSummaryRow(p palette, lang string, account Account, _ []poolView, _ time.Time) string {
+func (a *Application) tuiHorizonCompactSummaryRow(state *tuiState, lang string, account Account) string {
+	p := a.p
 	if note := accountPositiveModelSummary(account); note != "" {
 		return " " + p.muted() + note + p.Reset
 	}
-	return " " + p.Green + tuiT(lang, "autoswap_armed") + p.Reset
+	mode, _ := a.tuiSwapMode(state, lang)
+	return " " + p.muted() + tuiT(lang, "relay_prefix") + " " + mode + p.Reset
 }
 
 func renderCompactBayStateCard(p palette, lang string, view tuiAccountView, width int) ([]string, bool) {
@@ -82,13 +95,13 @@ func renderCompactBayStateCard(p palette, lang string, view tuiAccountView, widt
 	}
 	if view.needsAttention {
 		return tuiWrapPanelSurface(p, []string{
-			" " + p.Yellow + p.Bold + "△ Needs re-auth" + p.Reset,
+			" " + p.Yellow + p.Bold + "△ " + tuiT(lang, "sign_in") + p.Reset,
 			" " + p.secondary() + "agy-swap add" + p.Reset,
 		}, width, p.Yellow), true
 	}
 	if len(view.pools) == 0 {
 		return tuiWrapPanelSurface(p, []string{
-			" " + p.muted() + "Waiting for quota refresh (r)" + p.Reset,
+			" " + p.muted() + tuiT(lang, "quota_unknown") + " (r)" + p.Reset,
 		}, width, ""), true
 	}
 	return nil, false
@@ -103,9 +116,12 @@ func renderCompactBayPoolRows(p palette, lang string, pools []poolView, innerW, 
 				break
 			}
 			winTag := "wk"
-			if pool.limitingWindow == "5h" {
+			switch {
+			case pool.limitingWindow == "daily" || pool.limitingWindow == "monthly":
+				winTag = compactWindowTag(pool.limitingWindow)
+			case pool.limitingWindow == "5h":
 				winTag = "5h"
-			} else if pool.limitingWindow == "" && !pool.weekly.present && !pool.fiveHour.present {
+			case pool.limitingWindow == "" && !pool.weekly.present && !pool.fiveHour.present:
 				winTag = "pln"
 			}
 			shortName := compactPoolShortName(pool.id, winTag)
@@ -141,7 +157,7 @@ func renderCompactBayPoolRows(p palette, lang string, pools []poolView, innerW, 
 			}
 		}
 		if len(rows) < maxRows && pool.other.present {
-			rows = append(rows, renderCompactPoolWindowRow(p, compactPoolShortName(pool.id, "pln"), pool.other, innerW, now))
+			rows = append(rows, renderCompactPoolWindowRow(p, compactPoolShortName(pool.id, compactWindowTag(pool.otherWindow)), pool.other, innerW, now))
 		}
 	}
 	return rows
@@ -176,7 +192,7 @@ func (a *Application) tuiHorizonCompactBay(state *tuiState, width, maxRows int) 
 	pools := tuiOrderPoolsForBay(state.tweenPools("detail", view.pools, now))
 	rows := renderCompactBayPoolRows(p, lang, pools, innerW, innerMax, now)
 	if innerMax > 2 && len(rows) < innerMax {
-		rows = append(rows, tuiHorizonCompactSummaryRow(p, lang, account, pools, now))
+		rows = append(rows, a.tuiHorizonCompactSummaryRow(state, lang, account))
 	}
 	if len(rows) > innerMax {
 		rows = rows[:innerMax]

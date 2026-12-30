@@ -30,6 +30,7 @@ type HTTPService struct {
 	warnOnce    sync.Once
 	oauthURL    string
 	cloudAPI    string
+	aicodeAPI   string
 	userInfoURL string
 	// skew is Google's clock minus this machine's, in nanoseconds, from the
 	// Date header of the last reply.
@@ -72,6 +73,7 @@ func NewHTTPService(errOut io.Writer) *HTTPService {
 		errOut:      errOut,
 		oauthURL:    oauthTokenURL,
 		cloudAPI:    cloudCodeAPI,
+		aicodeAPI:   aicodeAPI,
 		userInfoURL: "https://www.googleapis.com/oauth2/v1/userinfo",
 	}
 }
@@ -489,7 +491,7 @@ func oauthAuthMethod(decoded map[string]any) string {
 	if decoded == nil {
 		return "consumer"
 	}
-	if strings.TrimSpace(getString(decoded, "wif_provider")) != "" {
+	if strings.TrimSpace(getString(decoded, "wif_provider")) != "" || oauthClientID(decoded) == wifOAuthClientID {
 		return "wif"
 	}
 	if method := strings.ToLower(strings.TrimSpace(getString(decoded, "auth_method"))); method != "" {
@@ -552,15 +554,19 @@ func oauthClientID(decoded map[string]any) string {
 			return value
 		}
 	case []any:
+		// A token can list several audiences. WIF takes precedence in any order.
+		var client string
 		for _, raw := range value {
-			if item, ok := raw.(string); ok {
-				if _, found := oauthClientSecrets[item]; found {
-					return item
-				}
-				if item == wifOAuthClientID {
-					return item
-				}
+			item, _ := raw.(string)
+			if item == wifOAuthClientID {
+				return item
 			}
+			if _, found := oauthClientSecrets[item]; found && client == "" {
+				client = item
+			}
+		}
+		if client != "" {
+			return client
 		}
 	}
 	if decoded != nil && strings.EqualFold(strings.TrimSpace(getString(decoded, "auth_method")), "gcp") {
@@ -721,6 +727,61 @@ func (h *HTTPService) cloudEndpointFor(authMethod string) string {
 		return gcpCloudCodeAPI
 	}
 	return h.cloudAPI
+}
+
+func safeTransportError(method string, err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if errors.Is(urlErr.Err, context.Canceled) {
+			return fmt.Errorf("%s failed: %w", method, context.Canceled)
+		}
+		if errors.Is(urlErr.Err, context.DeadlineExceeded) {
+			return fmt.Errorf("%s failed: %w", method, context.DeadlineExceeded)
+		}
+		if urlErr.Timeout() {
+			return fmt.Errorf("%s failed: timeout", method)
+		}
+		return fmt.Errorf("%s failed: network error", method)
+	}
+	return fmt.Errorf("%s failed: %w", method, err)
+}
+
+func (h *HTTPService) aicodeEndpoint() string {
+	if h == nil {
+		return ""
+	}
+	if h.aicodeAPI != "" {
+		if h.aicodeAPI == aicodeAPI && h.cloudAPI != "" && h.cloudAPI != cloudCodeAPI {
+			return ""
+		}
+		return h.aicodeAPI
+	}
+	if h.cloudAPI != "" && h.cloudAPI != cloudCodeAPI {
+		return ""
+	}
+	return aicodeAPI
+}
+
+func (h *HTTPService) aicodeGet(ctx context.Context, access, method string) (map[string]any, error) {
+	base := h.aicodeEndpoint()
+	if base == "" {
+		return nil, fmt.Errorf("AICode endpoint disabled")
+	}
+	result, status, err := h.jsonRequest(ctx, http.MethodGet, base+method, map[string]string{"Authorization": "Bearer " + access, "User-Agent": cloudUserAgent()}, nil, 15*time.Second, 4*1024*1024)
+	if err != nil {
+		if status != 0 {
+			var statusErr *httpStatusError
+			var body []byte
+			var retryAfter time.Duration
+			if errors.As(err, &statusErr) {
+				body = statusErr.Body
+				retryAfter = statusErr.RetryAfter
+			}
+			return nil, &cloudError{Method: method, Status: status, Body: body, RetryAfter: retryAfter}
+		}
+		return nil, safeTransportError(method, err)
+	}
+	return result, nil
 }
 
 func (h *HTTPService) cloudPost(ctx context.Context, access, method string, body any) (map[string]any, error) {

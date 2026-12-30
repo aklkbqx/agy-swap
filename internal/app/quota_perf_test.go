@@ -691,7 +691,7 @@ func TestAutoSwapStaleCatalogDemotionEnsureProactiveReadyAndNarrowRefresh(t *tes
 	if err := a.store.Save(accsNarrow); err != nil {
 		t.Fatal(err)
 	}
-	a.refreshModelCatalogsForMismatchFor(context.Background(), "active@example.invalid", "Orchestrator (Neon)")
+	a.refreshModelCatalogsForMismatchFor(context.Background(), "active@example.invalid", "Orchestrator (Neon)", "")
 	if got := modelCalls.Load(); got != 1 {
 		t.Fatalf("narrow refresh expected 1 fetchAvailableModels call (only stalemiss), got %d", got)
 	}
@@ -827,7 +827,7 @@ func TestCLILazyTopCandidateAndWatchPollModeAndSettingsWiring(t *testing.T) {
 	mu.Unlock()
 	cwd, _ := os.Getwd()
 	settings.Bindings = []Binding{{Path: cwd, Profile: "work", Mode: "recommend"}}
-	if err := a.prepareBoundRun(context.Background(), settings, ""); err != nil {
+	if err := a.prepareBoundRun(context.Background(), settings, &extendedOptions{}); err != nil {
 		t.Fatalf("prepareBoundRun failed: %v", err)
 	}
 	mu.Lock()

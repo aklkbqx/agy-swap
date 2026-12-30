@@ -554,7 +554,11 @@ func (s *Supervisor) evaluatePane(
 	if breaker.HostOpen || (s.gov != nil && s.gov.State().HostOpen) {
 		return HandoffResult{}, false
 	}
-	needsSwap, exhaustedProvider := paneNeedsSwap(ps, curAcct, provBreaker.Open, s.thresholdPct)
+	threshold := s.thresholdPct
+	if ps.SwitchOutPct != nil {
+		threshold = *ps.SwitchOutPct
+	}
+	needsSwap, exhaustedProvider := paneNeedsSwap(ps, curAcct, provBreaker.Open, threshold)
 	if ps.BreakerOpen && s.gov != nil {
 		reason := ps.BreakerReason
 		if reason == "" {
@@ -594,7 +598,7 @@ func (s *Supervisor) evaluatePane(
 
 	// 1. Try same-provider Sticky + Fill-First switch if provider isn't exhausted/broken.
 	if !exhaustedProvider && !provBreaker.Open {
-		nextAcct := bestAlternativeAccount(ps, curAcct, s.thresholdPct)
+		nextAcct := bestAlternativeAccount(ps, curAcct, threshold)
 		if nextAcct != "" {
 			res, err := s.executeHandoffLocked(ctx, HandoffRequest{
 				TerminalID:     term.EffectiveID(),
@@ -618,7 +622,7 @@ func (s *Supervisor) evaluatePane(
 			continue
 		}
 		cand, exists := byProvider[nextProv]
-		if !exists || !cand.Available || cand.RecommendedID == "" {
+		if !exists || !cand.Available || cand.RecommendedID == "" || (cand.ID == "agy" && cand.Stale) {
 			continue
 		}
 		if !hasHealthyAccountAbove(cand, s.thresholdPct) {
@@ -657,6 +661,15 @@ func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bo
 	if breakerOpen || ps.BreakerOpen {
 		return true, true
 	}
+	if ps.ID == "agy" && ps.Stale {
+		return false, false
+	}
+	if ps.SwitchOutPct != nil {
+		thresholdPct = *ps.SwitchOutPct
+		if thresholdPct <= 0 {
+			return false, false
+		}
+	}
 	var curRem *float64
 	matched := false
 	for _, acc := range ps.Accounts {
@@ -664,6 +677,9 @@ func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bo
 			matched = true
 			if acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify {
 				return false, true
+			}
+			if ps.ID == "agy" && acc.Stale && acc.Eligible {
+				return false, false
 			}
 			curRem = acc.RemainingPct
 			if !acc.Eligible || acc.Health == providers.HealthLimited || acc.Health == providers.HealthReauth {
@@ -686,7 +702,7 @@ func paneNeedsSwap(ps providers.ProviderSnapshot, curAcct string, breakerOpen bo
 
 func hasHealthyAccountAbove(ps providers.ProviderSnapshot, floor float64) bool {
 	for _, acc := range ps.Accounts {
-		if !acc.Eligible || acc.Protected || acc.Disabled ||
+		if acc.SkipRecommendation || !acc.Eligible || acc.Protected || acc.Disabled ||
 			acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify || acc.Health == providers.HealthReauth {
 			continue
 		}
@@ -703,7 +719,7 @@ func bestAlternativeAccount(ps providers.ProviderSnapshot, curAcct string, floor
 		if strings.EqualFold(acc.ID, curAcct) || strings.EqualFold(acc.Alias, curAcct) {
 			continue
 		}
-		if !acc.Eligible || acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify || acc.Health == providers.HealthReauth {
+		if acc.SkipRecommendation || !acc.Eligible || acc.Health == providers.HealthSuspended || acc.Health == providers.HealthVerify || acc.Health == providers.HealthReauth {
 			continue
 		}
 		if acc.RemainingPct != nil && *acc.RemainingPct <= floor {

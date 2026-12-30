@@ -306,10 +306,10 @@ func fetchLocalHubQuota(ctx context.Context, home, expectedEmail string) (map[st
 		if tierID == "" {
 			tierID, tierName = "unknown", "Antigravity"
 		}
-		tierMap := map[string]any{"id": tierID, "name": tierName}
-		if tierSource != "" {
-			tierMap["source"] = tierSource
+		if tierSource == "" {
+			tierSource = "hub"
 		}
+		tierMap := map[string]any{"id": tierID, "name": tierName, "source": tierSource, "hub": true}
 		if hasPaid {
 			tierMap["paid"] = tierPaid
 		}

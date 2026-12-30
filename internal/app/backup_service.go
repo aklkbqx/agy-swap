@@ -15,8 +15,9 @@ import (
 const maxBackupBytes = 64 * 1024 * 1024
 
 type backupContents struct {
-	accounts *Accounts
-	settings *AppSettings
+	accounts    *Accounts
+	settings    *AppSettings
+	rawSettings json.RawMessage
 }
 
 // isExcludedFromBackupExport reports whether path names a machine-local MCP
@@ -92,17 +93,14 @@ func readBackup(path, passphrase string) (*backupContents, error) {
 	}
 	contents := &backupContents{accounts: accounts}
 	if len(document.Settings) > 0 {
-		var settings AppSettings
 		if string(document.Settings) == "null" {
 			return nil, errors.New("backup settings must be an object")
 		}
-		if decodeErr := json.Unmarshal(document.Settings, &settings); decodeErr != nil {
-			return nil, decodeErr
-		}
-		settings, err = normalizeSettings(settings)
+		settings, _, err := decodePreferences(document.Settings, nil)
 		if err != nil {
 			return nil, err
 		}
+		contents.rawSettings = document.Settings
 		contents.settings = &settings
 	}
 	return contents, nil
@@ -268,6 +266,10 @@ func (a *Application) importBackup(ctx context.Context, path, passphrase string,
 		settings := *contents.settings
 		if merge {
 			current, err := s.readSettingsUnlocked()
+			if err != nil {
+				return rollback(err)
+			}
+			settings, _, err = decodePreferences(contents.rawSettings, &current)
 			if err != nil {
 				return rollback(err)
 			}

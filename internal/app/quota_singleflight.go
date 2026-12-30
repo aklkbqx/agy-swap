@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-const geminiModelHintTTL = 6 * time.Hour
+const (
+	geminiModelHintTTL     = 6 * time.Hour
+	unifiedFallbackMemoTTL = 10 * time.Minute
+)
 
 func (q *QuotaService) memoTTL() time.Duration {
 	if q == nil {
@@ -62,43 +65,77 @@ func (q *QuotaService) setConcurrency(n int) {
 	q.mu.Unlock()
 }
 
-func (q *QuotaService) rememberedProject(account Account, email string) (quotaProject, bool) {
-	ttl := q.memoTTL()
-	now := q.clock()
-	q.mu.Lock()
-	memo, ok := q.projects[email]
-	q.mu.Unlock()
-	if ok {
-		if age := now.Sub(memo.at); age >= 0 && age < ttl && (memo.project != "" || memo.unified) && memo.tier != nil && memo.tierSource != "" {
-			return memo, true
-		}
+func projectMemoKey(email string) string {
+	if norm := normalizeEmail(email); norm != "" {
+		return norm
 	}
-	if cached := getMap(account["cloud_project_cache"]); cached != nil {
-		proj := strings.TrimSpace(getString(cached, "project_id"))
-		unified, _ := cached["unified"].(bool)
-		tier := getMap(cached["tier"])
-		tierSource := cleanText(getString(cached, "tier_source"))
-		tierPaid, hasPaid := cached["paid"].(bool)
-		tierTrial := tierMapIsTrial(tier) || tierMapIsTrial(cached)
-		if tierTrial {
-			tierPaid = false
-		} else if !hasPaid && tier != nil {
-			tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current"
-		}
-		if cachedAt, err := parseUTC(getString(cached, "cached_at")); err == nil {
-			if age := now.Sub(cachedAt); age >= 0 && age < ttl && (proj != "" || unified) && tier != nil && tierSource != "" {
-				m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, unified: unified, at: cachedAt}
-				q.mu.Lock()
-				if q.projects == nil {
-					q.projects = map[string]quotaProject{}
-				}
-				q.projects[email] = m
-				q.mu.Unlock()
-				return m, true
+	return email
+}
+
+func (q *QuotaService) memoAllowed(memo quotaProject, age time.Duration, ttl time.Duration) bool {
+	if age < 0 || age >= ttl || (memo.project == "" && !memo.unified) || memo.tier == nil || memo.tierSource == "" {
+		return false
+	}
+	if memo.aicode && q.http != nil && q.http.aicodeEndpoint() == "" {
+		return false
+	}
+	if memo.unified && !memo.aicode {
+		// Re-probe legacy v3.2.1 unified caches and fallbacks on a shorter TTL
+		// once AICode is enabled so accounts auto-heal without hitting AICode
+		// on every single refresh.
+		if oneOf(memo.tierSource, "current", "fallback") && age >= min(ttl, unifiedFallbackMemoTTL) {
+			if memo.tierSource == "fallback" || (q.http != nil && q.http.aicodeEndpoint() != "") {
+				return false
 			}
 		}
 	}
-	return quotaProject{}, false
+	return true
+}
+
+func (q *QuotaService) rememberedProject(account Account, email string) (quotaProject, bool) {
+	ttl := q.memoTTL()
+	now := q.clock()
+	key := projectMemoKey(email)
+	cached := getMap(account["cloud_project_cache"])
+	cachedAt, err := parseUTC(getString(cached, "cached_at"))
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	// A store-backed unified account without its memo may have been
+	// invalidated by another process after an authorization failure.
+	if memo, ok := q.projects[key]; ok && memo.aicode && q.store != nil && cached == nil {
+		delete(q.projects, key)
+		return quotaProject{}, false
+	}
+	// The account may have been reloaded after a different process forced a
+	// license refresh. On equal timestamps the persisted choice wins.
+	if memo, ok := q.projects[key]; ok && (err != nil || cachedAt.After(now) || memo.at.After(cachedAt)) && q.memoAllowed(memo, now.Sub(memo.at), ttl) {
+		return memo, true
+	}
+	if err != nil || cachedAt.After(now) {
+		return quotaProject{}, false
+	}
+	proj := strings.TrimSpace(getString(cached, "project_id"))
+	unified, _ := cached["unified"].(bool)
+	aicode, _ := cached["aicode"].(bool)
+	tier := getMap(cached["tier"])
+	tierSource := cleanText(getString(cached, "tier_source"))
+	tierPaid, hasPaid := cached["paid"].(bool)
+	tierTrial := tierMapIsTrial(tier) || tierMapIsTrial(cached)
+	if tierTrial {
+		tierPaid = false
+	} else if !hasPaid && tier != nil {
+		tierPaid = !isFreeTierID(getString(tier, "id")) && tierSource != "current" && tierSource != "fallback"
+	}
+	m := quotaProject{project: proj, tier: deepCopyMap(tier), tierSource: tierSource, tierPaid: tierPaid, tierTrial: tierTrial, unified: unified, aicode: aicode, at: cachedAt}
+	if !q.memoAllowed(m, now.Sub(cachedAt), ttl) {
+		delete(q.projects, key)
+		return quotaProject{}, false
+	}
+	if q.projects == nil {
+		q.projects = map[string]quotaProject{}
+	}
+	q.projects[key] = m
+	return m, true
 }
 
 func deepCopyMap(m map[string]any) map[string]any {
@@ -115,16 +152,18 @@ func deepCopyMap(m map[string]any) map[string]any {
 func (q *QuotaService) rememberProject(account Account, email string, memo quotaProject) {
 	now := q.clock().UTC()
 	memo.at = now
+	key := projectMemoKey(email)
 	q.mu.Lock()
 	if q.projects == nil {
 		q.projects = map[string]quotaProject{}
 	}
-	q.projects[email] = memo
+	q.projects[key] = memo
 	q.mu.Unlock()
 	if account != nil && (memo.project != "" || memo.unified) && memo.tier != nil {
 		account["cloud_project_cache"] = map[string]any{
 			"project_id":  memo.project,
 			"unified":     memo.unified,
+			"aicode":      memo.aicode,
 			"tier":        deepCopyMap(memo.tier),
 			"tier_source": memo.tierSource,
 			"paid":        memo.tierPaid,
@@ -135,8 +174,9 @@ func (q *QuotaService) rememberProject(account Account, email string, memo quota
 }
 
 func (q *QuotaService) forgetProject(account Account, email string) {
+	key := projectMemoKey(email)
 	q.mu.Lock()
-	delete(q.projects, email)
+	delete(q.projects, key)
 	q.mu.Unlock()
 	if account != nil {
 		delete(account, "cloud_project_cache")
@@ -242,20 +282,21 @@ func accountBackoffUntil(account Account) time.Time {
 	return ts
 }
 
-// shouldForgetProject reports whether err indicates a permanent project-invalid
-// or 403 eligibility response. Transient 429/5xx/network errors retain the 24h cache.
-func shouldForgetProject(err error) bool {
+// shouldForgetProjectFor reports whether err indicates a permanent
+// project-invalid, 403 eligibility, or (for AICode memos) 404 response.
+// Transient 429/5xx/network errors retain the cached memo.
+func shouldForgetProjectFor(err error, isAICode bool) bool {
 	var ineligible *eligibilityError
 	if errors.As(err, &ineligible) {
 		return true
 	}
 	var cloud *cloudError
 	if errors.As(err, &cloud) {
-		return cloud.Status == http.StatusBadRequest || cloud.Status == http.StatusForbidden
+		return cloud.Status == http.StatusBadRequest || cloud.Status == http.StatusForbidden || (isAICode && cloud.Status == http.StatusNotFound)
 	}
 	var httpErr *httpStatusError
 	if errors.As(err, &httpErr) {
-		return httpErr.Status == http.StatusBadRequest || httpErr.Status == http.StatusForbidden
+		return httpErr.Status == http.StatusBadRequest || httpErr.Status == http.StatusForbidden || (isAICode && httpErr.Status == http.StatusNotFound)
 	}
 	return false
 }
@@ -355,19 +396,25 @@ func (q *QuotaService) reloadedFreshSnapshot(account Account, email string) (map
 }
 
 func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Account, email string, allowOnboard, forceModels bool) (snapshot map[string]any, hitHub, skippedHTTP bool, err error) {
-	if !allowOnboard && !forceModels && q.diagnostics == nil && strings.TrimSpace(q.localHubHome) != "" {
+	return q.fetchEmailSingleflightOptions(ctx, account, email, allowOnboard, forceModels, false)
+}
+
+func (q *QuotaService) fetchEmailSingleflightOptions(ctx context.Context, account Account, email string, allowOnboard, forceModels, clearProjectCache bool) (snapshot map[string]any, hitHub, skippedHTTP bool, err error) {
+	if !allowOnboard && !forceModels && !clearProjectCache && q.diagnostics == nil && strings.TrimSpace(q.localHubHome) != "" {
 		activeEmail := ""
 		if q.activeHint != nil {
 			activeEmail = q.activeHint()
 		}
-		if snap, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, email, activeEmail); ok {
-			full := withStoredModelCatalog(snap, account)
-			q.noteRead(email, nil)
-			delete(account, "backoff_until")
-			if q.store != nil && ctx.Err() == nil {
-				q.flushSingleHotEntry(email, account, full, false, time.Time{}, true, false)
+		if hub, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, email, activeEmail); ok {
+			if snap, usable := checkedHubSnapshot(account, hub); usable {
+				full := withStoredModelCatalog(snap, account)
+				q.noteRead(email, nil)
+				delete(account, "backoff_until")
+				if q.store != nil && ctx.Err() == nil {
+					q.flushSingleHotEntry(email, account, full, false, time.Time{}, true, false)
+				}
+				return full, true, false, nil
 			}
-			return full, true, false, nil
 		}
 	}
 	if configDir := q.refreshLockDir(); configDir != "" && email != "" {
@@ -392,9 +439,11 @@ func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Accou
 			}
 		}
 	}
-	hadProj := getMap(account["cloud_project_cache"]) != nil
+	prevPC := getMap(account["cloud_project_cache"])
+	hadProj := prevPC != nil
+	hadAICode, _ := prevPC["aicode"].(bool)
 	hadBackoff := getString(account, "backoff_until") != "" || !q.persistedBackoffUntil(email).IsZero()
-	snap, fetchErr := q.fetchCloudWithOptions(ctx, account, email, allowOnboard, forceModels)
+	snap, fetchErr := q.fetchCloudWithOptionsClearProject(ctx, account, email, allowOnboard, forceModels, clearProjectCache)
 	backoffUntil, hasBackoff := q.noteRead(email, fetchErr)
 	if fetchErr == nil && hadBackoff {
 		delete(account, "backoff_until")
@@ -408,7 +457,9 @@ func (q *QuotaService) fetchEmailSingleflight(ctx context.Context, account Accou
 		}
 	}
 	if q.store != nil && ctx.Err() == nil {
-		clearProj := fetchErr != nil && (shouldForgetProject(fetchErr) || (hadProj && getMap(account["cloud_project_cache"]) == nil))
+		nextPC := getMap(account["cloud_project_cache"])
+		downgradedAICode := fetchErr == nil && hadAICode && nextPC != nil && nextPC["aicode"] != true
+		clearProj := (fetchErr != nil && (shouldForgetProjectFor(fetchErr, hadAICode) || (hadProj && nextPC == nil))) || downgradedAICode
 		q.flushSingleHotEntry(email, account, snap, clearProj, backoffUntil, hasBackoff, fetchErr == nil)
 	}
 	return snap, false, false, fetchErr
@@ -442,9 +493,12 @@ func buildHotCacheUpdateFromAccount(account Account, snapshot map[string]any, cl
 	}
 	if clearProj {
 		upd.ClearProjectCache = true
-	} else if pc := getMap(account["cloud_project_cache"]); pc != nil {
-		upd.CloudProjectCache = deepCopyMap(pc)
-		upd.HasProjectCache = true
+	}
+	if !clearProj || snapshot != nil {
+		if pc := getMap(account["cloud_project_cache"]); pc != nil {
+			upd.CloudProjectCache = deepCopyMap(pc)
+			upd.HasProjectCache = true
+		}
 	}
 	if snapshot != nil && updateModelHints {
 		ga := strings.TrimSpace(getString(account, "gemini_absent_in_models"))

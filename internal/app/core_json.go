@@ -15,6 +15,8 @@ type coreAccountJSON struct {
 	Tier               string           `json:"tier,omitempty"`
 	Paid               bool             `json:"paid"`
 	Trial              bool             `json:"trial"`
+	Unified            bool             `json:"unified,omitempty"`
+	TierUnverified     bool             `json:"tier_unverified,omitempty"`
 	Active             bool             `json:"active"`
 	Protected          bool             `json:"protected,omitempty"`
 	Suspended          bool             `json:"suspended,omitempty"`
@@ -48,6 +50,8 @@ func (a *Application) buildCoreAccountJSON(account Account, slot int, email, act
 		Tier:           accountTierDisplayLabel(account),
 		Paid:           tierInfo.Paid,
 		Trial:          tierInfo.Trial,
+		Unified:        tierInfo.Unified,
+		TierUnverified: tierInfo.UnifiedFallback,
 		Active:         strings.EqualFold(active, email),
 		Protected:      accountIsProtected(account),
 		Suspended:      suspended,
@@ -61,30 +65,37 @@ func (a *Application) buildCoreAccountJSON(account Account, slot int, email, act
 	if snap := getMap(account["quota_snapshot"]); snap != nil {
 		item.ObservedAt = getString(snap, "observed_at")
 	}
-	if rem, group, reset, known := snapshotMinimum(account); known {
+	if rem, group, _, known := snapshotMinimumAt(account, now); known {
 		r := rem
 		item.RemainingPct = &r
-		item.UsableRemainingPct = &r
 		item.LimitingPool = group
-		if !reset.IsZero() {
-			item.EarliestResetAt = isoTime(reset)
-		}
+	}
+	if reset, ok := nextQuotaReset(account, now); ok {
+		item.EarliestResetAt = isoTime(reset)
+	}
+	stateByID := map[string]effectivePoolState{}
+
+	for _, st := range effectivePoolResetStates(account, now) {
+		stateByID[st.ID] = st
+
 	}
 	if bestUsable, usableKnown := bestUsableSharedPoolRemainingPctAt(account, now); usableKnown {
 		u := bestUsable
 		item.UsableRemainingPct = &u
+
 	}
 	for _, rg := range quotaGroups(account) {
 		g := getMap(rg)
 		gid := getString(g, "id")
 		gname := getString(g, "name")
+		st, hasState := stateByID[strings.ToLower(cleanText(gid))]
 		for _, rb := range getSlice(g["buckets"]) {
 			b := getMap(rb)
 			frac, ok := getFloat(b["remaining_fraction"])
 			if !ok {
 				continue
 			}
-			item.Pools = append(item.Pools, map[string]any{
+			poolEntry := map[string]any{
 				"group_id":           gid,
 				"group_name":         gname,
 				"id":                 getString(b, "id"),
@@ -93,7 +104,20 @@ func (a *Application) buildCoreAccountJSON(account Account, slot int, email, act
 				"remaining_fraction": frac,
 				"remaining_pct":      frac * 100,
 				"reset_at":           getString(b, "reset_at"),
-			})
+			}
+			if est, _ := b["reset_estimated"].(bool); est {
+				poolEntry["reset_estimated"] = true
+			}
+			if hasState && st.CooldownActive {
+				poolEntry["cooldown_active"] = true
+				if st.CooldownReason != "" {
+					poolEntry["cooldown_reason"] = st.CooldownReason
+				}
+				if !st.CooldownUntil.IsZero() {
+					poolEntry["cooldown_until"] = isoTime(st.CooldownUntil)
+				}
+			}
+			item.Pools = append(item.Pools, poolEntry)
 		}
 	}
 	return item
@@ -140,7 +164,12 @@ func (a *Application) cmdListJSON(ctx context.Context, args cliArgs, isLimits bo
 	var warnings []string
 	if accounts.Len() > 0 && (args.refresh || isLimits) {
 		a.applyQuotaSettings(settings)
-		failures := a.quota.Refresh(ctx, accounts, args.refresh, nil)
+		var failures map[string]string
+		if args.force && isLimits {
+			failures = a.quota.RefreshForceProject(ctx, accounts, nil)
+		} else {
+			failures = a.quota.Refresh(ctx, accounts, args.refresh, nil)
+		}
 		for email, failure := range failures {
 			warnings = append(warnings, email+": "+failure)
 		}
@@ -274,7 +303,7 @@ func (a *Application) cmdNextJSON(ctx context.Context, args cliArgs) int {
 		settings.Policy.Name = "round-robin"
 	}
 	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
-	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, true, false, false)
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, false, false)
 	if failure := failures["store"]; failure != "" {
 		return a.coreJSONErr("next", errors.New(failure))
 	}
@@ -294,7 +323,10 @@ func (a *Application) cmdNextJSON(ctx context.Context, args cliArgs) int {
 	if !ok {
 		return a.coreJSONErr("next", errors.New("no eligible account with fresh quota"))
 	}
-	nextAcc := accounts.ByEmail[choice.Email]
+	nextAcc, err := a.recheckRecommendation(ctx, choice.Email, "", args.family, "", false)
+	if err != nil {
+		return a.coreJSONErr("next", err)
+	}
 	token, tokenErr := a.accountToken(ctx, nextAcc)
 	if tokenErr != nil {
 		return a.coreJSONErr("next", tokenErr)

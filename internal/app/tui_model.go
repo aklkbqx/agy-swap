@@ -246,6 +246,9 @@ func (s *tuiState) focusActiveInitial(email string) bool {
 }
 
 func (s *tuiState) accountNeedsAttention(email string) (bool, string) {
+	if s.accounts != nil && isAccountReauthRequired(s.accounts.ByEmail[email]) {
+		return true, "token requires sign-in"
+	}
 	if s.accounts != nil && s.vault != nil {
 		if account, ok := s.accounts.ByEmail[email]; ok {
 			ref := getString(account, "secret_ref")

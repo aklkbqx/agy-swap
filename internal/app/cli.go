@@ -120,7 +120,6 @@ func (a *Application) Run(ctx context.Context, argv []string) int {
 		return a.cmdWatchdog(cmdCtx, argv[1:])
 	}
 	if isExtendedCommand(argv) {
-		a.syncQuotaSettings()
 		var cmdCtx context.Context
 		var stopSignals context.CancelFunc
 		if extendedCommandExcludesInterrupt(argv) {
@@ -249,7 +248,7 @@ func (a *Application) printUsage(w io.Writer) {
                 [--switch] [--remove ACCOUNT] [--status] [--logout]
                 [--verbose]
                 {add,list,limits,logout,next,switch,remove,status,verify,update,version,limit,
-                 doctor,config,alias,tag,profile,bind,unbind,recommend,statusline,click-handler,click-debug,watch,
+                 doctor,config,quota,alias,tag,profile,bind,unbind,recommend,statusline,click-handler,click-debug,watch,
                  history,logs,stats,forecast,backup,metrics,completion,account,target,run,sessions,auto-swap,serve,recover,watchdog,install-agy,colab,donate} ...
 
 Minimal Multi-Account Switcher for Google Antigravity CLI (agy)
@@ -271,6 +270,8 @@ commands:
 extended commands:
   doctor             Check storage, credentials, vault, and platform readiness
   config             Manage versioned configuration (show/set/reset)
+  config check       Check saved preferences and defaults without changing them
+  quota explain      Explain cached limits [--account ACCOUNT] [--family FAMILY]
   alias/tag          Create account aliases and searchable tags
   profile/bind        Define project profiles and directory bindings
   recommend          Explain the safest account choice; --apply is opt-in
@@ -278,13 +279,15 @@ extended commands:
   click-handler       Manage silent OS handler for agy-swap:// statusline clicks
   click-debug         Inspect live click-to-switch state and sanitized debug trace (--clear)
   watch/history       Poll quota, notify on thresholds, and inspect bounded history
-  stats/forecast      Summarize history and show reset forecasts
+  stats               Summarize history
+  forecast            Show reset times by pool [ACCOUNT] [--refresh]
   backup/metrics      Export/import backups and expose local Prometheus metrics
   target              Check experimental CLI/IDE target adapters
   run                 Launch a configured CLI target (e.g. 'agy-swap run -c', '--auto-swap')
   sessions            List active/idle local agy sessions and macOS session budget
   logs                Show recent supervisor diagnostic journal events
   auto-swap           Manage auto-swap and circuit breaker (enable|disable|status|sessions|reset)
+  auto-swap simulate  Preview a switch offline [--profile NAME] [--family FAMILY] [--model MODEL]
   serve               Run the loopback multi-provider swap daemon ('serve plist' prints LaunchAgent XML)
   recover             Resume interrupted SysHold agy sessions with slot cap & crash breaker
   watchdog            Monitor macOS memory pressure and park idle sessions before OOM

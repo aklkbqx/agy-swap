@@ -478,3 +478,26 @@ func TestSupervisorOpenProviderBreakerFailsOverChainAndChecksHCAvailability(t *t
 		t.Fatalf("double env wrapping or unexpected merge: %v", wrapped)
 	}
 }
+
+func TestPolicyStaleQuotaCannotTriggerHandoff(t *testing.T) {
+	ps := providers.ProviderSnapshot{ID: "agy", Accounts: []providers.AccountSnapshot{{ID: "active", Eligible: true, Active: true, Stale: true, Health: providers.HealthLimited, RemainingPct: providers.FloatPtr(0)}}}
+	if swap, _ := paneNeedsSwap(ps, "active", false, 5); swap {
+		t.Error("stale headroom triggered handoff")
+	}
+	ps.Accounts[0].Stale = false
+	ps.Stale = true
+	if swap, _ := paneNeedsSwap(ps, "active", false, 5); swap {
+		t.Error("stale provider triggered handoff")
+	}
+	ps.Stale = false
+	for _, threshold := range []float64{0, 2, 5} {
+		ps.SwitchOutPct = providers.FloatPtr(threshold)
+		ps.Accounts[0].Health = providers.HealthLow
+		for _, pct := range []float64{threshold, threshold + 1} {
+			ps.Accounts[0].RemainingPct = providers.FloatPtr(pct)
+			if swap, _ := paneNeedsSwap(ps, "active", false, 5); swap != (threshold > 0 && pct <= threshold) {
+				t.Errorf("threshold %.0f at %.0f swap=%v", threshold, pct, swap)
+			}
+		}
+	}
+}

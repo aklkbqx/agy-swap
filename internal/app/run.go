@@ -156,7 +156,10 @@ func (a *Application) prepareRunAccountWithManual(ctx context.Context, target st
 	if email == "" {
 		return errors.New("account not found")
 	}
-	account := accounts.ByEmail[email]
+	return a.switchRunAccount(ctx, email, accounts.ByEmail[email], recordManual)
+}
+
+func (a *Application) switchRunAccount(ctx context.Context, email string, account Account, recordManual bool) error {
 	token, err := a.accountToken(ctx, account)
 	if err != nil {
 		return fmt.Errorf("read account credential: %w", err)
@@ -348,7 +351,7 @@ func (a *Application) cmdRunNow(ctx context.Context, opts extendedOptions, posit
 	if err != nil {
 		return a.extendedError("run now", opts, err)
 	}
-	if code, ok := a.prepareRunAccounts(ctx, opts, settings); !ok {
+	if code, ok := a.prepareRunAccounts(ctx, &opts, settings); !ok {
 		return code
 	}
 
@@ -1061,14 +1064,15 @@ func renderBoundProfilePrompt(p palette, profileName, email string, acc Account,
 // (without editing settings); automatic switching requires
 // policy.allow_apply=true and never forces a switch when the user cancels or
 // accounts never changes the session. An explicit --account takes precedence.
-func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings, profileName string) error {
+func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings, opts *extendedOptions) error {
 	path, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	binding := resolveBinding(settings, path)
-	if profileName != "" {
-		binding = Binding{Profile: profileName, Mode: "prompt"}
+	explicit := opts.Profile != ""
+	if explicit {
+		binding = Binding{Profile: opts.Profile, Mode: "prompt"}
 	}
 	if binding.Profile == "" || binding.Mode == "disabled" {
 		return nil
@@ -1076,6 +1080,8 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 	if _, ok := settings.Profiles[binding.Profile]; !ok {
 		return errors.New("bound profile not found")
 	}
+	// Carry the effective scope through recovery and model fallback.
+	opts.Profile = binding.Profile
 	accounts, err := a.store.Load(true)
 	if err != nil {
 		return err
@@ -1085,7 +1091,7 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 	if a.credentials != nil {
 		active = a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 	}
-	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, binding.Profile, "", "", false, false, false, true)
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, binding.Profile, "", "", false, false, true)
 	if failure := failures["store"]; failure != "" {
 		return errors.New(failure)
 	}
@@ -1117,6 +1123,22 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 	if binding.Mode == "recommend" {
 		return nil
 	}
+	apply := func() error {
+		if !explicit {
+			current, err := a.loadSettings()
+			if err != nil {
+				return err
+			}
+			if resolveBinding(current, path) != binding {
+				return errors.New("directory binding changed before switch")
+			}
+		}
+		chosen, err := a.recheckRecommendation(ctx, email, binding.Profile, "", "", binding.Mode == "auto")
+		if err != nil {
+			return err
+		}
+		return a.switchRunAccount(ctx, email, chosen, binding.Mode != "auto")
+	}
 	if binding.Mode == "auto" {
 		if !settings.Policy.AllowApply {
 			return errors.New("automatic binding requires policy.allow_apply=true")
@@ -1147,7 +1169,7 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 					fmt.Fprint(a.Out, renderRunReceipt(p, runToneInfo, "Keeping current account.", nil, width, ascii))
 					return nil
 				}
-				return a.prepareRunAccountWithManual(ctx, email, settings, true)
+				return apply()
 			}
 			if !errors.Is(promptErr, errInlinePromptNotTTY) {
 				return promptErr
@@ -1163,5 +1185,5 @@ func (a *Application) prepareBoundRun(ctx context.Context, settings AppSettings,
 			return nil
 		}
 	}
-	return a.prepareRunAccountWithManual(ctx, email, settings, binding.Mode != "auto")
+	return apply()
 }

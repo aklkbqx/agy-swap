@@ -550,7 +550,7 @@ func TestTUICompactTallViewportKeepsSelectedDetail(t *testing.T) {
 	state := newTUIState(accounts, "user@example.com")
 	lines := a.tuiLines(state, 58, 24)
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{"user@example.com", "Gem wk", "C/G wk", "Auto-swap armed"} {
+	for _, want := range []string{"user@example.com", "Gem wk", "C/G wk", "Auto-swap OFF"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("compact tall viewport missing %q: %q", want, lines)
 		}

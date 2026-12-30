@@ -52,13 +52,24 @@ func tuiResetText(limit poolLimit, now time.Time) string {
 	return "refresh due"
 }
 
+func (pool poolView) otherLabel(lang string) string {
+	switch pool.otherWindow {
+	case "daily":
+		return tuiT(lang, "window_daily")
+	case "monthly":
+		return tuiT(lang, "window_monthly")
+	default:
+		return tuiT(lang, "window_plan")
+	}
+}
+
 // tuiLimitCaption sits under the big figure and names what the percentage is
 // of: the limit that is tighter, or the one that is used up.
 func tuiLimitCaption(pool poolView) string {
 	window := map[string]string{"weekly": "weekly", "5h": "5-hour"}[pool.limitingWindow]
 	if window == "" {
 		// Unified plans report one "plan" limit instead of named windows.
-		window = "plan"
+		window = firstString(pool.limitingWindow, "plan")
 	}
 	if pool.state == poolUsedUp {
 		return "% left · " + window + " limit used up"
@@ -141,7 +152,7 @@ func tuiPoolPanelScaled(p palette, pool poolView, now time.Time, width int, digi
 		if pool.weekly.present || pool.fiveHour.present {
 			blank(&lines, pad)
 		}
-		limit("Plan", pool.other, pool.fiveHour)
+		limit(pool.otherLabel("en"), pool.other, pool.fiveHour)
 	}
 	switch {
 	case pool.state == poolUsedUp && pool.backIn > 0:
@@ -190,7 +201,7 @@ func tuiPoolInlineLines(p palette, pool poolView, now time.Time, width int) []st
 		rowsRight = append(rowsRight, fmt.Sprintf("%-8s", "5-hour")+p.Gray+"paused"+p.Reset, strings.Repeat(" ", 8)+p.Gray+"until weekly resets"+p.Reset)
 	}
 	if pool.other.present {
-		limit("Plan", pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
+		limit(pool.otherLabel("en"), pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
 	}
 	for i := 0; i < 4; i++ {
 		left := strings.Repeat(" ", digitWidth)
@@ -282,7 +293,7 @@ func tuiPoolCompactLines(p palette, pool poolView, now time.Time, width int) []s
 		}
 	}
 	if pool.other.present {
-		limit("Plan", pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
+		limit(pool.otherLabel("en"), pool.other, pool.limitingWindow != "weekly" && pool.limitingWindow != "5h")
 	}
 	return lines
 }
@@ -429,10 +440,13 @@ func formatHorizonBayRail(p palette, lang string, pool poolView, lim poolLimit, 
 	}
 	label := tuiT(lang, "win_5h")
 	winLabel := tuiT(lang, "win_5h_label")
-	if isWeekly {
+	switch {
+	case isWeekly:
 		label = tuiT(lang, "win_wk")
 		winLabel = tuiT(lang, "win_wk_label")
-	} else if pool.limitingWindow == "" && !pool.fiveHour.present && !pool.weekly.present && pool.other.present {
+	case !pool.fiveHour.present && pool.other.present && pool.otherWindow != "" && pool.otherWindow != "plan":
+		label, winLabel = compactWindowTag(pool.otherWindow), pool.otherLabel(lang)
+	case pool.limitingWindow == "" && !pool.fiveHour.present && !pool.weekly.present && pool.other.present:
 		label, winLabel = "plan", "plan"
 	}
 	if (isWeekly && pool.weeklyResetPassed) || (!isWeekly && pool.fiveHourResetPassed) {
@@ -552,6 +566,9 @@ func renderHorizonBayColumn(p palette, lang string, pool poolView, colW int, sho
 		if roInfo != "" {
 			rightRows[1] = "   " + roInfo
 		}
+	}
+	if pool.other.present && pool.limitingWindow == pool.otherWindow && (pool.weekly.present || pool.fiveHour.present) {
+		rightRows[1] = muted + "   " + pool.otherLabel(lang) + " · " + poolPercent(pool.other.fraction) + p.Reset
 	}
 	var catalogNoteRow string
 	switch {
@@ -853,14 +870,14 @@ func (a *Application) tuiHorizonDesktopBay(state *tuiState, width, maxRows int) 
 
 	email, account, ok := state.selectedAccount()
 	if !ok {
-		msg := p.muted() + "Select an account to inspect reserve." + p.Reset
+		msg := p.muted() + tuiT(lang, "quota_select") + p.Reset
 		return tuiWrapPanelSurface(p, []string{"", "  " + msg, ""}, width, "")
 	}
 	view := a.tuiAccountView(state, email, now)
 	age, hasAge := quotaAge(account, now)
 	staleNote := ""
 	if hasAge && age > tuiStaleQuotaAge {
-		staleNote = "updated " + formatDuration(age.Seconds()) + " ago"
+		staleNote = fmt.Sprintf(tuiT(lang, "quota_updated"), formatDuration(age.Seconds()))
 	}
 	errReason := tuiText(state.quotaErrors[email])
 	if strings.HasPrefix(errReason, eligibilityErrorPrefix) {

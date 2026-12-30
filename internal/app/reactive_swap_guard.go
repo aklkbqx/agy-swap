@@ -63,7 +63,7 @@ func (a *Application) refreshReactiveCandidateInBatch(
 				if acc, exists := accounts.Get(email); exists && acc != nil {
 					tmp := copyAccount(acc)
 					tmp["quota_snapshot"] = deepCopyMap(entry.QuotaSnapshot)
-					age, hasSnap := quotaAge(tmp, now)
+					age, hasSnap := candidateQuotaAge(tmp, now)
 					needsCatalog := checkModel && !modelCatalogFresh(tmp, now)
 					if hasSnap && age <= staleWindow && !needsCatalog {
 						acc["quota_snapshot"] = deepCopyMap(entry.QuotaSnapshot)
@@ -75,7 +75,7 @@ func (a *Application) refreshReactiveCandidateInBatch(
 		}
 		if fresh, err := a.store.Load(true); err == nil && fresh != nil {
 			if freshAcc, ok := fresh.Get(email); ok && freshAcc != nil {
-				age, hasSnap := quotaAge(freshAcc, now)
+				age, hasSnap := candidateQuotaAge(freshAcc, now)
 				needsCatalog := checkModel && !modelCatalogFresh(freshAcc, now)
 				if hasSnap && age <= staleWindow && !needsCatalog {
 					if accounts != nil {
@@ -693,16 +693,20 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			breakerReason = reason
 		}
 	}
-	if checkModel && cfg.ModelPolicy == "allow-fallback" {
-		if len(pool.fallbacks) > 0 {
-			fbDec, bReason := a.evaluateReactiveFallbackFeasibilityWithBreaker(ctx, cfg, state, triggerEmail, errClass, batch, accounts, &pool, need, staleWindow, now, checkNow)
-			if fbDec.Feasible || fbDec.Status != "" {
-				return fbDec
-			}
-			if bReason != "" && breakerReason == "" {
-				breakerReason = bReason
-			}
+	askFallback := interactiveTTY && cfg.ModelPolicy == "ask"
+	allowFallback := checkModel && cfg.ModelPolicy == "allow-fallback"
+	// Both automatic and interactive fallbacks must be verified before
+	// interrupting the current session.
+	if (allowFallback || askFallback) && len(pool.fallbacks) > 0 {
+		fbDec, bReason := a.evaluateReactiveFallbackFeasibilityWithBreaker(ctx, cfg, state, triggerEmail, errClass, batch, accounts, &pool, need, staleWindow, now, checkNow)
+		if fbDec.Feasible || fbDec.Status != "" {
+			return fbDec
 		}
+		if bReason != "" && breakerReason == "" {
+			breakerReason = bReason
+		}
+	}
+	if allowFallback {
 		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
 			a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorLowWater, true, now) {
 			return reactiveSwapDecision{Feasible: true}
@@ -715,30 +719,7 @@ func (a *Application) evaluateReactiveSwapFeasibilityWithHint(
 			}
 		}
 	}
-	if interactiveTTY && cfg.ModelPolicy == "ask" {
-		for _, fb := range pool.fallbacks {
-			if !fb.Known {
-				if a.quota == nil {
-					continue
-				}
-				refreshed, failure := a.refreshReactiveCandidateInBatch(ctx, batch, accounts, fb.Email, false, staleWindow, now)
-				if failure != "" || refreshed == nil {
-					continue
-				}
-				if wait, hasWait := accountCooldown(refreshed, checkNow, need.Family); hasWait && wait > 0 {
-					continue
-				}
-				pct, known := accountFamilyRemainingPctAt(refreshed, need.Family, checkNow)
-				if !known || pct < float64(cfg.SwitchInPct) || !accountHasDualFamilyHeadroom(refreshed, cfg, need, checkNow) {
-					continue
-				}
-			}
-			if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, fb.Email, errClass, checkNow); !tripped {
-				return reactiveSwapDecision{Feasible: true}
-			} else if breakerReason == "" {
-				breakerReason = reason
-			}
-		}
+	if askFallback {
 		if !diskHijacked && sessionEmail != "" && diskActive != "" && !strings.EqualFold(diskActive, sessionEmail) &&
 			a.isAdoptableAccountForSessionWithOptions(ctx, settings, accounts, &state, diskActive, sessionEmail, profileName, need, true, adoptFloorSwitchIn, true, now) {
 			return reactiveSwapDecision{Feasible: true}
@@ -822,6 +803,9 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 			continue
 		}
 		if a.quota == nil {
+			if !freshCandidateQuota(acc, now, staleWindow) {
+				continue
+			}
 			pct, known := cand.pct, cand.known
 			if strings.TrimSpace(need.Family) == "" {
 				pct, known = bestSharedPoolRemainingPctAt(acc, need.Family, checkNow)
@@ -855,7 +839,7 @@ func (a *Application) verifyReactivePrimaryCandidatesWithBreaker(
 			reason := "suspended account detected: " + cand.email
 			return reactiveSwapDecision{Status: "circuit_open", Reason: reason}, true, ""
 		}
-		if failure != "" || acc == nil || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
+		if failure != "" || acc == nil || accountIsProtected(acc) || !freshCandidateQuota(acc, now, staleWindow) || accountIsSuspended(acc) || accountTokenReauthRequired(acc) {
 			continue
 		}
 		if _, ineligible := accountEligibility(acc); ineligible {
@@ -936,7 +920,7 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 		if acc == nil {
 			continue
 		}
-		age, hasSnap := quotaAge(acc, now)
+		age, hasSnap := candidateQuotaAge(acc, now)
 		if hasSnap && age <= staleWindow {
 			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
 				if wait, hasWait := accountCooldown(acc, checkNow, need.Family); !hasWait || wait <= 0 {
@@ -952,15 +936,6 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 			continue
 		}
 		if a.quota == nil {
-			if pct, known := bestSharedPoolRemainingPctAt(acc, need.Family, checkNow); known && pct >= float64(cfg.SwitchInPct) && accountHasDualFamilyHeadroom(acc, cfg, need, checkNow) {
-				if reason, tripped := wouldTripSwapBreaker(state, cfg, triggerEmail, cand.email, errClass, checkNow); tripped {
-					if breakerReason == "" {
-						breakerReason = reason
-					}
-					continue
-				}
-				return reactiveSwapDecision{Feasible: true}, ""
-			}
 			continue
 		}
 		refreshed, failure := a.refreshReactiveCandidateInBatch(ctx, batch, accounts, cand.email, false, staleWindow, now)
@@ -971,7 +946,7 @@ func (a *Application) evaluateReactiveFallbackFeasibilityWithBreaker(
 			reason := "suspended account detected: " + cand.email
 			return reactiveSwapDecision{Status: "circuit_open", Reason: reason}, ""
 		}
-		if failure != "" || refreshed == nil || accountIsSuspended(refreshed) {
+		if failure != "" || refreshed == nil || accountTokenReauthRequired(refreshed) || accountIsProtected(refreshed) || !freshCandidateQuota(refreshed, now, staleWindow) || accountIsSuspended(refreshed) {
 			continue
 		}
 		if _, ineligible := accountEligibility(refreshed); ineligible {

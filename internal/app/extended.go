@@ -11,6 +11,7 @@ import (
 )
 
 type extendedOptions struct {
+	Model           string
 	Help            bool
 	JSON            bool
 	Force           bool
@@ -80,7 +81,7 @@ func extendedCommandExcludesInterrupt(argv []string) bool {
 
 func isExtendedCommand(argv []string) bool {
 	switch extendedCommandName(argv) {
-	case "doctor", "config", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "colab", "donate", "sponsor":
+	case "doctor", "config", "quota", "alias", "tag", "profile", "bind", "unbind", "recommend", "statusline", "watch", "history", "logs", "stats", "forecast", "backup", "metrics", "completion", "account", "target", "run", "sessions", "auto-swap", "click-handler", "click-debug", "_open-url", "install-agy", "install", "agy", "colab", "donate", "sponsor":
 		return true
 	default:
 		return false
@@ -251,6 +252,14 @@ func parseExtended(argv []string) (string, extendedOptions, []string, error) {
 			opts.RunArgs = append([]string(nil), argv[i+1:]...)
 			break
 		}
+		if command == "auto-swap" && arg == "--model" {
+			if i+1 >= len(argv) {
+				return "", opts, nil, errors.New("--model requires a value")
+			}
+			i++
+			opts.Model = cleanText(argv[i])
+			continue
+		}
 		if applyExtendedBoolFlag(arg, &opts) {
 			continue
 		}
@@ -356,6 +365,31 @@ func (a *Application) runExtended(ctx context.Context, argv []string) int {
 		a.printUsage(a.Out)
 		return 0
 	}
+	if command == "config" && len(positional) > 0 && positional[0] == "check" {
+		if err := inspectionArgs(argv, positional); err != nil {
+			return a.extendedError("config check", opts, err)
+		}
+		return a.cmdConfigCheck(opts)
+	}
+	if command == "quota" {
+		if len(positional) != 1 || positional[0] != "explain" {
+			return a.extendedError("quota", opts, errors.New("usage: quota explain [--account ACCOUNT] [--family FAMILY]"))
+		}
+		if err := inspectionArgs(argv, positional, "--account", "--family"); err != nil {
+			return a.extendedError("quota explain", opts, err)
+		}
+		return a.cmdQuotaExplain(opts)
+	}
+	if command == "auto-swap" && len(positional) > 0 && strings.EqualFold(positional[0], "simulate") {
+		if err := inspectionArgs(argv, positional, "--profile", "--family", "--model"); err != nil {
+			return a.extendedError("auto-swap simulate", opts, err)
+		}
+		return a.cmdSwapSimulation(opts)
+	}
+	if opts.Model != "" {
+		return a.extendedError(command, opts, errors.New("--model requires auto-swap simulate"))
+	}
+	a.syncQuotaSettings()
 	switch command {
 	case "completion", "doctor", "donate", "sponsor", "history", "logs", "stats", "config", "alias", "tag", "profile", "bind", "unbind", "target", "sessions", "click-debug", "colab":
 	default:
@@ -454,6 +488,12 @@ func accountSummary(account Account, active bool) map[string]any {
 	}
 	if info.Source != "" {
 		result["tier_source"] = info.Source
+	}
+	if info.Unified {
+		result["unified"] = true
+	}
+	if info.UnifiedFallback {
+		result["tier_unverified"] = true
 	}
 	if info.Override != "" {
 		result["paid_override"] = info.Override

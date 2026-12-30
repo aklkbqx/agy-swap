@@ -31,13 +31,18 @@ var (
 func validQuotaID(id string) bool         { return quotaIDPattern.MatchString(id) }
 func validQuotaWindow(window string) bool { return quotaWindowPattern.MatchString(window) }
 
+func isArgonToken(id string) bool {
+	lower := strings.ToLower(cleanText(id))
+	return strings.HasPrefix(lower, "argon-") || strings.Contains(lower, "-argon-") || strings.HasSuffix(lower, "-argon") || lower == "argon"
+}
+
 // quotaPoolForBucket names the pool a summary bucket belongs to. Argon is
 // checked before Gemini because its ids also start with "gemini-". An unknown
 // bucket keeps its own name minus the window: "veo-preview-monthly" is
 // "veo_preview".
 func quotaPoolForBucket(id, window string) string {
 	switch {
-	case strings.HasPrefix(id, "gemini-argon-"):
+	case isArgonToken(id):
 		return poolArgon
 	case strings.HasPrefix(id, "gemini-"):
 		return poolGemini
@@ -175,6 +180,7 @@ func bestUsableSharedPoolRemainingPctAt(account Account, now time.Time) (float64
 		}
 		if !now.IsZero() {
 			if wait, hasWait := accountCooldown(account, now, g.id); hasWait && wait > 0 {
+				found = true // known shared pool with zero usable quota
 				continue
 			}
 		}

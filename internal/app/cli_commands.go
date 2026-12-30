@@ -64,14 +64,29 @@ func (a *Application) renderAccountListEntry(account Account, slot int, email, a
 	}
 	fmt.Fprintf(a.Out, " %s [%d] %s %s%s%s %s<%s>%s%s\n", marker, slot, avatar(getString(account, "name"), email, a.color), a.p.Bold, getString(account, "name"), a.p.Reset, a.p.Gray, email, a.p.Reset, activeLabel)
 	fmt.Fprintf(a.Out, "       ↳ Status: %s\n", accountStatus(account, a.p, now))
+	if resolveAccountTier(account).UnifiedFallback {
+		fmt.Fprintf(a.Out, "       ↳ %sNote: %s%s\n", a.p.Yellow, unifiedTierUnverifiedNote, a.p.Reset)
+	}
 	_, verify := accountEligibility(account)
 	if !verify && len(quotaGroups(account)) > 0 {
+		stateByID := map[string]effectivePoolState{}
+		for _, st := range effectivePoolResetStates(account, now) {
+			stateByID[st.ID] = st
+		}
 		for _, rg := range quotaGroups(account) {
 			group := getMap(rg)
 			fmt.Fprintf(a.Out, "       ↳ %s\n", getString(group, "name"))
 			for _, rb := range getSlice(group["buckets"]) {
 				bucket := getMap(rb)
 				fmt.Fprintf(a.Out, "          %-6s: %s\n", quotaBucketLabel(bucket), formatQuotaBar(bucket, a.p, now, 12))
+			}
+			gid := strings.ToLower(cleanText(getString(group, "id")))
+			if st, ok := stateByID[gid]; ok && st.CooldownActive && (!isPoolFractionUsedUp(st.ReportedFraction) || st.CooldownUntil.After(st.Limiting.resetAt)) {
+				wait := st.CooldownUntil.Sub(now)
+				if wait < 0 {
+					wait = 0
+				}
+				fmt.Fprintf(a.Out, "          %s↳ Cooldown (%s): retry in %s%s\n", a.p.Yellow, cooldownReasonLabel(st.CooldownReason), formatDuration(wait.Seconds()), a.p.Reset)
 			}
 		}
 	} else if !verify {
@@ -296,7 +311,7 @@ func resolveTarget(target string, accounts *Accounts) (string, error) {
 func accountCooldown(account Account, now time.Time, family string) (time.Duration, bool) {
 	maxWait, found := quotaWait(account, now, family)
 	for _, limit := range activeLimits(account, now) {
-		if isStaleLogLimitSupersededBySnapshot(account, limit.Limit) {
+		if isStaleLogLimitSupersededBySnapshotAt(account, limit.Limit, now) {
 			continue
 		}
 		if limitFamily := getString(limit.Limit, "family"); limitFamily == "" || familiesOverlap(account, limitFamily, family) {
@@ -331,7 +346,7 @@ func selectNext(accounts *Accounts, active, family string) (Account, int) {
 		if _, ineligible := accountEligibility(account); ineligible {
 			continue
 		}
-		if accountIsProtected(account) {
+		if accountIsProtected(account) || accountTokenReauthRequired(account) {
 			continue
 		}
 		wait, known := accountCooldown(account, now, family)
@@ -341,7 +356,7 @@ func selectNext(accounts *Accounts, active, family string) (Account, int) {
 		for offset := 1; offset <= accounts.Len(); offset++ {
 			account := accounts.ByEmail[accounts.Order[(activeIndex+offset)%accounts.Len()]]
 			// Never fall back to suspended (TOS_VIOLATION) or protected accounts.
-			if accountIsSuspended(account) || accountIsProtected(account) {
+			if accountIsSuspended(account) || accountIsProtected(account) || accountTokenReauthRequired(account) {
 				continue
 			}
 			wait, known := accountCooldown(account, now, family)
@@ -417,7 +432,7 @@ func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 		settings.Policy.Name = "round-robin"
 	}
 	active := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
-	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, true, false, false)
+	failures := a.verifyTopCandidatesLazy(ctx, accounts, settings, active, "", args.family, "", true, false, false)
 	if failure := failures["store"]; failure != "" {
 		return a.storeError(errors.New(failure))
 	}
@@ -438,7 +453,10 @@ func (a *Application) cmdNext(ctx context.Context, args cliArgs) int {
 		fmt.Fprintln(a.Err, "No eligible account with fresh quota; use switch ACCOUNT for an explicit override.")
 		return 1
 	}
-	next := accounts.ByEmail[choice.Email]
+	next, err := a.recheckRecommendation(ctx, choice.Email, "", args.family, "", false)
+	if err != nil {
+		return a.storeError(err)
+	}
 	fmt.Fprintf(a.Out, "Rotating to %s...\n", getString(next, "email"))
 	token, tokenErr := a.accountToken(ctx, next)
 	if tokenErr == nil && a.applyAccountWithMode(ctx, token, getString(next, "email"), reloadOverrideFromArgs(args)) {
@@ -598,7 +616,11 @@ func (a *Application) cmdLimits(ctx context.Context, args cliArgs) int {
 		if settings, loadErr := a.loadSettings(); loadErr == nil {
 			a.applyQuotaSettings(settings)
 		}
-		failures = a.quota.Refresh(ctx, accounts, args.refresh, nil)
+		if args.force {
+			failures = a.quota.RefreshForceProject(ctx, accounts, nil)
+		} else {
+			failures = a.quota.Refresh(ctx, accounts, args.refresh, nil)
+		}
 	}
 	code := a.renderAccountList(ctx, accounts, args)
 	if len(failures) > 0 {
@@ -680,6 +702,9 @@ func (a *Application) cmdStatus(ctx context.Context) int {
 	if account, ok := accounts.Get(email); ok {
 		fmt.Fprintf(a.Out, "Active Account: %s %s● %s%s %s<%s>%s\n", avatar(getString(account, "name"), email, a.color), a.p.Green, getString(account, "name"), a.p.Reset, a.p.Gray, email, a.p.Reset)
 		fmt.Fprintf(a.Out, "Status: %s\n", accountStatus(account, a.p, time.Now()))
+		if resolveAccountTier(account).UnifiedFallback {
+			fmt.Fprintf(a.Out, "Note: %s%s%s\n", a.p.Yellow, unifiedTierUnverifiedNote, a.p.Reset)
+		}
 		return 0
 	}
 	if email == "" {

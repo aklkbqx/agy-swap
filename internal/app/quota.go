@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -66,9 +67,12 @@ type quotaProject struct {
 	tierPaid   bool
 	tierTrial  bool
 	// unified marks an account on agy's unified plan (agy >= 1.5.31): Google
-	// returns no Code Assist project for it, and quotas come from the
-	// project-less retrieveUserQuotaSummary / fetchAvailableModels calls.
+	// returns no Code Assist project for it. When AICode serves its license
+	// and quota status (aicode == true), tiers and 5h/weekly windows come from
+	// aicode.googleapis.com/v1alpha; otherwise quotas fall back to project-less
+	// retrieveUserQuotaSummary / fetchAvailableModels calls.
 	unified bool
+	aicode  bool
 	at      time.Time
 }
 
@@ -132,8 +136,11 @@ func (q *QuotaService) ProbeForAdd(ctx context.Context, acc *Account) error {
 	}
 	if projCache := getMap(work["cloud_project_cache"]); projCache != nil {
 		target["cloud_project_cache"] = deepCopyMap(projCache)
-	} else if _, had := target["cloud_project_cache"]; had && fetchErr != nil && shouldForgetProject(fetchErr) {
-		delete(target, "cloud_project_cache")
+	} else if prevPC, had := target["cloud_project_cache"]; had && fetchErr != nil {
+		prevAICode, _ := getMap(prevPC)["aicode"].(bool)
+		if shouldForgetProjectFor(fetchErr, prevAICode) || getMap(work["cloud_project_cache"]) == nil {
+			delete(target, "cloud_project_cache")
+		}
 	}
 
 	var ineligible *eligibilityError
@@ -169,9 +176,51 @@ func (q *QuotaService) ProbeForAdd(ctx context.Context, acc *Account) error {
 	return nil
 }
 
-func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod string, account Account, email string, allowOnboard, unified bool) (quotaProject, bool, error) {
-	if memo, ok := q.rememberedProject(account, email); ok && memo.unified == unified {
-		return memo, true, nil
+// canUseAICode allows consumer logins (including agy unified sign-ins minted
+// with gcpOAuthClientID, whose authMethod remains "consumer") while blocking
+// explicit auth_method="gcp" enterprise logins and WIF tokens.
+func canUseAICode(authMethod, clientKind string) bool {
+	return strings.EqualFold(strings.TrimSpace(authMethod), "consumer") && clientKind != "wif"
+}
+
+func isAICodeUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var cloud *cloudError
+	if errors.As(err, &cloud) {
+		return cloud.Status == http.StatusNotFound
+	}
+	var httpErr *httpStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.Status == http.StatusNotFound
+	}
+	return strings.Contains(err.Error(), "AICode endpoint disabled")
+}
+
+func accountHasVerifiedAICode(account Account) bool {
+	if account == nil {
+		return false
+	}
+	if tier := getMap(getMap(account["quota_snapshot"])["tier"]); tier != nil {
+		if aicode, _ := tier["aicode"].(bool); aicode {
+			return true
+		}
+	}
+	if pc := getMap(account["cloud_project_cache"]); pc != nil {
+		if aicode, _ := pc["aicode"].(bool); aicode {
+			return true
+		}
+	}
+	return false
+}
+
+func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMethod, clientKind string, account Account, email string, allowOnboard, unified, clearProjectCache bool) (quotaProject, bool, error) {
+	aicodeAllowed := canUseAICode(authMethod, clientKind)
+	if !clearProjectCache {
+		if memo, ok := q.rememberedProject(account, email); ok && memo.unified == unified && (!memo.aicode || aicodeAllowed) {
+			return memo, true, nil
+		}
 	}
 	info, loadErr := q.http.cloudPostFor(ctx, access, authMethod, "loadCodeAssist", map[string]any{"metadata": map[string]any{"ideType": "ANTIGRAVITY"}})
 	if q.diagnostics != nil {
@@ -185,9 +234,34 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 	}
 	project := extractCloudProject(info["cloudaicompanionProject"])
 	if project == "" && unified {
-		// agy 1.5.31 unified plans sign in without provisioning a legacy Code
-		// Assist project; onboardUser cannot create one either. The tier is
-		// whatever loadCodeAssist offers instead.
+		// Probe AICode before falling back to project-less CCPA tiers so unified
+		// accounts whose loadCodeAssist returns currentTier/paidTier without a
+		// project still receive real 5h/weekly windows.
+		if aicodeAllowed && q.http != nil && q.http.aicodeEndpoint() != "" {
+			licResp, licErr := q.http.aicodeGet(ctx, access, "fetchLicenses")
+			if q.diagnostics != nil {
+				if licErr != nil {
+					fmt.Fprintf(q.diagnostics, "quota: aicode fetchLicenses failed: %v\n", licErr)
+				} else {
+					fmt.Fprintf(q.diagnostics, "quota: aicode fetchLicenses licenses=%d\n", len(getSlice(licResp["licenses"])))
+				}
+			}
+			if licErr == nil {
+				if tier, source, paid, trial := aicodeTierFromLicenses(licResp); tier != nil {
+					return quotaProject{tier: tier, tierSource: source, tierPaid: paid, tierTrial: trial, unified: true, aicode: true, at: q.clock().UTC()}, false, nil
+				}
+			} else if !isAICodeUnsupportedError(licErr) {
+				// Propagate 401/403/429 (with Retry-After)/5xx/timeouts instead of
+				// silently overwriting a verified memo with a 24h fallback.
+				if shouldForgetProjectFor(licErr, true) {
+					q.forgetProject(account, email)
+				}
+				return quotaProject{}, false, ineligibleOr(licErr)
+			}
+		}
+		if tier, source, paid := resolveCodeAssistTier(info, nil); tier != nil {
+			return quotaProject{tier: tier, tierSource: source, tierPaid: paid, tierTrial: tierMapIsTrial(tier), unified: true, at: q.clock().UTC()}, false, nil
+		}
 		return unifiedQuotaProject(info, q.clock()), false, nil
 	}
 	var onboardedTier map[string]any
@@ -205,21 +279,21 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid, tierTrial: tierMapIsTrial(tier)}, false, nil
 }
 
-func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, unified bool, err error) {
+func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, unified bool, clientKind string, err error) {
 	tokenData, err := accountToken(ctx, account, q.vault)
 	if err != nil {
-		return "", "", false, err
+		return "", "", false, "", err
 	}
 	access, refreshed, err := q.http.accessTokenData(ctx, tokenData)
 	if err != nil {
-		return "", "", false, err
+		return "", "", false, "", err
 	}
 	stored := tokenData
 	if refreshed != tokenData {
 		stored = refreshed
 	}
 	if !tokenMatchesEmail(stored, getString(account, "email")) {
-		return "", "", false, fmt.Errorf("refreshed token identity does not match the account")
+		return "", "", false, "", fmt.Errorf("refreshed token identity does not match the account")
 	}
 	if refreshed != tokenData {
 		account["token_data"] = refreshed
@@ -227,7 +301,7 @@ func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (a
 		rememberTokenExpiry(account, refreshed)
 	}
 	decoded := decodeToken(stored)
-	return access, oauthAuthMethod(decoded), isUnifiedPayload(decoded), nil
+	return access, oauthAuthMethod(decoded), isUnifiedPayload(decoded), oauthClientKind(oauthClientID(decoded)), nil
 }
 
 func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, allowOnboard bool) (map[string]any, error) {
@@ -244,8 +318,10 @@ func (q *QuotaService) fetchCloudOrHub(ctx context.Context, account Account, all
 		if q.activeHint != nil {
 			activeEmail = q.activeHint()
 		}
-		if snap, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, email, activeEmail); ok {
-			return withStoredModelCatalog(snap, account), true, nil
+		if hub, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, email, activeEmail); ok {
+			if snap, usable := checkedHubSnapshot(account, hub); usable {
+				return withStoredModelCatalog(snap, account), true, nil
+			}
 		}
 	}
 	snap, err := q.fetchCloudWithOptions(ctx, account, email, allowOnboard, forceModels)
@@ -324,15 +400,27 @@ func (q *QuotaService) resolveGeminiGroup(account Account, groups []any, notes [
 }
 
 func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Account, email string, allowOnboard, forceModels bool) (map[string]any, error) {
+	return q.fetchCloudWithOptionsClearProject(ctx, account, email, allowOnboard, forceModels, false)
+}
+
+func (q *QuotaService) fetchCloudWithOptionsClearProject(ctx context.Context, account Account, email string, allowOnboard, forceModels, clearProjectCache bool) (map[string]any, error) {
 	ctx, closeISO := q.http.withIsolatedAccountFor(ctx, email)
 	defer closeISO()
-	access, authMethod, unified, err := q.resolveFetchAuth(ctx, account)
+	access, authMethod, unified, clientKind, err := q.resolveFetchAuth(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	memo, remembered, err := q.fetchProjectAndTier(ctx, access, authMethod, account, email, allowOnboard, unified)
+	if q.diagnostics != nil {
+		q.describeRequestContext(authMethod, unified, clientKind)
+	}
+	hadAICode, _ := getMap(account["cloud_project_cache"])["aicode"].(bool)
+	memo, remembered, err := q.fetchProjectAndTier(ctx, access, authMethod, clientKind, account, email, allowOnboard, unified, clearProjectCache)
 	if err != nil {
 		return nil, err
+	}
+	useAICode := memo.aicode && canUseAICode(authMethod, clientKind)
+	if q.diagnostics != nil {
+		fmt.Fprintf(q.diagnostics, "quota: summary request projectSent=%v remembered=%v aicode=%v\n", memo.project != "", remembered, useAICode)
 	}
 	now := q.clock().UTC()
 	tierID := cleanText(getString(memo.tier, "id"))
@@ -342,12 +430,26 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		delete(account, "gemini_absent_in_models")
 		delete(account, "gemini_from_models")
 	}
-	preProvenModels := forceModels || !modelCatalogFresh(account, now) || q.diagnostics != nil || (!tierChanged && cachedGeminiFromModelsValid(account, now))
-	fetched := q.fetchSummaryAndMaybeModels(ctx, access, authMethod, memo.project, remembered && preProvenModels)
-	summary, err := fetched.summary, fetched.summaryErr
-	models, modelsErr, modelsLoaded := fetched.models, fetched.modelsErr, fetched.modelsLoaded
+	var (
+		summary      map[string]any
+		models       map[string]any
+		modelsErr    error
+		modelsLoaded bool
+	)
+	if useAICode {
+		var statusResp map[string]any
+		statusResp, err = q.http.aicodeGet(ctx, access, "fetchQuotaStatus")
+		if err == nil {
+			summary = aicodeQuotaSummary(statusResp)
+		}
+	} else {
+		preProvenModels := forceModels || !modelCatalogFresh(account, now) || q.diagnostics != nil || (!tierChanged && cachedGeminiFromModelsValid(account, now))
+		fetched := q.fetchSummaryAndMaybeModels(ctx, access, authMethod, memo.project, remembered && preProvenModels)
+		summary, err = fetched.summary, fetched.summaryErr
+		models, modelsErr, modelsLoaded = fetched.models, fetched.modelsErr, fetched.modelsLoaded
+	}
 	if err != nil {
-		if shouldForgetProject(err) {
+		if shouldForgetProjectFor(err, useAICode || hadAICode) {
 			q.forgetProject(account, email)
 		}
 		return nil, markEligibilityPassed(ineligibleOr(err))
@@ -359,48 +461,73 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 		}
 		return models, modelsErr
 	}
-	if q.diagnostics != nil {
+	if q.diagnostics != nil && !useAICode {
 		q.describeModelList(loadModels())
 	}
 	if tierID == "" {
 		q.forgetProject(account, email)
 		return nil, markEligibilityPassed(fmt.Errorf("Google returned no account tier")) //nolint:staticcheck // "Google" is a proper noun
 	}
-	if !remembered {
+	snapshot, err := q.buildCloudQuotaSnapshot(account, email, memo, summary, tierID, q.clock().UTC(), useAICode, remembered, forceModels, tierChanged, modelsLoaded, loadModels)
+	if err != nil {
+		return nil, markEligibilityPassed(err)
+	}
+	if !remembered || clearProjectCache {
 		q.rememberProject(account, email, memo)
 	}
+	return snapshot, nil
+}
+
+func (q *QuotaService) buildCloudQuotaSnapshot(account Account, email string, memo quotaProject, summary map[string]any, tierID string, now time.Time, useAICode, remembered, forceModels, tierChanged, modelsLoaded bool, loadModels func() (map[string]any, error)) (map[string]any, error) {
 	rawName := cleanText(getString(memo.tier, "name"))
 	tierName := firstNonEmptyText(rawName, tierNames[tierID], tierID)
 	if memo.tierTrial && !tierTextLooksTrial(tierName) {
 		tierName += " · Trial"
 	}
-	groups, notes := quotaGroupsFromSummaryAt(summary, now)
-	if memo.unified {
-		// Unified plans return one bucket per model (only remainingFraction),
-		// not the code-assist per-pool windows; fold them into pool groups.
+	groups, notes := parseQuotaGroups(summary, now, useAICode)
+	if memo.unified && !useAICode {
+		// Legacy unified fallback returns one bucket per model (only
+		// remainingFraction), not per-pool windows; fold them into pool groups.
 		groups, notes = unifiedQuotaGroupsFromSummary(summary)
 	}
-	groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
-	groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
+	if !useAICode {
+		groups, notes = q.resolveGeminiGroup(account, groups, notes, now, forceModels, tierChanged, modelsLoaded, loadModels)
+		groups, notes = q.resolveThirdPartyGroup(account, groups, notes, now, forceModels, modelsLoaded, loadModels)
+	}
 	if q.diagnostics != nil && len(notes) > 0 {
 		fmt.Fprint(q.diagnostics, "quota: summary\n  "+strings.Join(notes, "\n  ")+"\n")
 	}
 	if len(groups) == 0 {
-		return nil, markEligibilityPassed(fmt.Errorf("Google returned no quota groups")) //nolint:staticcheck // "Google" is a proper noun
+		if remembered && useAICode {
+			q.forgetProject(account, email)
+		}
+		return nil, fmt.Errorf("Google returned no quota groups") //nolint:staticcheck // "Google" is a proper noun
 	}
 	shiftQuotaResets(groups, -q.http.clockSkew())
 	tierSnap := map[string]any{"id": tierID, "name": tierName, "paid": memo.tierPaid, "source": memo.tierSource}
 	if memo.tierTrial {
 		tierSnap["trial"] = true
 	}
+	if memo.unified {
+		tierSnap["unified"] = true
+	}
+	if useAICode {
+		tierSnap["aicode"] = true
+	}
 	rawSnapshot := map[string]any{"observed_at": isoTime(now), "tier": tierSnap, "groups": groups}
-	if catalog := q.modelCatalog(account, forceModels, loadModels); catalog != nil {
-		rawSnapshot["models"] = catalog
+	// Skip CCPA fetchAvailableModels on AICode accounts because CCPA's
+	// experimentIds=[91] fallback catalog contradicts the real AICode tier.
+	if useAICode {
+		rawSnapshot["quota_models"] = map[string]any{"observed_at": isoTime(now), "available": summary["quota_models"]}
+	} else {
+		if catalog := q.modelCatalog(account, forceModels, loadModels); catalog != nil {
+			rawSnapshot["models"] = catalog
+		}
 	}
 	snapshot, err := normalizeQuotaSnapshot(rawSnapshot, email)
 	if err != nil {
 		q.forgetProject(account, email)
-		return nil, markEligibilityPassed(err)
+		return nil, err
 	}
 	return snapshot, nil
 }
@@ -509,19 +636,7 @@ func (q *QuotaService) resolveThirdPartyGroup(account Account, groups []any, not
 	}
 	if catalog, _, ok := storedModelCatalog(account); ok && poolCooldownRemaining(account, poolThirdParty, now) <= 0 {
 		if catalogHasThirdPartyAvailable(catalog) {
-			groups = append(groups, map[string]any{
-				"id":   poolThirdParty,
-				"name": "Claude and GPT models",
-				"buckets": []any{
-					map[string]any{
-						"id":                 "3p-weekly",
-						"name":               "Weekly",
-						"window":             "weekly",
-						"remaining_fraction": 1.0,
-						"reset_at":           unusedBucketDefaultReset("weekly", now),
-					},
-				},
-			})
+			groups = append(groups, unusedThirdPartyGroup(now))
 			notes = append(notes, "third_party: synthesized 100% unused window from fresh model catalog")
 		}
 	}
@@ -600,13 +715,18 @@ func thirdPartyGroupFromModels(models map[string]any, skewedNow, now time.Time) 
 	if !hasEntitled || hasPartialNoRst {
 		return nil, false
 	}
+	return unusedThirdPartyGroup(now), true
+}
+
+func unusedThirdPartyGroup(now time.Time) map[string]any {
 	return map[string]any{
 		"id":   poolThirdParty,
 		"name": "Claude and GPT models",
-		"buckets": []any{
-			map[string]any{"id": "3p-weekly", "name": "Weekly", "window": "weekly", "remaining_fraction": 1.0, "reset_at": unusedBucketDefaultReset("weekly", now)},
-		},
-	}, true
+		"buckets": []any{map[string]any{
+			"id": "3p-weekly", "name": "Weekly", "window": "weekly",
+			"remaining_fraction": 1.0, "reset_at": unusedBucketDefaultReset("weekly", now), "reset_estimated": true,
+		}},
+	}
 }
 
 // quotaGroupsFromSummary turns Google's quota summary into saved groups. Each
@@ -620,12 +740,19 @@ func quotaGroupsFromSummary(summary map[string]any) ([]any, []string) {
 }
 
 func quotaGroupsFromSummaryAt(summary map[string]any, now time.Time) ([]any, []string) {
+	return parseQuotaGroups(summary, now, false)
+}
+
+func parseQuotaGroups(summary map[string]any, now time.Time, useAICode bool) ([]any, []string) {
 	groups := make([]any, 0)
 	byID := make(map[string]map[string]any)
 	notes := []string{"response fields: " + sortedKeys(summary)}
 	for _, rawGroup := range getSlice(summary["groups"]) {
 		group := getMap(rawGroup)
 		notes = append(notes, describeQuotaGroup(group))
+		if group["disabled"] == true {
+			continue
+		}
 		groupID := ""
 		buckets := make([]any, 0)
 		type verdict struct{ id, window, reason string }
@@ -653,6 +780,9 @@ func quotaGroupsFromSummaryAt(summary map[string]any, now time.Time) ([]any, []s
 				// the 5-hour limit while the weekly limit is used up.
 				verdicts = append(verdicts, verdict{id, window, "skipped, disabled"})
 				continue
+			case reset == "" && useAICode && ok && fraction >= 0 && fraction < .99:
+				// aicodeQuotaSummary verified that this pool is active. Keep
+				// the explicit limit, leaving the reset time unknown.
 			case reset == "":
 				verdicts = append(verdicts, verdict{id, window, "skipped, no reset time"})
 				if ok && fraction >= 0.99 {
@@ -663,6 +793,7 @@ func quotaGroupsFromSummaryAt(summary map[string]any, now time.Time) ([]any, []s
 							"window":             window,
 							"remaining_fraction": max(0, min(1, fraction)),
 							"reset_at":           unusedBucketDefaultReset(window, now),
+							"reset_estimated":    true,
 						},
 						verdictIdx: len(verdicts) - 1,
 					})
@@ -682,7 +813,9 @@ func quotaGroupsFromSummaryAt(summary map[string]any, now time.Time) ([]any, []s
 			buckets = append(buckets, map[string]any{"id": id, "name": cleanText(firstString(bucket["displayName"], window)), "window": window, "remaining_fraction": fraction, "reset_at": reset})
 			verdicts = append(verdicts, verdict{id, window, ""})
 		}
-		if len(buckets) == 0 && len(unusedFallbacks) > 0 {
+		// aicodeQuotaSummary already checked entitlement for undated
+		// buckets. A full 5h window still applies alongside a dated weekly one.
+		if len(buckets) == 0 || useAICode {
 			for _, cand := range unusedFallbacks {
 				buckets = append(buckets, cand.bucket)
 				verdicts[cand.verdictIdx].reason = ""
@@ -827,6 +960,10 @@ func ineligibleOr(err error) error {
 	return err
 }
 
+// Allow brief differences between host clocks and the start of a refresh
+// batch. A much later timestamp must not pin a snapshot in the cache.
+const quotaFutureTolerance = 2 * time.Minute
+
 func quotaAge(account Account, now time.Time) (time.Duration, bool) {
 	snapshot := getMap(account["quota_snapshot"])
 	observed, err := parseUTC(getString(snapshot, "observed_at"))
@@ -834,6 +971,9 @@ func quotaAge(account Account, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	age := now.Sub(observed)
+	if age < -quotaFutureTolerance {
+		return 0, false
+	}
 	if age < 0 {
 		age = 0
 	}
@@ -842,6 +982,16 @@ func quotaAge(account Account, now time.Time) (time.Duration, bool) {
 
 func (q *QuotaService) Refresh(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress) map[string]string {
 	return q.refreshWhere(ctx, accounts, force, progress, func(string) bool { return true })
+}
+
+// RefreshForceProject bypasses each account's cached loadCodeAssist/AICode
+// project/tier memo for this refresh pass so plan changes on Google One are
+// re-checked immediately without wiping verified caches on transient errors.
+func (q *QuotaService) RefreshForceProject(ctx context.Context, accounts *Accounts, progress quotaProgress) map[string]string {
+	if q == nil || q.demo || accounts == nil {
+		return nil
+	}
+	return q.refreshWhereFullWindowClearProject(ctx, accounts, true, progress, func(string) bool { return true }, false, false, true, 0, false, true)
 }
 
 func (q *QuotaService) refreshSelected(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, selected string) map[string]string {
@@ -914,7 +1064,11 @@ func (q *QuotaService) RefreshActiveFromLocalHub(ctx context.Context, accounts *
 		return nil, false
 	}
 	snap, ok := fetchLocalHubQuotaForActive(ctx, q.localHubHome, canonicalEmail, canonicalEmail)
-	if !ok || snap == nil {
+	if !ok {
+		return nil, false
+	}
+	snap, ok = checkedHubSnapshot(original, snap)
+	if !ok {
 		return nil, false
 	}
 	work := copyAccount(original)
@@ -1077,7 +1231,7 @@ func (q *QuotaService) selectQuotaRefreshItemsWindow(accounts *Accounts, now tim
 	return fetch, done
 }
 
-func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRefreshItem, allowOnboard, forceModels, pace bool) <-chan quotaRefreshResult {
+func (q *QuotaService) runQuotaFetchWorkersClearProject(ctx context.Context, fetch []quotaRefreshItem, allowOnboard, forceModels, pace, clearProjectCache bool) <-chan quotaRefreshResult {
 	workers := minInt(q.getConcurrency(), len(fetch))
 	jobs := make(chan quotaRefreshItem)
 	results := make(chan quotaRefreshResult, len(fetch))
@@ -1100,7 +1254,7 @@ func (q *QuotaService) runQuotaFetchWorkers(ctx context.Context, fetch []quotaRe
 						continue
 					}
 				}
-				snapshot, hitHub, skippedHTTP, err := q.fetchEmailSingleflight(ctx, it.account, it.email, allowOnboard, forceModels)
+				snapshot, hitHub, skippedHTTP, err := q.fetchEmailSingleflightOptions(ctx, it.account, it.email, allowOnboard, forceModels, clearProjectCache)
 				lastWasCloud = !hitHub && !skippedHTTP
 				results <- quotaRefreshResult{item: it, snapshot: snapshot, err: err, hitHub: hitHub, skippedHTTP: skippedHTTP}
 			}
@@ -1126,6 +1280,10 @@ func (q *QuotaService) refreshWhereFull(ctx context.Context, accounts *Accounts,
 }
 
 func (q *QuotaService) refreshWhereFullWindow(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard, allowSuspended, forceModels bool, freshWindow time.Duration, pace bool) map[string]string {
+	return q.refreshWhereFullWindowClearProject(ctx, accounts, force, progress, pick, allowOnboard, allowSuspended, forceModels, freshWindow, pace, false)
+}
+
+func (q *QuotaService) refreshWhereFullWindowClearProject(ctx context.Context, accounts *Accounts, force bool, progress quotaProgress, pick func(email string) bool, allowOnboard, allowSuspended, forceModels bool, freshWindow time.Duration, pace, clearProjectCache bool) map[string]string {
 	if q == nil || q.demo {
 		return nil
 	}
@@ -1135,7 +1293,7 @@ func (q *QuotaService) refreshWhereFullWindow(ctx context.Context, accounts *Acc
 	if len(fetch) == 0 {
 		return errorsByEmail
 	}
-	results := q.runQuotaFetchWorkers(ctx, fetch, allowOnboard, forceModels, pace)
+	results := q.runQuotaFetchWorkersClearProject(ctx, fetch, allowOnboard, forceModels, pace, clearProjectCache)
 	patches := make(map[string]quotaRefreshPatch, len(fetch))
 	changed := false
 	for res := range results {
@@ -1204,6 +1362,9 @@ func shiftQuotaResets(groups []any, shift time.Duration) {
 	for _, group := range groups {
 		for _, raw := range getSlice(getMap(group)["buckets"]) {
 			bucket := getMap(raw)
+			if bucket["reset_estimated"] == true {
+				continue
+			}
 			if reset, err := parseUTC(getString(bucket, "reset_at")); err == nil {
 				bucket["reset_at"] = isoTime(reset.Add(shift))
 			}

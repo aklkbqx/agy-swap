@@ -972,11 +972,12 @@ func (a *Application) tuiDoctorViewContent(state *tuiState, width, height int) (
 	if p.PanelBg == "" {
 		cardInnerW = maxInt(1, rightW-4)
 	}
+	swapMode, _ := a.tuiSwapMode(state, lang)
 	cardRows := []string{
 		rowSpread("  "+accent+p.Bold+"Motion"+p.Reset+"      "+p.secondary()+motionMode+p.Reset, accent+"[M]"+p.Reset+"  ", cardInnerW, p),
 		"  " + p.Gray + "Sync sweep  " + p.Reset + p.secondary() + "Row 3 shimmer while refreshing only" + p.Reset,
 		rowSpread("  "+accent+p.Bold+"Language"+p.Reset+"    "+p.secondary()+strings.ToUpper(lang)+" · live EN/TH/JA/KO/ZH"+p.Reset, accent+"[L]"+p.Reset+"  ", cardInnerW, p),
-		"  " + p.Gray + "Auto-swap   " + p.Reset + p.secondary() + fmt.Sprintf("Sticky armed below %d%% reserve", maxInt(5, state.settings.AutoSwap.SwitchOutPct)) + p.Reset,
+		"  " + p.Gray + tuiT(lang, "relay_prefix") + "   " + p.Reset + p.secondary() + swapMode + p.Reset,
 		"  " + p.Gray + "Frame sync  " + p.Reset + p.secondary() + capsLabel + p.Reset,
 	}
 	contractCard := tuiWrapPanelSurface(p, append([]string{""}, append(cardRows, "")...), rightW, "")

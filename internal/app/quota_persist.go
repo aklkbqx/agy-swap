@@ -41,10 +41,13 @@ func (q *QuotaService) applyQuotaRefreshResult(accounts *Accounts, item quotaRef
 		original["cloud_project_cache"] = deepCopyMap(projCache)
 		patch.projectCache = deepCopyMap(projCache)
 		patch.hotChanged = true
-	} else if _, had := original["cloud_project_cache"]; had && fetchErr != nil && shouldForgetProject(fetchErr) {
-		delete(original, "cloud_project_cache")
-		patch.clearProjCache = true
-		patch.hotChanged = true
+	} else if prevPC, had := original["cloud_project_cache"]; had && fetchErr != nil {
+		prevAICode, _ := getMap(prevPC)["aicode"].(bool)
+		if shouldForgetProjectFor(fetchErr, prevAICode) || getMap(item.account["cloud_project_cache"]) == nil {
+			delete(original, "cloud_project_cache")
+			patch.clearProjCache = true
+			patch.hotChanged = true
+		}
 	}
 	if bu := accountBackoffUntil(item.account); !bu.IsZero() {
 		original["backoff_until"] = isoTime(bu)

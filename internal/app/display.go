@@ -267,7 +267,7 @@ func quotaWait(account Account, now time.Time, family string) (time.Duration, bo
 			if !isPoolFractionUsedUp(f) {
 				continue
 			}
-			reset, e := parseUTC(getString(b, "reset_at"))
+			reset, e := parseUTC(confirmedQuotaReset(b))
 			if e == nil && reset.Sub(now) > maxWait {
 				maxWait = max(0, reset.Sub(now))
 			}
@@ -301,6 +301,9 @@ func tierBadge(account Account, p palette) string {
 	if info.Trial {
 		return p.Yellow + accountTierFullLabel(account) + p.Reset
 	}
+	if info.UnifiedFallback {
+		return p.Yellow + label + " · unified" + p.Reset
+	}
 	return p.Gray + label + " · non-paid" + p.Reset
 }
 
@@ -309,8 +312,12 @@ type quotaGroupHealth struct {
 	label               string
 	bucket              string
 	fraction            float64
+	reportedFraction    float64
 	resetAt             time.Time
 	found               bool
+	cooldownActive      bool
+	cooldownReason      string
+	cooldownUntil       time.Time
 	fiveHourResetPassed bool
 	weeklyResetPassed   bool
 	reboundedToWeekly   bool
@@ -330,8 +337,12 @@ func quotaGroupHealthsAt(account Account, now time.Time) []quotaGroupHealth {
 			label:               st.Label,
 			bucket:              st.limitingName,
 			fraction:            st.Limiting.fraction,
+			reportedFraction:    st.ReportedFraction,
 			resetAt:             st.Limiting.resetAt,
 			found:               true,
+			cooldownActive:      st.CooldownActive,
+			cooldownReason:      st.CooldownReason,
+			cooldownUntil:       st.CooldownUntil,
 			fiveHourResetPassed: st.FiveHourResetPassed,
 			weeklyResetPassed:   st.WeeklyResetPassed,
 			reboundedToWeekly:   st.ReboundedToWeekly,
@@ -355,11 +366,15 @@ func quotaGroupLabel(group map[string]any) string {
 	return firstString(name, "Quota")
 }
 
+func quotaGroupIsLimited(group quotaGroupHealth) bool {
+	return isPoolFractionUsedUp(group.fraction) || group.cooldownActive
+}
+
 func bestAvailableQuotaGroup(groups []quotaGroupHealth) (quotaGroupHealth, bool) {
 	var best quotaGroupHealth
 	found := false
 	for _, group := range groups {
-		if isPoolFractionUsedUp(group.fraction) {
+		if quotaGroupIsLimited(group) {
 			continue
 		}
 		if !found || group.fraction > best.fraction {
@@ -372,7 +387,7 @@ func bestAvailableQuotaGroup(groups []quotaGroupHealth) (quotaGroupHealth, bool)
 func limitedQuotaGroupLabels(groups []quotaGroupHealth) []string {
 	labels := make([]string, 0, len(groups))
 	for _, group := range groups {
-		if isPoolFractionUsedUp(group.fraction) {
+		if quotaGroupIsLimited(group) {
 			labels = append(labels, group.label)
 		}
 	}
@@ -438,6 +453,17 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		}
 		return fmt.Sprintf("[%s] %sVerification required%s · agy-swap verify %s%s", tier, p.Yellow, p.Reset, getString(account, "email"), protectedTag)
 	}
+	if accountTokenReauthRequired(account) {
+		return fmt.Sprintf("[%s] %sSign in required%s%s", tier, p.Red, p.Reset, protectedTag)
+	}
+	if unverifiedPlanQuota(account) {
+		return fmt.Sprintf("[%s] %sQuota unverified%s%s", tier, p.Yellow, p.Reset, protectedTag)
+	}
+	if snapshot := getMap(account["quota_snapshot"]); snapshot != nil {
+		if observed, err := parseUTC(getString(snapshot, "observed_at")); err == nil && observed.After(now.Add(quotaFutureTolerance)) {
+			return fmt.Sprintf("[%s] Quota needs refresh%s", tier, protectedTag)
+		}
+	}
 	groups := quotaGroupHealthsAt(account, now)
 	if best, ok := bestAvailableQuotaGroup(groups); ok {
 		color := p.Green
@@ -453,15 +479,32 @@ func accountStatus(account Account, p palette, now time.Time) string {
 		return status + disabledTag + protectedTag
 	}
 	if len(groups) > 0 {
+		effResetFor := func(g quotaGroupHealth) time.Time {
+			if g.cooldownActive && !g.cooldownUntil.IsZero() && !isPoolFractionUsedUp(g.reportedFraction) {
+				return g.cooldownUntil
+			}
+			r := g.resetAt
+			if g.cooldownActive && !g.cooldownUntil.IsZero() && (r.IsZero() || g.cooldownUntil.After(r)) {
+				r = g.cooldownUntil
+			}
+			return r
+		}
 		limited := groups[0]
+		limReset := effResetFor(limited)
 		for _, group := range groups[1:] {
-			if !group.resetAt.IsZero() && (limited.resetAt.IsZero() || group.resetAt.Before(limited.resetAt)) {
+			candReset := effResetFor(group)
+			if !candReset.IsZero() && (limReset.IsZero() || candReset.Before(limReset)) {
 				limited = group
+				limReset = candReset
 			}
 		}
 		reset := ""
-		if !limited.resetAt.IsZero() && limited.resetAt.After(now) {
-			reset = fmt.Sprintf(" · %s resets in %s", limited.bucket, formatDuration(limited.resetAt.Sub(now).Seconds()))
+		if !limReset.IsZero() && limReset.After(now) {
+			if limited.cooldownActive && limited.cooldownReason != "" && (!isPoolFractionUsedUp(limited.reportedFraction) || limited.cooldownUntil.After(limited.resetAt)) {
+				reset = fmt.Sprintf(" · %s · resets in %s", cooldownReasonLabel(limited.cooldownReason), formatDuration(limReset.Sub(now).Seconds()))
+			} else {
+				reset = fmt.Sprintf(" · %s resets in %s", limited.bucket, formatDuration(limReset.Sub(now).Seconds()))
+			}
 		} else if limited.weeklyResetPassed || limited.fiveHourResetPassed {
 			reset = " · reset passed"
 		}
@@ -545,6 +588,9 @@ func formatQuotaBar(bucket map[string]any, p palette, now time.Time, width int) 
 			reset = " · refresh due"
 		}
 		reset += " (" + at.In(now.Location()).Format("Mon 02 Jan 15:04 -0700") + ")"
+		if est, _ := bucket["reset_estimated"].(bool); est {
+			reset += " (est.)"
+		}
 	}
 	return fmt.Sprintf("[%s] %6.2f%% remaining%s", bar, fraction*100, reset)
 }
@@ -576,6 +622,10 @@ func formatQuotaBarResponsive(bucket map[string]any, p palette, now time.Time, w
 	full := fmt.Sprintf("[%s] %.2f%% remaining", bar, fraction*100)
 	if remaining != "" {
 		full += " · resets in " + remaining
+		if bucket["reset_estimated"] == true {
+			full += " (est.)"
+			remaining = "~" + remaining
+		}
 	}
 	if visibleWidth(full) <= maxWidth {
 		return full

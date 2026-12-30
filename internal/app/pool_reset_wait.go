@@ -102,17 +102,6 @@ func earliestPoolRecoveryFor(accounts *Accounts, settings AppSettings, activeEma
 	maxWait := time.Duration(maxWaitSec) * time.Second
 	checkModel := need.checksModel(accounts)
 
-	allowed := map[string]bool{}
-	hasProfileScope := false
-	if profileName != "" && len(settings.Profiles) > 0 {
-		if _, ok := settings.Profiles[profileName]; ok {
-			hasProfileScope = true
-			for _, e := range scopedEligibleEmails(accounts, settings, profileName, "") {
-				allowed[strings.ToLower(e)] = true
-			}
-		}
-	}
-
 	activeTierRank := -1
 	if activeEmail != "" {
 		if activeAcc, ok := accounts.Get(activeEmail); ok && activeAcc != nil {
@@ -127,7 +116,7 @@ func earliestPoolRecoveryFor(accounts *Accounts, settings AppSettings, activeEma
 			continue
 		}
 		isActive := activeEmail != "" && strings.EqualFold(email, activeEmail)
-		if hasProfileScope && !allowed[strings.ToLower(email)] && !isActive {
+		if !inRecommendationScope(settings, profileName, "", email) && !isActive {
 			continue
 		}
 		if accountIsSuspended(acc) || accountTokenReauthRequired(acc) {

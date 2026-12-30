@@ -178,10 +178,15 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 	state := a.loadAutoSwapState()
 	now := a.renderTime()
 
+	threshold := float64(settings.AutoSwap.SwitchOutPct)
+	if !settings.AutoSwap.Enabled || settings.AutoSwap.Mode == "reactive-only" {
+		threshold = 0
+	}
 	snap := providers.ProviderSnapshot{
-		ID:        "agy",
-		Name:      "Antigravity",
-		Available: true,
+		SwitchOutPct: &threshold,
+		ID:           "agy",
+		Name:         "Antigravity",
+		Available:    true,
 		Capabilities: providers.ProviderCapabilities{
 			SwapScope:              providers.ScopeGlobal,
 			SupportsAutoSwap:       true,
@@ -210,21 +215,23 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 		paidVal := tierInfo.Paid
 
 		entry := providers.AccountSnapshot{
-			Provider:     "agy",
-			ID:           email,
-			Email:        email,
-			Alias:        alias,
-			Label:        providers.ShortEmailLabel(email, alias),
-			Slot:         i + 1,
-			Tier:         accountTierDisplayLabel(acc),
-			Paid:         &paidVal,
-			Trial:        tierInfo.Trial,
-			Restricted:   catalogLooksRestricted(acc) || accountExcludesThirdParty(acc),
-			ModelSummary: accountPositiveModelSummary(acc),
-			Active:       strings.EqualFold(active, email),
-			Protected:    accountIsProtected(acc),
-			Eligible:     !isIneligible && !suspended && !reauth,
-			Health:       providers.HealthUnknown,
+			Provider:           "agy",
+			ID:                 email,
+			Email:              email,
+			Alias:              alias,
+			Label:              providers.ShortEmailLabel(email, alias),
+			Slot:               i + 1,
+			Tier:               accountTierDisplayLabel(acc),
+			Paid:               &paidVal,
+			Trial:              tierInfo.Trial,
+			Restricted:         catalogLooksRestricted(acc) || accountExcludesThirdParty(acc),
+			ModelSummary:       accountPositiveModelSummary(acc),
+			Active:             strings.EqualFold(active, email),
+			Protected:          accountIsProtected(acc),
+			Eligible:           !isIneligible && !suspended && !reauth,
+			Stale:              !freshCandidateQuota(acc, now, candidateStaleWindow(settings)),
+			SkipRecommendation: !candidateAccountReady(acc, settings, "", candidateStaleWindow(settings), now) || state.accountCooldownRemaining(email, now) > 0,
+			Health:             providers.HealthUnknown,
 		}
 		qSnap := getMap(acc["quota_snapshot"])
 		hasLimits := len(activeLimits(acc, now.UTC())) > 0
@@ -233,7 +240,7 @@ func (b *appAgyBridge) Snapshot(ctx context.Context, refresh bool) (providers.Pr
 				entry.ObservedAt = getString(qSnap, "observed_at")
 			}
 			entry.Pools, entry.RemainingPct, entry.EarliestResetAt = buildDaemonPoolsForAccount(acc, now.UTC())
-			if usablePct, ok := bestUsableSharedPoolRemainingPctAt(acc, now.UTC()); ok && (entry.RemainingPct == nil || *entry.RemainingPct > 0 || usablePct > 0) {
+			if usablePct, ok := bestUsableSharedPoolRemainingPctAt(acc, now.UTC()); ok {
 				u := usablePct
 				entry.UsableRemainingPct = &u
 			}
@@ -300,7 +307,7 @@ func buildDaemonPoolsFromGroups(rawGroups []any) []providers.PoolSnapshot {
 				Window:       win,
 				RemainingPct: providers.FloatPtr(rem),
 				UsedPct:      providers.FloatPtr(used),
-				ResetAt:      getString(b, "reset_at"),
+				ResetAt:      confirmedQuotaReset(b),
 			})
 		}
 	}
@@ -310,46 +317,33 @@ func buildDaemonPoolsFromGroups(rawGroups []any) []providers.PoolSnapshot {
 func buildDaemonPoolsForAccount(acc Account, now time.Time) ([]providers.PoolSnapshot, *float64, string) {
 	states := effectivePoolResetStates(acc, now)
 	pools := make([]providers.PoolSnapshot, 0, len(states)+1)
-	if len(states) > 0 {
-		for _, st := range states {
-			lim := st.Limiting
-			expiredReset := !st.CooldownActive && !st.Paused && isPoolFractionUsedUp(lim.fraction) &&
-				((st.LimitingWindow == "5h" && st.FiveHourResetPassed) ||
-					(st.LimitingWindow == "weekly" && st.WeeklyResetPassed) ||
-					(!st.FiveHour.present && !st.Weekly.present && !lim.resetAt.IsZero() && now.After(lim.resetAt.Add(quotaResetReboundSlack))))
-			var remPtr, usedPtr *float64
-			if !expiredReset {
-				rem, used := providers.RemainingFromFraction(lim.fraction)
-				remPtr = providers.FloatPtr(rem)
-				usedPtr = providers.FloatPtr(used)
-			}
-			resetAt := ""
-			if !lim.resetAt.IsZero() {
-				resetAt = isoTime(lim.resetAt.UTC())
-			}
-			pools = append(pools, providers.PoolSnapshot{
-				ID:           st.ID,
-				Label:        st.Label,
-				Window:       st.LimitingWindow,
-				RemainingPct: remPtr,
-				UsedPct:      usedPtr,
-				ResetAt:      resetAt,
-			})
+	for _, st := range states {
+		lim := st.Limiting
+		expiredReset := !st.CooldownActive && !st.Paused && isPoolFractionUsedUp(lim.fraction) &&
+			((st.LimitingWindow == "5h" && st.FiveHourResetPassed) ||
+				(st.LimitingWindow == "weekly" && st.WeeklyResetPassed) ||
+				(!st.FiveHour.present && !st.Weekly.present && !lim.resetAt.IsZero() && now.After(lim.resetAt.Add(quotaResetReboundSlack))))
+		var remPtr, usedPtr *float64
+		if !expiredReset {
+			rem, used := providers.RemainingFromFraction(lim.fraction)
+			remPtr = providers.FloatPtr(rem)
+			usedPtr = providers.FloatPtr(used)
 		}
-	} else {
-		pools = buildDaemonPoolsFromGroups(quotaGroups(acc))
-	}
-	var snapObs time.Time
-	if qSnap := getMap(acc["quota_snapshot"]); qSnap != nil {
-		snapObs, _ = parseUTC(getString(qSnap, "observed_at"))
+		resetAt := ""
+		if !lim.resetAt.IsZero() {
+			resetAt = isoTime(lim.resetAt.UTC())
+		}
+		pools = append(pools, providers.PoolSnapshot{
+			ID:           st.ID,
+			Label:        st.Label,
+			Window:       st.LimitingWindow,
+			RemainingPct: remPtr,
+			UsedPct:      usedPtr,
+			ResetAt:      resetAt,
+		})
 	}
 	for _, al := range activeLimits(acc, now) {
-		if isLogLimitSupersededByRawSnapshot(acc, al.Limit) {
-			continue
-		}
-		limitObs, obsErr := parseUTC(getString(al.Limit, "observed_at"))
-		isAuto429 := getString(al.Limit, "source") == cooldown429Source
-		if len(states) > 0 && !isAuto429 && !snapObs.IsZero() && (obsErr != nil || limitObs.Before(snapObs)) {
+		if isStaleLogLimitSupersededBySnapshotAt(acc, al.Limit, now) {
 			continue
 		}
 		fam := firstNonEmpty(getString(al.Limit, "family"), getString(al.Limit, "model"), "cooldown")
@@ -375,7 +369,25 @@ func buildDaemonPoolsForAccount(acc Account, now time.Time) ([]providers.PoolSna
 			})
 		}
 	}
-	remPct, earliestReset := providers.FinalizePools(pools)
+	// Argon is a separate entitlement and does not limit the shared pools.
+	var remPct *float64
+	var earliestReset string
+	binding := -1
+	for i, pool := range pools {
+		if pool.RemainingPct == nil || !poolInFamily(acc, pool.ID, "") {
+			continue
+		}
+		if remPct == nil || *pool.RemainingPct < *remPct {
+			remPct = pool.RemainingPct
+			binding = i
+		}
+	}
+	if binding >= 0 {
+		pools[binding].Binding = true
+	}
+	if reset, ok := nextQuotaReset(acc, now); ok {
+		earliestReset = isoTime(reset)
+	}
 	return pools, remPct, earliestReset
 }
 
@@ -394,15 +406,22 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 	if err != nil {
 		return providers.SwapResult{}, err
 	}
-	settings, _ := a.loadSettings()
+	settings, err := a.loadSettings()
+	if err != nil {
+		return providers.SwapResult{}, err
+	}
 	from := a.activeEmail(ctx, accounts, a.credentials.Current(ctx))
 	target := strings.TrimSpace(req.Account)
-	if target == "" || strings.EqualFold(target, "best") {
+	best := target == "" || strings.EqualFold(target, "best")
+	if best {
 		snap, sErr := b.Snapshot(ctx, false)
 		if sErr != nil {
 			return providers.SwapResult{}, sErr
 		}
 		target = snap.RecommendedID
+		if target == "" {
+			return providers.SwapResult{}, errors.New("no eligible account")
+		}
 	}
 	email, err := resolveConfiguredTarget(target, accounts, settings)
 	if err != nil {
@@ -417,6 +436,16 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 	}
 	if inelig, blocked := accountEligibility(acc); blocked && inelig != nil {
 		return providers.SwapResult{}, fmt.Errorf("account %s is not eligible: %s", email, firstString(inelig.Reason, "blocked"))
+	}
+	if req.Automated || best {
+		now := a.renderTime()
+		state := a.loadAutoSwapState()
+		if state.CircuitOpen || state.accountCooldownRemaining(email, now) > 0 || accountIsSuspended(acc) || !candidateAccountReady(acc, settings, req.Family, candidateStaleWindow(settings), now) {
+			return providers.SwapResult{}, errors.New("selected account is no longer eligible")
+		}
+	}
+	if req.DryRun {
+		return providers.SwapResult{Provider: "agy", Mode: "global", From: from, To: email, Reason: "dry_run"}, nil
 	}
 	token, tokenErr := a.accountToken(ctx, acc)
 	if tokenErr != nil {
@@ -540,22 +569,23 @@ func (b *appAgyBridge) HistoryAndForecast(_ context.Context, limit int) (any, an
 	accounts, accErr := b.app.store.Load(false)
 	forecasts := make([]map[string]any, 0)
 	if accErr == nil && accounts != nil {
-		now := time.Now().UTC()
+		now := b.app.renderTime().UTC()
+		settings, settingsErr := b.app.loadSettings()
+		if settingsErr != nil {
+			return nil, nil, settingsErr
+		}
 		for _, email := range accounts.Order {
-			acc := accounts.ByEmail[email]
-			rem, group, reset, known := snapshotMinimum(acc)
-			if !known {
+			item := forecastItem(accounts.ByEmail[email], email, settings, now)
+			if item["known"] != true {
 				continue
 			}
-			item := map[string]any{
-				"provider":      "agy",
-				"email":         email,
-				"remaining_pct": rem,
-				"group":         group,
-			}
-			if !reset.IsZero() && reset.After(now) {
-				item["reset_at"] = isoTime(reset)
-				item["reset_in_sec"] = int(reset.Sub(now).Seconds())
+			item["provider"] = "agy"
+			if raw, ok := item["reset_at"].(string); ok {
+				if reset, err := parseUTC(raw); err == nil && reset.After(now) {
+					item["reset_in_sec"] = int(reset.Sub(now).Seconds())
+				} else {
+					delete(item, "reset_at")
+				}
 			}
 			forecasts = append(forecasts, item)
 		}

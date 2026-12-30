@@ -153,6 +153,8 @@ func TestHorizonV7DesktopDashboard112x34ShowsRelayTelemetryBayAndTabularLedger(t
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("COLORTERM", "truecolor")
 	a, state := horizonApp()
+	state.settings = defaultSettings()
+	state.settings.AutoSwap.Enabled = true
 
 	lines := a.tuiLines(state, 110, 34)
 	plain := stripEscapes(strings.Join(lines, "\n"))
@@ -169,7 +171,7 @@ func TestHorizonV7DesktopDashboard112x34ShowsRelayTelemetryBayAndTabularLedger(t
 
 	// Dual-Pool Telemetry Bay (Gemini left + Claude/GPT-OSS right) with slim 3-row digits, weekly top, & micro-ticks
 	for _, want := range []string{
-		"GEMINI", "CLAUDE / GPT-OSS", "weekly & 5h reserve",
+		"GEMINI", "CLAUDE / GPT-OSS", "Weekly & 5h quota",
 		"╷ ╷ ╭─╮", "╰─┤ ╰─┤", "  ╵ ──╯", // slim 49
 		"╭─╮ ╭─╮", "╰─┤ ╰─┤", // slim 99
 		"╵", "resets in 5d 0h", "4h 37m", "100%",
@@ -256,7 +258,7 @@ func TestHorizonV7CompactPane50x24MatchesMobileSpec(t *testing.T) {
 	for _, want := range []string{
 		"┗━●", "agy/swap", "L:EN",
 		"Studio Primary", "Gem wk", "Gem 5h", "C/G wk", "C/G 5h", "49%",
-		"ACCOUNTS · 2", "reserve",
+		"ACCOUNTS · 2", "Quota left",
 		"▎", "●", "○", "88%",
 	} {
 		if !strings.Contains(plain, want) {
@@ -382,6 +384,8 @@ func TestHorizonV7DoctorTwoColumnContractPaletteAllLocalesAndSizes(t *testing.T)
 	t.Setenv("NO_COLOR", "")
 	t.Setenv("COLORTERM", "truecolor")
 	a, state := horizonApp()
+	state.settings = defaultSettings()
+	state.settings.AutoSwap.Enabled = true
 
 	// Add an account needing verification so Doctor shows the verify banner too.
 	verAcc := Account{
@@ -400,7 +404,7 @@ func TestHorizonV7DoctorTwoColumnContractPaletteAllLocalesAndSizes(t *testing.T)
 	docPlain := stripEscapes(strings.Join(a.tuiLines(state, 110, 34), "\n"))
 	for _, want := range []string{
 		"DOCTOR CHECKS", "RUNTIME & INTERFACE CONTRACT",
-		"Motion", "Sync sweep", "Language", "GLYPH & SYMBOL KEY",
+		"Motion", "Sync sweep", "Language", "GLYPH & SYMBOL KEY", "% quota left",
 		"Fallback ASCII map", "Staging Pool", "staging@studio.dev",
 	} {
 		if !strings.Contains(docPlain, want) {
@@ -666,7 +670,7 @@ func TestHorizonV7Compact50x24ShowsPerPool5hAndPreservesItWhenStale(t *testing.T
 		"Gem wk", "52%",
 		"Gem 5h", "0%", "20m",
 		"C/G wk", "C/G 5h",
-		"5h 20m",
+		"back in 20m", "Auto-swap OFF",
 	} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("compact 50x24 stale 5h view missing %q:\n%s", want, plain)
