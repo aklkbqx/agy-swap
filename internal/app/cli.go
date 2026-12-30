@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,9 @@ func New(version string, in io.Reader, out, errOut io.Writer) (*Application, err
 	app.quota.SetVault(app.vault)
 	app.quota.localHubHome = paths.Home
 	app.quota.activeHint = func() string { return app.credentials.StoredActiveEmail() }
+	if runtime.GOOS == "linux" { // elsewhere agy reads the keychain, which a separate home does not hide
+		app.quota.agyUsage = readAgyUsage
+	}
 	if os.Getenv("AGY_SWAP_QUOTA_DEBUG") == "1" {
 		app.quota.SetDiagnostics(errOut)
 	}
