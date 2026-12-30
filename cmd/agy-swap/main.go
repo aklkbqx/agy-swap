@@ -17,7 +17,7 @@ import (
 	"github.com/aklkbqx/agy-swap/v3/internal/termsig"
 )
 
-var version = "3.2.1"
+var version = "3.3.0"
 var buildID = "dev"
 
 func main() {

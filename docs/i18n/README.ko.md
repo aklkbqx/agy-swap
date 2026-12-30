@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.2.1: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.3.0: Google Antigravity 로컬 계정 전환 및 할당량 콘솔" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (한국어)
@@ -105,6 +105,10 @@ agy-swap switch 2                      # 이메일, 별칭 또는 번호로 계�
 agy-swap next --family claude          # 할당량 갱신 후 여유 있는 다음 계정으로 전환
 agy-swap profile list                  # 워크스페이스 프로필 목록 확인
 agy-swap limits --refresh              # 5시간 및 주간 할당량 세부 창 확인
+agy-swap quota explain                 # 저장된 할당량 한도와 대기 시간이 사용에 미치는 영향을 확인합니다.
+agy-swap forecast                      # 모델 그룹별 할당량 초기화 시간을 표시합니다.
+agy-swap config check                  # 저장된 설정과 기본값을 변경 없이 확인합니다.
+agy-swap auto-swap simulate            # 저장된 할당량을 기준으로 실제 전환 없이 다음 계정을 미리 확인합니다.
 agy-swap limit set 1 6h --group claude # 수동 대기 시간 설정 또는 해제
 agy-swap statusline install            # Starship, tmux, zsh 프롬프트에 상태줄 추가
 agy-swap statusline ui                 # 대화형 TUI Studio 및 Cmd+Click 칩 설정 열기

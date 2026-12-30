@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg" />
-  <img alt="agy/swap v3.2.1: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.3.0: Local account switcher and quota console for Google Antigravity" src="docs/assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap
@@ -148,6 +148,10 @@ agy-swap profile list                  # list workspace account profiles
 agy-swap profile show work             # inspect rules and ranking policy for a profile
 agy-swap bind work                     # bind the current directory to a profile
 agy-swap limits --refresh              # inspect 5-hour and weekly quota windows
+agy-swap quota explain                 # Explain the saved quota limits and cooldowns.
+agy-swap forecast                      # Show when each model pool resets.
+agy-swap config check                  # Check saved settings and defaults without changing them.
+agy-swap auto-swap simulate            # Preview a switch using saved quota without switching accounts.
 agy-swap limit set 1 6h --group claude # set or clear manual cooldowns (limit clear to remove)
 ```
 

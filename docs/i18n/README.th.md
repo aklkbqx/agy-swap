@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.2.1: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.3.0: ตัวสลับบัญชีและคอนโซลดูโควตา Google Antigravity ในเทอร์มินัล" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (ภาษาไทย)
@@ -134,6 +134,10 @@ agy-swap sessions                      # ตรวจเซสชัน agy ใ�
 agy-swap profile list                  # ดูโปรไฟล์บัญชีที่ตั้งไว้สำหรับแต่ละงาน
 agy-swap bind work                     # ผูกโฟลเดอร์ปัจจุบันเข้ากับโปรไฟล์
 agy-swap limits --refresh              # ดูหน้าต่างโควตา 5 ชั่วโมงและรายสัปดาห์
+agy-swap quota explain                 # ดูว่าโควตาที่บันทึกไว้และช่วงพักมีผลต่อการใช้งานอย่างไร
+agy-swap forecast                      # ดูเวลารีเซ็ตโควตาของแต่ละกลุ่มโมเดล
+agy-swap config check                  # ตรวจค่าที่บันทึกไว้และค่าเริ่มต้นโดยไม่แก้ไขการตั้งค่า
+agy-swap auto-swap simulate            # ดูว่าจะสลับไปบัญชีไหนจากโควตาที่บันทึกไว้ โดยไม่สลับจริง
 agy-swap limit set 1 6h --group claude # ตั้งหรือล้างเวลาพักบัญชีด้วยตนเอง
 ```
 

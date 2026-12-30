@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.2.1: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.3.0: Google Antigravity 向けローカルアカウント切り替え・クォータコンソール" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (日本語)
@@ -105,6 +105,10 @@ agy-swap switch 2                      # メール・別名・番号で切り替
 agy-swap next --family claude          # クォータを更新して次の利用可能アカウントへ切り替え
 agy-swap profile list                  # ワークスペース別プロファイル一覧
 agy-swap limits --refresh              # 5 時間枠・週間枠の詳細を表示
+agy-swap quota explain                 # 保存済みの利用枠と待機時間の影響を確認します。
+agy-swap forecast                      # モデルグループごとの利用枠のリセット時刻を表示します。
+agy-swap config check                  # 保存済みの設定と既定値を変更せずに確認します。
+agy-swap auto-swap simulate            # 保存済みの利用枠から切り替え先を確認します。アカウントは切り替わりません。
 agy-swap limit set 1 6h --group claude # 手動クールダウンの設定・解除
 agy-swap statusline install            # Starship / tmux / zsh 用ステータスラインを設定
 agy-swap statusline ui                 # 対話型 TUI Studio と Cmd+Click 設定を開く

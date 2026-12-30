@@ -15,7 +15,7 @@ go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.2.1 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.3.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
@@ -232,6 +232,16 @@ HOME="$PROFILE_HOME" AGY_SWAP_SKIP_SYNC=1 WSL_INTEROP=1 "$AGY_BIN"
 ```
 
 On the first run, `agy` signs in for `$PROFILE_HOME` and keeps that session in `$PROFILE_HOME/.gemini`, while your normal terminals and the Antigravity IDE continue switching through `agy-swap`.
+
+### Inspect saved quotas and settings
+
+`agy-swap quota explain` shows how the saved limits and cooldowns affect the active account. Use `--account` to inspect another account. Run `agy-swap limits --refresh` first if you need fresh data.
+
+`agy-swap forecast` lists reset times by model pool. Use `agy-swap forecast --refresh` to request a fresh reading.
+
+`agy-swap auto-swap simulate` uses saved quota to explain whether a switch would happen. You can narrow the preview with `--profile`, `--family` or `--model`. It leaves the active account unchanged. A real switch checks availability again.
+
+`agy-swap config check` reports saved settings and defaults without rewriting the configuration.
 
 ### Supervised CLI auto-swapping
 

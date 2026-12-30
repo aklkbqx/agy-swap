@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.3.0
+
+### Features
+
+- Run `agy-swap quota explain` to see how saved quota windows and cooldowns affect the quota you can use. Run `agy-swap forecast` to see when each model pool resets.
+- Preview which account would take over and why with `agy-swap auto-swap simulate`. It uses saved quota and leaves the active account unchanged.
+- Check saved preferences and see where defaults apply with `agy-swap config check`.
+
+### Fixes
+
+- Show weekly and five-hour quota separately for unified sign-ins. Distinguish the selected account from the active session and show when automatic switching is off. Refs #125.
+- Keep automatic account selection within the chosen profile and preserve saved settings when restoring older backups. Values already lost from a backup cannot be recovered.
+- Website update for v3.3.0.
+
+### Known limitation
+
+- Quota readings for Pro, Starter and Ultra still need comparison with `/usage` on live accounts. Refs #125.
+
 ## 3.2.1
 
 ### Fixes

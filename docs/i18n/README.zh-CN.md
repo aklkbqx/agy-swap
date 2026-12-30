@@ -1,7 +1,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/banner-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="../assets/banner-light.svg" />
-  <img alt="agy/swap v3.2.1: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
+  <img alt="agy/swap v3.3.0: Google Antigravity 本地终端账号切换与配额控制台" src="../assets/banner-dark.svg" width="100%" />
 </picture>
 
 # agy-swap (简体中文)
@@ -105,6 +105,10 @@ agy-swap switch 2                      # 按邮箱、别名或序号切换账号
 agy-swap next --family claude          # 刷新配额并轮换到下一个可用账号
 agy-swap profile list                  # 查看工作区账号配置
 agy-swap limits --refresh              # 查看 5 小时与每周配额窗口
+agy-swap quota explain                 # 查看已保存的配额上限和冷却时间对可用额度的影响。
+agy-swap forecast                      # 查看各模型组的配额重置时间。
+agy-swap config check                  # 检查已保存的设置和默认值，不修改配置。
+agy-swap auto-swap simulate            # 根据已保存的配额预览将切换到哪个账号，不实际切换。
 agy-swap limit set 1 6h --group claude # 设置或清除手动冷却时间
 agy-swap statusline install            # 为 Starship、tmux 或 zsh 配置状态栏
 agy-swap statusline ui                 # 打开交互式 TUI Studio 与 Cmd+Click 芯片设置
