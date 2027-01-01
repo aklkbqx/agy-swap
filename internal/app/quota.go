@@ -37,6 +37,8 @@ type QuotaService struct {
 	forceJitter bool
 	// activeHint prioritizes the active account first during multi-account refresh.
 	activeHint func() string
+	// agyUsage reads the limits agy reports for a unified sign-in on Linux.
+	agyUsage func(ctx context.Context, tokenData, email string) []any
 	// localHubHome enables read-only local hub quota fast path (<20 ms, 0 Google calls)
 	// for the active account when a matching local `agy --hub` process is running.
 	localHubHome string

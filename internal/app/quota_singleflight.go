@@ -443,24 +443,32 @@ func (q *QuotaService) fetchEmailSingleflightOptions(ctx context.Context, accoun
 	hadProj := prevPC != nil
 	hadAICode, _ := prevPC["aicode"].(bool)
 	hadBackoff := getString(account, "backoff_until") != "" || !q.persistedBackoffUntil(email).IsZero()
+	usedFallback := false
 	snap, fetchErr := q.fetchCloudWithOptionsClearProject(ctx, account, email, allowOnboard, forceModels, clearProjectCache)
-	backoffUntil, hasBackoff := q.noteRead(email, fetchErr)
-	if fetchErr == nil && hadBackoff {
-		delete(account, "backoff_until")
-		backoffUntil = time.Time{}
-		hasBackoff = true
-	} else if hasBackoff {
-		if backoffUntil.IsZero() {
+	if fetchErr == nil {
+		snap, usedFallback, fetchErr = q.withRealLimits(ctx, account, email, snap)
+	}
+	var backoffUntil time.Time
+	var hasBackoff bool
+	if !usedFallback {
+		backoffUntil, hasBackoff = q.noteRead(email, fetchErr)
+		if fetchErr == nil && hadBackoff {
 			delete(account, "backoff_until")
-		} else {
-			account["backoff_until"] = isoTime(backoffUntil.UTC())
+			backoffUntil = time.Time{}
+			hasBackoff = true
+		} else if hasBackoff {
+			if backoffUntil.IsZero() {
+				delete(account, "backoff_until")
+			} else {
+				account["backoff_until"] = isoTime(backoffUntil.UTC())
+			}
 		}
 	}
 	if q.store != nil && ctx.Err() == nil {
 		nextPC := getMap(account["cloud_project_cache"])
-		downgradedAICode := fetchErr == nil && hadAICode && nextPC != nil && nextPC["aicode"] != true
+		downgradedAICode := fetchErr == nil && !usedFallback && hadAICode && nextPC != nil && nextPC["aicode"] != true
 		clearProj := (fetchErr != nil && (shouldForgetProjectFor(fetchErr, hadAICode) || (hadProj && nextPC == nil))) || downgradedAICode
-		q.flushSingleHotEntry(email, account, snap, clearProj, backoffUntil, hasBackoff, fetchErr == nil)
+		q.flushSingleHotEntry(email, account, snap, clearProj, backoffUntil, hasBackoff, fetchErr == nil && !usedFallback)
 	}
 	return snap, false, false, fetchErr
 }

@@ -59,11 +59,12 @@ func TestUnifiedSessionPrecedenceSwitchAndClear(t *testing.T) {
 func TestUnifiedFirstLoginRollback(t *testing.T) {
 	c := NewCredentials(testPaths(t))
 	path := c.paths.OAuthToken + "-unified"
+	targets := append([]string{path}, c.unifiedMarkerPaths()...)
 	snap, err := snapshotFiles(c.loginBackupPaths()...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{path, path + "-session"} {
+	for _, name := range targets {
 		if err := atomicWrite(name, []byte("new"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -71,9 +72,9 @@ func TestUnifiedFirstLoginRollback(t *testing.T) {
 	if !restoreFiles(snap) {
 		t.Fatal("restore")
 	}
-	for _, name := range []string{path, path + "-session"} {
+	for _, name := range targets {
 		if _, err := os.Stat(name); !os.IsNotExist(err) {
-			t.Error("cancelled login left unified state")
+			t.Errorf("cancelled login left unified state: %s", name)
 		}
 	}
 }
@@ -169,5 +170,47 @@ func TestUnifiedEmailOnlyRejectsConflicts(t *testing.T) {
 	}
 	if extractEmailHint(token) != "" {
 		t.Fatal("unsigned metadata must not establish identity")
+	}
+}
+
+// agy 1.5.32 writes the unified session marker to ~/.gemini instead of beside the token file.
+func TestUnifiedSessionMarkerOfNewerAgy(t *testing.T) {
+	c := NewCredentials(testPaths(t))
+	path := c.paths.OAuthToken + "-unified"
+	marker := c.unifiedMarkerPaths()[1]
+	fresh := decodeToken(tokenBlob(t, "new@example.com", true, "new", time.Time{}))
+	if err := atomicWriteJSON(path, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(marker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := snapshotFiles(c.loginBackupPaths()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.writeOAuthFiles(tokenBlob(t, "old@example.com", true, "legacy", time.Time{}), "old@example.com") {
+		t.Fatal("switch")
+	}
+	if got := decodeToken(readOAuthTokenFromFile(path)); got["id_token_email"] != "old@example.com" {
+		t.Error("switch left the previous account in the unified file")
+	}
+	if !c.deleteOAuthFiles() {
+		t.Fatal("clear")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("%s survived logout", path)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("marker %s must persist across logout for subsequent use: %v", marker, err)
+	}
+	if !c.writeOAuthFiles(tokenBlob(t, "again@example.com", true, "again", time.Time{}), "again@example.com") {
+		t.Fatal("use after logout")
+	}
+	if got := decodeToken(readOAuthTokenFromFile(path)); got["id_token_email"] != "again@example.com" {
+		t.Errorf("use after logout did not write unified file with 1.5.32 marker: %v", got)
+	}
+	if !restoreFiles(snap) || tokenRefreshToken(c.readOAuthToken()) != "new" {
+		t.Fatal("rollback did not restore original new token")
 	}
 }

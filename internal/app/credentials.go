@@ -297,14 +297,27 @@ func (c *Credentials) Set(ctx context.Context, token string) bool {
 }
 func (c *Credentials) Delete(ctx context.Context) bool { return c.backend.Delete(ctx) }
 
-// agy selects its unified file only while the adjacent marker exists.
+// agy 1.5.31 keeps the marker of a unified sign-in beside the token file, 1.5.32 one folder up.
+func (c *Credentials) unifiedMarkerPaths() []string {
+	if c == nil || c.paths.OAuthToken == "" {
+		return nil
+	}
+	return []string{
+		c.paths.OAuthToken + "-unified-session",
+		filepath.Join(filepath.Dir(filepath.Dir(c.paths.OAuthToken)), "antigravity-unified-session"),
+	}
+}
+
+// agy selects its unified file only while a marker exists.
 func (c *Credentials) unifiedTokenPath() string {
 	if c == nil || c.paths.OAuthToken == "" {
 		return ""
 	}
 	path := c.paths.OAuthToken + "-unified"
-	if info, err := os.Lstat(path + "-session"); err == nil && info.Mode().IsRegular() {
-		return path
+	for _, marker := range c.unifiedMarkerPaths() {
+		if info, err := os.Lstat(marker); err == nil && info.Mode().IsRegular() {
+			return path
+		}
 	}
 	return ""
 }
@@ -318,7 +331,7 @@ func (c *Credentials) loginBackupPaths() []string {
 		if c.unifiedTokenPath() == "" {
 			paths = append(paths, path)
 		}
-		paths = append(paths, path+"-session")
+		paths = append(paths, c.unifiedMarkerPaths()...)
 	}
 	return paths
 }
