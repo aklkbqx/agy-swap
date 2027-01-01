@@ -520,16 +520,26 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) isAuthorizedRequest(r *http.Request) bool {
+func extractAuthToken(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	if tok := strings.TrimSpace(r.Header.Get("X-Swap-Token")); tok != "" {
-		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
+		return tok
 	}
 	authz := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(authz), "bearer ") {
-		tok := strings.TrimSpace(authz[7:])
-		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
+		return strings.TrimSpace(authz[7:])
 	}
-	return false
+	return ""
+}
+
+func (s *Server) isAuthorizedRequest(r *http.Request) bool {
+	tok := extractAuthToken(r)
+	if tok == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) == 1
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

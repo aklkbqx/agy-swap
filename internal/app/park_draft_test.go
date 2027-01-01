@@ -200,3 +200,16 @@ func TestParkRefusesWhenPaneStateIsUnknown(t *testing.T) {
 		}
 	})
 }
+
+func TestParkRefusesUnscriptedEmptyCapture(t *testing.T) {
+	deps, drv, cp := parkFixture(t, "p-unscripted", emptyPromptScreen)
+	delete(drv.captures, "p-unscripted")
+	slot := &activeRecoveredSlot{Candidate: recoveryCandidate{PaneID: "p-unscripted", Project: "p-unscripted"}}
+	if parkRecoveredSlot(context.Background(), deps, slot, cp, &RecoveryRunSummary{}) || len(drv.sent) != 0 {
+		t.Fatalf("parkRecoveredSlot typed /exit on empty unscripted capture: %+v", drv.sent)
+	}
+	wd := watchdogDeps{paths: deps.paths, driver: drv, now: deps.now, sleep: deps.sleep, isProcessAlive: deps.isProcessAlive}
+	if parkWatchdogVictim(context.Background(), wd, cp) || len(drv.sent) != 0 {
+		t.Fatalf("parkWatchdogVictim typed /exit on empty unscripted capture: %+v", drv.sent)
+	}
+}

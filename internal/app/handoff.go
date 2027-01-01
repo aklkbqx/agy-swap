@@ -32,14 +32,7 @@ const (
 	maxStagedArtifactBytes        = 256 * 1024
 )
 
-type handoffSecretPattern struct {
-	name        string
-	re          *regexp.Regexp
-	replacement string
-}
-
 var (
-	handoffEmailRE             = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	handoffSlugRE              = regexp.MustCompile(`[^a-z0-9]+`)
 	handoffBrainUUIDRE         = regexp.MustCompile(`(brain[/\\])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 	handoffWorktreeUUIDRE      = regexp.MustCompile(`(?i)((?:brain|worktrees|conversations|log|daemon|cache)(?:[/\\]|%2f|%5c))[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
@@ -57,134 +50,7 @@ var (
 	handoffUploadedPathRE      = regexp.MustCompile(`[^\s"'` + "`" + `<>]+\.user_uploaded[/\\][^\s"'` + "`" + `<>]+`)
 	handoffScratchPathRE       = regexp.MustCompile(`(?i)[^\s"'` + "`" + `<>()]*\.gemini[/\\]antigravity(?:-cli)?[/\\]brain[/\\][^\s"'` + "`" + `<>()]+[/\\]scratch[/\\][^\s"'` + "`" + `<>()]+`)
 
-	handoffSecretRE = []handoffSecretPattern{
-		{
-			name:        "pem_private_key",
-			re:          regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
-			replacement: "[redacted-private-key]",
-		},
-		{
-			name:        "pem_private_key_truncated",
-			re:          regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:[ \t]*\r?\n)*(?:(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n]*|[A-Za-z0-9+/=]{8,}))*`),
-			replacement: "[redacted-private-key]",
-		},
-		{
-			// A capture can hold only the tail of a key: hide the key text before a lone END line.
-			name:        "pem_private_key_lone_end",
-			re:          regexp.MustCompile(`(?m)(?:^(?:(?:Proc-Type|DEK-Info):[^\r\n]*|[ \t]*|[A-Za-z0-9+/=]{8,})\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
-			replacement: "[redacted-private-key]",
-		},
-		{
-			name:        "google_oauth_access_token",
-			re:          regexp.MustCompile(`\bya29\.[A-Za-z0-9._\-]{12,}`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "google_oauth_refresh_token",
-			re:          regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(1//[A-Za-z0-9._\-]{12,})`),
-			replacement: "${1}[redacted-secret]",
-		},
-		{
-			name:        "google_api_key",
-			re:          regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{20,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "jwt",
-			re:          regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "github_token",
-			re:          regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "gitlab_pat",
-			re:          regexp.MustCompile(`\bglpat-[A-Za-z0-9_\-]{16,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "slack_token",
-			re:          regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z\-]{10,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "stripe_key",
-			re:          regexp.MustCompile(`\b(?:sk|rk)_live_[0-9A-Za-z]{16,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "anthropic_key",
-			re:          regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_\-]{16,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "npm_token",
-			re:          regexp.MustCompile(`\bnpm_[A-Za-z0-9]{16,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "pypi_token",
-			re:          regexp.MustCompile(`\bpypi-[A-Za-z0-9_\-]{24,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "sendgrid_key",
-			re:          regexp.MustCompile(`\bSG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "huggingface_token",
-			re:          regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "sk_secret_key",
-			re:          regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(sk-[A-Za-z0-9_\-]{16,})\b`),
-			replacement: "${1}[redacted-secret]",
-		},
-		{
-			name:        "aws_access_key",
-			re:          regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
-			replacement: "[redacted-secret]",
-		},
-		{
-			name:        "auth_header",
-			re:          regexp.MustCompile(`(?i)((?:authorization|proxy-authorization|auth)\s*[:=]\s*["']?(?:Bearer|Basic)\s+)([A-Za-z0-9._\-+/=]{8,})`),
-			replacement: "${1}[redacted-secret]",
-		},
-		{
-			name:        "credentialed_uri",
-			re:          regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver|http|https|ftp|ftps|sftp|ldap|ldaps|clickhouse|nats|kafka)://)([^\s/@"'` + "`" + `<>:]*):([^\s/@"'` + "`" + `<>]+)@`),
-			replacement: "${1}[redacted-creds]@",
-		},
-		{
-			name:        "signed_url_query_param",
-			re:          regexp.MustCompile(`(?i)([?&](?:token|sig|signature|access_token|refresh_token|id_token|api_key|apikey|client_secret|X-Goog-Signature|X-Goog-Credential|X-Amz-Signature|X-Amz-Security-Token)=)([^&\s"'` + "`" + `<>()\]\}\[]+)`),
-			replacement: "${1}[redacted-secret]",
-		},
-		{
-			name:        "signed_header_kv",
-			re:          regexp.MustCompile(`(?i)(\b(?:X-Goog-Signature|X-Amz-Signature|X-Amz-Security-Token)=)([^&\s"'` + "`" + `<>()\]\}\[]+)`),
-			replacement: "${1}[redacted-secret]",
-		},
-		{
-			name:        "go_keyring_base64",
-			re:          regexp.MustCompile(`go-keyring-base64:[A-Za-z0-9+/=_\-]{8,}`),
-			replacement: "[redacted-secret]",
-		},
-	}
-
-	handoffSecretBareBearerRE = regexp.MustCompile(`(\bBearer\s+)([A-Za-z0-9._\-+/=]{12,})`)
-	handoffSecretBareBasicRE  = regexp.MustCompile(`(\bBasic\s+)([A-Za-z0-9+/=]{12,})`)
-	handoffCanaryYa29RE       = regexp.MustCompile(`\bya29\.[^\s"'` + "`" + `<>()\[\]]+`)
-	handoffCanaryRefreshRE    = regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(1//[^\s"'` + "`" + `<>()\[\]]+)`)
-	handoffCanaryPEMRE        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
-	handoffANSICSIRE          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	handoffANSIOSCRE          = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
-	handoffBidiRE             = regexp.MustCompile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]")
-	handoffTildeFenceLineRE   = regexp.MustCompile(`(?m)^([ \t]*)~~~`)
+	handoffTildeFenceLineRE = regexp.MustCompile(`(?m)^([ \t]*)~~~`)
 )
 
 // HandoffRedactionSet collects all dynamic cross-account identifiers (coordinator

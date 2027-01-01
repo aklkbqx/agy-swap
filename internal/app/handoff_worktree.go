@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/redact"
 )
 
 const (
@@ -790,9 +792,9 @@ func hunkContainsHighConfidenceSecret(hunk string) bool {
 	if _, hit := ScrubHandoffSecrets(hunk); hit {
 		return true
 	}
-	return handoffCanaryPEMRE.MatchString(hunk) ||
-		handoffCanaryYa29RE.MatchString(hunk) ||
-		handoffCanaryRefreshRE.MatchString(hunk)
+	return redact.CanaryPEMRE.MatchString(hunk) ||
+		redact.CanaryYa29RE.MatchString(hunk) ||
+		redact.CanaryRefreshRE.MatchString(hunk)
 }
 
 func isBinaryOrEscapingDiffHunk(hunk string) bool {

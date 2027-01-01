@@ -1,11 +1,12 @@
 package app
 
 import (
-	"encoding/base64"
 	"net/url"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/redact"
 )
 
 type redactionLiteralRule struct {
@@ -81,6 +82,9 @@ func redactHandoffTextPreservingLayout(text string, set HandoffRedactionSet) str
 	if text == "" {
 		return ""
 	}
+	// 0. Strip ANSI/bidi/zero-width control sequences before any literal, path,
+	// URI, signature, secret, or email check so split markers cannot bypass redaction.
+	text = redact.StripControlSequences(text)
 	// 1. Exact literal scrub sorted longest-first BEFORE structural regex passes.
 	text = scrubExactRedactionSetLiterals(text, set)
 
@@ -100,7 +104,7 @@ func redactHandoffTextPreservingLayout(text string, set HandoffRedactionSet) str
 
 	// 5. Smart email redaction (explicit set + consumer/non-allowlisted domains).
 	explicitSet := buildExplicitEmailSet(set.Emails)
-	text = handoffEmailRE.ReplaceAllStringFunc(text, func(match string) string {
+	text = redact.EmailRE.ReplaceAllStringFunc(text, func(match string) string {
 		return redactHandoffEmail(match, explicitSet)
 	})
 	return text
@@ -186,23 +190,7 @@ func sanitizeMarkdownFenceBody(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := handoffANSIOSCRE.ReplaceAllString(s, "")
-	out = handoffANSICSIRE.ReplaceAllString(out, "")
-	out = handoffBidiRE.ReplaceAllString(out, "")
-	out = strings.ReplaceAll(out, "\r\n", "\n")
-	out = strings.ReplaceAll(out, "\r", "\n")
-	var b strings.Builder
-	b.Grow(len(out))
-	for _, r := range out {
-		if r < 0x20 && r != '\n' && r != '\t' {
-			continue
-		}
-		if r == 0x7f || (r >= 0x80 && r <= 0x9f) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	cleaned := strings.ReplaceAll(b.String(), "```", "'''")
+	cleaned := strings.ReplaceAll(redact.StripControlSequences(s), "```", "'''")
 	return handoffTildeFenceLineRE.ReplaceAllString(cleaned, "${1}~-~")
 }
 
@@ -224,90 +212,7 @@ func ScrubHandoffSecrets(text string) (scrubbed string, hitHighConfidence bool) 
 }
 
 func scrubHandoffSecretsDetailed(text string) (string, []string) {
-	if text == "" {
-		return "", nil
-	}
-	out := text
-	var matched []string
-	for _, rule := range handoffSecretRE {
-		if rule.re.MatchString(out) {
-			matched = append(matched, rule.name)
-			out = rule.re.ReplaceAllString(out, rule.replacement)
-		}
-	}
-	if handoffSecretBareBearerRE.MatchString(out) {
-		bearerHit := false
-		out = handoffSecretBareBearerRE.ReplaceAllStringFunc(out, func(match string) string {
-			sub := handoffSecretBareBearerRE.FindStringSubmatch(match)
-			if len(sub) != 3 || !looksLikeOpaqueSecretToken(sub[2]) {
-				return match
-			}
-			bearerHit = true
-			return sub[1] + "[redacted-secret]"
-		})
-		if bearerHit {
-			matched = append(matched, "bearer_token")
-		}
-	}
-	if handoffSecretBareBasicRE.MatchString(out) {
-		basicHit := false
-		out = handoffSecretBareBasicRE.ReplaceAllStringFunc(out, func(match string) string {
-			sub := handoffSecretBareBasicRE.FindStringSubmatch(match)
-			if len(sub) != 3 || !looksLikeBasicAuthBase64(sub[2]) {
-				return match
-			}
-			basicHit = true
-			return sub[1] + "[redacted-secret]"
-		})
-		if basicHit {
-			matched = append(matched, "basic_auth")
-		}
-	}
-	return out, matched
-}
-
-func looksLikeOpaqueSecretToken(tok string) bool {
-	if len(tok) < 12 {
-		return false
-	}
-	hasUpper := false
-	hasLower := false
-	hasDigitOrSymbol := false
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		switch {
-		case c >= 'A' && c <= 'Z':
-			hasUpper = true
-		case c >= 'a' && c <= 'z':
-			hasLower = true
-		default:
-			hasDigitOrSymbol = true
-		}
-	}
-	return hasDigitOrSymbol || (hasUpper && hasLower)
-}
-
-func looksLikeBasicAuthBase64(tok string) bool {
-	if len(tok) < 12 || !looksLikeOpaqueSecretToken(tok) {
-		return false
-	}
-	decoded, err := base64.StdEncoding.DecodeString(tok)
-	if err != nil {
-		decoded, err = base64.RawStdEncoding.DecodeString(tok)
-		if err != nil {
-			return false
-		}
-	}
-	colonIdx := -1
-	for i, b := range decoded {
-		if b < 0x20 || b > 0x7E {
-			return false
-		}
-		if b == ':' && colonIdx < 0 {
-			colonIdx = i
-		}
-	}
-	return colonIdx >= 0 && colonIdx+1 < len(decoded)
+	return redact.ScrubSecrets(text)
 }
 
 // CanaryScanRendered performs a final fail-closed scan over rendered handoff
@@ -319,7 +224,10 @@ func CanaryScanRendered(text string, set HandoffRedactionSet) (clean string, lea
 	if text == "" {
 		return "", nil
 	}
-	out := text
+	// Scan control-stripped text so ANSI/bidi/zero-width sequences cannot split
+	// emails, UUIDs, literals, session paths, or short token prefixes. Return
+	// the original text untouched byte-for-byte when zero leaks are detected.
+	out := redact.StripControlSequences(text)
 	seenLeaks := map[string]bool{}
 	addLeak := func(tag string) {
 		if !seenLeaks[tag] {
@@ -372,17 +280,17 @@ func CanaryScanRendered(text string, set HandoffRedactionSet) (clean string, lea
 	}
 
 	// 5. Fail-closed catch-all for short/truncated PEM, ya29., and 1// markers.
-	if handoffCanaryPEMRE.MatchString(out) {
+	if redact.CanaryPEMRE.MatchString(out) {
 		addLeak("pem_private_key")
-		out = handoffCanaryPEMRE.ReplaceAllString(out, "[redacted-private-key]")
+		out = redact.CanaryPEMRE.ReplaceAllString(out, "[redacted-private-key]")
 	}
-	if handoffCanaryYa29RE.MatchString(out) {
+	if redact.CanaryYa29RE.MatchString(out) {
 		addLeak("google_oauth_access_token")
-		out = handoffCanaryYa29RE.ReplaceAllString(out, "[redacted-secret]")
+		out = redact.CanaryYa29RE.ReplaceAllString(out, "[redacted-secret]")
 	}
-	if handoffCanaryRefreshRE.MatchString(out) {
+	if redact.CanaryRefreshRE.MatchString(out) {
 		addLeak("google_oauth_refresh_token")
-		out = handoffCanaryRefreshRE.ReplaceAllString(out, "${1}[redacted-secret]")
+		out = redact.CanaryRefreshRE.ReplaceAllString(out, "${1}[redacted-secret]")
 	}
 
 	// 5b. Verify zero surviving JSON conversation/trajectory UUIDs or cryptographic signatures.
@@ -398,8 +306,8 @@ func CanaryScanRendered(text string, set HandoffRedactionSet) (clean string, lea
 
 	// 6. Verify zero surviving consumer or non-allowlisted emails.
 	explicitSet := buildExplicitEmailSet(set.Emails)
-	if handoffEmailRE.MatchString(out) {
-		out = handoffEmailRE.ReplaceAllStringFunc(out, func(match string) string {
+	if redact.EmailRE.MatchString(out) {
+		out = redact.EmailRE.ReplaceAllStringFunc(out, func(match string) string {
 			redacted := redactHandoffEmail(match, explicitSet)
 			if redacted != match {
 				addLeak("email")
@@ -408,6 +316,9 @@ func CanaryScanRendered(text string, set HandoffRedactionSet) (clean string, lea
 		})
 	}
 
+	if len(leaks) == 0 {
+		return text, nil
+	}
 	return out, leaks
 }
 

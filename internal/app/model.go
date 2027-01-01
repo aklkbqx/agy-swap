@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/aklkbqx/agy-swap/v3/internal/redact"
 )
 
 type Account map[string]any
@@ -239,8 +241,8 @@ func cleanDisplayText(value string) string {
 	if value == "" {
 		return ""
 	}
-	stripped := handoffANSIOSCRE.ReplaceAllString(value, "")
-	stripped = handoffANSICSIRE.ReplaceAllString(stripped, "")
+	stripped := redact.ANSIOSCRE.ReplaceAllString(value, "")
+	stripped = redact.ANSICSIRE.ReplaceAllString(stripped, "")
 	return cleanText(stripped)
 }
 

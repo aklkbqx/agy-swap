@@ -17,6 +17,8 @@ import (
 const (
 	defaultCoalesceWindow = 250 * time.Millisecond
 	wsAuthTimeout         = 5 * time.Second
+	wsCooldownAuthWait    = 1 * time.Second
+	wsPendingEvictGrace   = 250 * time.Millisecond
 	wsWriteTimeout        = 3 * time.Second
 	wsClientQueueCap      = 4 // keeps well under QuickJS INCOMING_QUEUE_LIMIT = 8
 	maxWSPendingAuth      = 8
@@ -24,6 +26,11 @@ const (
 	maxWSReadFrameBytes   = 4096
 	maxWSMessagesPerSec   = 32
 )
+
+type pendingWSAuth struct {
+	cancel    context.CancelFunc
+	startedAt time.Time
+}
 
 type wsClient struct {
 	send chan []byte
@@ -39,12 +46,14 @@ type WSHub struct {
 	onAuthSuccess  func()
 	onAuthFailure  func()
 
-	mu             sync.Mutex
-	clients        map[*wsClient]struct{}
-	clientsClosed  bool
-	seq            atomic.Uint64
-	broadcastMu    sync.Mutex
-	pendingAuthSem chan struct{}
+	mu            sync.Mutex
+	clients       map[*wsClient]struct{}
+	clientsClosed bool
+	seq           atomic.Uint64
+	broadcastMu   sync.Mutex
+	pendingAuthMu sync.Mutex
+	pendingAuth   []*pendingWSAuth
+	pendingClosed bool
 
 	pendingMu  sync.Mutex
 	pendingEvt *Event
@@ -60,8 +69,54 @@ func NewWSHub(token string, coalesceWindow time.Duration) *WSHub {
 		token:          token,
 		coalesceWindow: coalesceWindow,
 		clients:        map[*wsClient]struct{}{},
-		pendingAuthSem: make(chan struct{}, maxWSPendingAuth),
 	}
+}
+
+func (h *WSHub) acquirePendingAuth(ctx context.Context) (context.Context, func(), bool) {
+	timeout := wsAuthTimeout
+	if h.allowAuthTry != nil {
+		if ok, _ := h.allowAuthTry(); !ok {
+			timeout = wsCooldownAuthWait
+		}
+	}
+	now := time.Now()
+	h.pendingAuthMu.Lock()
+	if h.pendingClosed {
+		h.pendingAuthMu.Unlock()
+		return nil, nil, false
+	}
+	if len(h.pendingAuth) >= maxWSPendingAuth {
+		oldest := h.pendingAuth[0]
+		if now.Sub(oldest.startedAt) < wsPendingEvictGrace {
+			h.pendingAuthMu.Unlock()
+			return nil, nil, false
+		}
+		oldest.cancel()
+		h.pendingAuth[0] = nil
+		h.pendingAuth = h.pendingAuth[1:]
+	}
+	authCtx, cancel := context.WithTimeout(ctx, timeout)
+	entry := &pendingWSAuth{cancel: cancel, startedAt: now}
+	h.pendingAuth = append(h.pendingAuth, entry)
+	h.pendingAuthMu.Unlock()
+
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			cancel()
+			h.pendingAuthMu.Lock()
+			for i, cur := range h.pendingAuth {
+				if cur == entry {
+					copy(h.pendingAuth[i:], h.pendingAuth[i+1:])
+					h.pendingAuth[len(h.pendingAuth)-1] = nil
+					h.pendingAuth = h.pendingAuth[:len(h.pendingAuth)-1]
+					break
+				}
+			}
+			h.pendingAuthMu.Unlock()
+		})
+	}
+	return authCtx, release, true
 }
 
 func (h *WSHub) tokensMatch(candidate string) bool {
@@ -144,6 +199,15 @@ func (h *WSHub) Close() {
 	h.pendingEvt = nil
 	h.pendingMu.Unlock()
 
+	h.pendingAuthMu.Lock()
+	h.pendingClosed = true
+	for i, entry := range h.pendingAuth {
+		entry.cancel()
+		h.pendingAuth[i] = nil
+	}
+	h.pendingAuth = nil
+	h.pendingAuthMu.Unlock()
+
 	h.mu.Lock()
 	h.clientsClosed = true
 	for c := range h.clients {
@@ -172,7 +236,7 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 		return
 	}
 
-	headerTok := strings.TrimSpace(r.Header.Get("X-Swap-Token"))
+	headerTok := extractAuthToken(r)
 	headerAuthed := h.tokensMatch(headerTok)
 	if !headerAuthed && headerTok != "" {
 		if h.allowAuthTry != nil {
@@ -188,21 +252,20 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 		return
 	}
 	// A client without a header token may still send a valid one in its first
-	// frame, so the cooldown does not apply yet. pendingAuthSem and
-	// wsAuthTimeout limit how many such connections can wait.
-	var releasePendingOnce sync.Once
+	// frame, so the cooldown does not block the upgrade. A bounded FIFO queue
+	// evicts stale pending handshakes after wsPendingEvictGrace, and cooldown
+	// shortens the first-frame deadline.
+	ctx := r.Context()
+	authCtx := ctx
 	releasePendingAuth := func() {}
-	if !headerAuthed && h.pendingAuthSem != nil {
-		select {
-		case h.pendingAuthSem <- struct{}{}:
-			releasePendingAuth = func() {
-				releasePendingOnce.Do(func() { <-h.pendingAuthSem })
-			}
-			defer releasePendingAuth()
-		default:
+	if !headerAuthed {
+		var ok bool
+		authCtx, releasePendingAuth, ok = h.acquirePendingAuth(ctx)
+		if !ok {
 			http.Error(w, "too many pending websocket handshakes", http.StatusServiceUnavailable)
 			return
 		}
+		defer releasePendingAuth()
 	}
 	if rc := http.NewResponseController(w); rc != nil {
 		_ = rc.SetReadDeadline(time.Time{})
@@ -215,11 +278,23 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 	}
 	defer func() { _ = conn.Close(websocket.StatusNormalClosure, "") }()
 
-	ctx := r.Context()
 	if !headerAuthed {
-		authed := h.awaitFirstFrameAuth(ctx, conn)
+		authed := h.awaitFirstFrameAuth(authCtx, conn)
 		releasePendingAuth()
 		if !authed {
+			h.pendingAuthMu.Lock()
+			shuttingDown := h.pendingClosed
+			h.pendingAuthMu.Unlock()
+			if shuttingDown {
+				_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+				return
+			}
+			if h.allowAuthTry != nil {
+				if ok, _ := h.allowAuthTry(); !ok {
+					_ = conn.Close(websocket.StatusTryAgainLater, "too many failed auth attempts")
+					return
+				}
+			}
 			if h.onAuthFailure != nil {
 				h.onAuthFailure()
 			}
@@ -314,9 +389,7 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 
 func (h *WSHub) awaitFirstFrameAuth(ctx context.Context, conn *websocket.Conn) bool {
 	conn.SetReadLimit(maxWSReadFrameBytes)
-	authCtx, cancel := context.WithTimeout(ctx, wsAuthTimeout)
-	defer cancel()
-	_, raw, err := conn.Read(authCtx)
+	_, raw, err := conn.Read(ctx)
 	if err != nil {
 		return false
 	}

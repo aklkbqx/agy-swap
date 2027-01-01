@@ -78,11 +78,7 @@ func (f *fakeRecoverDriver) CaptureScreen(_ context.Context, paneID string, _ in
 	if f.captureErr != nil {
 		return "", f.captureErr
 	}
-	// A pane without a scripted screen shows the empty prompt of an idle agy.
-	if screen, ok := f.captures[paneID]; ok {
-		return screen, nil
-	}
-	return emptyPromptScreen, nil
+	return f.captures[paneID], nil
 }
 
 func (f *fakeRecoverDriver) SetPaneStatus(_ context.Context, paneID, status, agent, sessionID, detail string, park bool) error {
@@ -653,7 +649,8 @@ func TestRecoverControlCharInjectionGuardAndExitVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	drv := &fakeRecoverDriver{
-		panes: []sysHoldPaneInfo{{PaneID: "stubborn", FgName: "agy"}},
+		panes:    []sysHoldPaneInfo{{PaneID: "stubborn", FgName: "agy"}},
+		captures: map[string]string{"stubborn": emptyPromptScreen},
 	}
 	var mu sync.Mutex
 	deps := recoverDeps{

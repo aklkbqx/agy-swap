@@ -132,9 +132,14 @@ func LoadOrCreateHandoffChain(paths config.Paths, chainID, cwd string, superviso
 	if supervisorPID <= 0 {
 		supervisorPID = os.Getpid()
 	}
+	rawCwd := ""
 	cleanCwd := ""
-	if strings.TrimSpace(cwd) != "" {
-		cleanCwd = filepath.Clean(cwd)
+	if trimmed := strings.TrimSpace(cwd); trimmed != "" {
+		rawCwd = filepath.Clean(trimmed)
+		// Scrub before filepath.Clean so patterns like "1//" are not collapsed to "1/".
+		if scrubbed := scrubChainText(trimmed, HandoffRedactionSet{}); scrubbed != "" {
+			cleanCwd = filepath.Clean(scrubbed)
+		}
 	}
 
 	chainID = strings.TrimSpace(chainID)
@@ -155,9 +160,15 @@ func LoadOrCreateHandoffChain(paths config.Paths, chainID, cwd string, superviso
 			}
 			if loaded.CWD == "" && cleanCwd != "" {
 				loaded.CWD = cleanCwd
+			} else if loaded.CWD != "" {
+				loaded.CWD = scrubChainText(loaded.CWD, HandoffRedactionSet{})
 			}
-			if !gitHexSHARE.MatchString(loaded.BaseGitHead) && loaded.CWD != "" {
-				loaded.BaseGitHead = gitHeadSHA(loaded.CWD)
+			if !gitHexSHARE.MatchString(loaded.BaseGitHead) {
+				if rawCwd != "" {
+					loaded.BaseGitHead = gitHeadSHA(rawCwd)
+				} else if loaded.CWD != "" {
+					loaded.BaseGitHead = gitHeadSHA(loaded.CWD)
+				}
 			}
 			return loaded, nil
 		}
@@ -174,7 +185,7 @@ func LoadOrCreateHandoffChain(paths config.Paths, chainID, cwd string, superviso
 		SupervisorPID: supervisorPID,
 		Status:        "active",
 		Generation:    0,
-		BaseGitHead:   gitHeadSHA(cleanCwd),
+		BaseGitHead:   gitHeadSHA(rawCwd),
 		CWD:           cleanCwd,
 		UpdatedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
@@ -383,8 +394,7 @@ func scrubChainText(raw string, set HandoffRedactionSet) string {
 		return ""
 	}
 	redacted := RedactHandoffTextWithSet(trimmed, set)
-	scrubbed, _ := ScrubHandoffSecrets(redacted)
-	clean, _ := CanaryScanRendered(scrubbed, set)
+	clean, _ := CanaryScanRendered(redacted, set)
 	return strings.TrimSpace(clean)
 }
 

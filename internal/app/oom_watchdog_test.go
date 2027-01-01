@@ -115,6 +115,10 @@ func TestWatchdogRemediationOrderLargestIdleOnlyAndDryRun(t *testing.T) {
 			{PaneID: "waiting-huge", FgName: "agy"},
 			{PaneID: "subagent-huge", FgName: "agy"},
 		},
+		captures: map[string]string{
+			"idle-small": emptyPromptScreen,
+			"idle-large": emptyPromptScreen,
+		},
 	}
 
 	seed := func(paneID, turnState string, pid int, hasSub bool, age time.Duration) {
@@ -252,7 +256,8 @@ func TestWatchdogMeasuresChildPIDFootprintAndRejectsTimedOutPark(t *testing.T) {
 	var probedPIDs []int
 	var mu sync.Mutex
 	drv := &fakeRecoverDriver{
-		panes: []sysHoldPaneInfo{{PaneID: "p-child", FgName: "agy"}},
+		panes:    []sysHoldPaneInfo{{PaneID: "p-child", FgName: "agy"}},
+		captures: map[string]string{"p-child": emptyPromptScreen},
 	}
 	deps := watchdogDeps{
 		paths: paths,
