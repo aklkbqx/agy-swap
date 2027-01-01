@@ -1,9 +1,65 @@
 {
   "schemaVersion": 1,
   "repository": "aklkbqx/agy-swap",
-  "latestStableTag": "v3.3.0",
+  "latestStableTag": "v3.3.1",
   "siteTagObservation": "Complete private repository tags API read; public output contains tag-presence only.",
   "versions": [
+    {
+      "tag": "v3.3.1",
+      "toolCommit": "622b250ab0ce0b6533de46d5e318370fba8ddfb5",
+      "tagUrl": "https://github.com/aklkbqx/agy-swap/tree/v3.3.1",
+      "releaseState": "published",
+      "prerelease": false,
+      "publishedAt": "2027-01-01T14:32:21Z",
+      "releaseUrl": "https://github.com/aklkbqx/agy-swap/releases/tag/v3.3.1",
+      "assets": [
+        {
+          "name": "agy-swap_v3.3.1_darwin_amd64",
+          "size": 15222888,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_darwin_amd64",
+          "digest": "sha256:3a054f35e6f583cf05ad9776350f7f0cf50baca9860e7bc34ee6fce5c12f1430"
+        },
+        {
+          "name": "agy-swap_v3.3.1_darwin_arm64",
+          "size": 13689874,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_darwin_arm64",
+          "digest": "sha256:f7075b473b4836ed79124e09fdae273214691d1c0ac465e16854847530a55dcb"
+        },
+        {
+          "name": "agy-swap_v3.3.1_linux_amd64",
+          "size": 15077536,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_linux_amd64",
+          "digest": "sha256:4dff280b2c1f5ba2d5eb1469462d49b78f79071992bb9b6a399b39247aef5949"
+        },
+        {
+          "name": "agy-swap_v3.3.1_linux_arm64",
+          "size": 13500576,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_linux_arm64",
+          "digest": "sha256:f245d89a518210714fea815713207447944821c24bda70090764814a44498a41"
+        },
+        {
+          "name": "agy-swap_v3.3.1_windows_amd64.exe",
+          "size": 15247360,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_windows_amd64.exe",
+          "digest": "sha256:eeba8bb4979afb4cc8f8d616df7e121e2aa29e1e797f8c88e6dccd1f70660cdd"
+        },
+        {
+          "name": "agy-swap_v3.3.1_windows_arm64.exe",
+          "size": 13485056,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/agy-swap_v3.3.1_windows_arm64.exe",
+          "digest": "sha256:cbf52250b9f078635ab29b5889cf38f51eba9bbafa798c4bd721f61d0eebf8a2"
+        },
+        {
+          "name": "checksums.txt",
+          "size": 578,
+          "url": "https://github.com/aklkbqx/agy-swap/releases/download/v3.3.1/checksums.txt",
+          "digest": "sha256:2e6eb5b3582f93adf37efd00974ead811d29dc1a64207c2c1c529629b9806763"
+        }
+      ],
+      "siteTagPresent": true,
+      "evidence": "verified-delivery-summary",
+      "evidenceDocument": "v3.3.1.md"
+    },
     {
       "tag": "v3.3.0",
       "toolCommit": "7faeffd884aad814ca98a54c737cbfd049410de7",
