@@ -181,6 +181,7 @@ func TestBumpUpdatesDisplayedVersions(t *testing.T) {
 		"cmd/agy-swap/main.go":                        `version = "3.1.3"`,
 		"site/index.html":                             `{"softwareVersion": "v3.1.3"}<p class="agy-boot-status">v3.1.3 · loading console</p>`,
 		"site/install.html":                           `<p class="agy-boot-status">v3.1.3 · install guide</p>`,
+		"site/nginx.conf":                             "return 302 https://raw.githubusercontent.com/aklkbqx/agy-swap/v3.1.3/install.sh; return 302 https://raw.githubusercontent.com/aklkbqx/agy-swap/v3.1.3/install.ps1;",
 		"site/public/llms.txt":                        "Current Release: v3.1.3",
 		"site/public/llms-full.txt":                   "(v3.1.3)",
 		"site/src/generated/tui-story-frames-th.json": `{"version": "3.1.3","frame":"v3.1.3"}`,

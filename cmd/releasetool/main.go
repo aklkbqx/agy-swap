@@ -29,7 +29,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: releasetool <checksums|sign-checksums|verify-signature|verify-version|verify-assets|verify-metadata|verify-source|verify-builds|verify-live|release-notes|bump> [args]")
+		return errors.New("usage: releasetool <checksums|sign-checksums|verify-signature|verify-version|verify-assets|verify-metadata|verify-source|verify-builds|verify-live|verify-published|release-notes|bump> [args]")
 	}
 	switch args[0] {
 	case "bump":
@@ -91,6 +91,11 @@ func run(args []string) error {
 			return errors.New("usage: releasetool verify-live VERSION DIST_DIR BASE_URL")
 		}
 		return verifyLive(args[1], args[2], args[3], liveClient())
+	case "verify-published":
+		if len(args) != 2 {
+			return errors.New("usage: releasetool verify-published VERSION")
+		}
+		return verifyPublished(args[1], publishedReleases, liveClient())
 	case "verify-builds":
 		if len(args) != 4 {
 			return errors.New("usage: releasetool verify-builds VERSION DIST_DIR ROOT")
@@ -302,8 +307,12 @@ func readChecksums(path string) (map[string]string, error) {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
+	return parseChecksums(file)
+}
+
+func parseChecksums(r io.Reader) (map[string]string, error) {
 	checksums := map[string]string{}
-	scanner := bufio.NewScanner(file)
+	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
 		if len(fields) != 2 || len(fields[0]) != sha256.Size*2 {
@@ -361,6 +370,9 @@ func verifyMetadata(version, root string) error {
 			return err
 		}
 	}
+	if err := verifyInstallerRedirects(version, filepath.Join(root, "site/nginx.conf")); err != nil {
+		return err
+	}
 	for name, expected := range map[string]string{
 		"Makefile":             "VERSION ?= " + version + "\n",
 		"cmd/agy-swap/main.go": "version = \"" + version + "\"",
@@ -396,6 +408,21 @@ func verifyMetadata(version, root string) error {
 		}
 		if pkg, ok := document.Packages[""]; ok && pkg.Version != version {
 			return fmt.Errorf("root package version drift in %s", name)
+		}
+	}
+	return nil
+}
+
+// verifyInstallerRedirects checks that the website hands out the installers of
+// this release, not whatever is on the main branch.
+func verifyInstallerRedirects(version, path string) error {
+	nginx, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{"install.sh", "install.ps1"} {
+		if !strings.Contains(string(nginx), "/agy-swap/v"+version+"/"+name+";") {
+			return fmt.Errorf("version drift in site/nginx.conf: /%s must redirect to v%s", name, version)
 		}
 	}
 	return nil
@@ -562,6 +589,7 @@ func bumpVersion(target, root string) error {
 		{"install.ps1", `$Version = '` + current + `'`, `$Version = '` + next + `'`},
 		{"docs/reference.md", `-X main.version=` + current, `-X main.version=` + next},
 		{"site/index.html", `"softwareVersion": "v` + current + `"`, `"softwareVersion": "v` + next + `"`},
+		{"site/nginx.conf", "/agy-swap/v" + current + "/install.", "/agy-swap/v" + next + "/install."},
 		{"site/package.json", `"version": "` + current + `"`, `"version": "` + next + `"`},
 		{"internal/app/app_test.go", `"` + current + `": "v` + current + `"`, `"` + next + `": "v` + next + `"`},
 		{"internal/app/app_test.go", `Version: "` + current + `"`, `Version: "` + next + `"`},

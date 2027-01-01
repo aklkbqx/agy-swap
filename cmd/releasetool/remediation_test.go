@@ -93,7 +93,7 @@ func TestVerifyLiveBypassesEdgeCacheOnRootVersionAndInstall(t *testing.T) {
 		}
 		if r.URL.Path == "/install" {
 			w.Header().Set("CF-Cache-Status", "HIT")
-			_, _ = w.Write([]byte(`<html>stale-install</html>`))
+			_, _ = w.Write([]byte(`<html>page cached before /install became a redirect</html>`))
 			return
 		}
 		freshHandler.ServeHTTP(w, r)

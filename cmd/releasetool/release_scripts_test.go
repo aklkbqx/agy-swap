@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -300,7 +301,7 @@ run:*) exit 0;;
 esac
 `
 
-func runRecordedReleaseBuild(t *testing.T, fail string) (string, error) {
+func runRecordedReleaseBuild(t *testing.T, fail string, extraEnv ...string) (string, error) {
 	t.Helper()
 	f := newTapFixture(t)
 	bin := filepath.Join(f.root, "bin")
@@ -313,7 +314,8 @@ func runRecordedReleaseBuild(t *testing.T, fail string) (string, error) {
 	log := filepath.Join(f.root, "go.log")
 	cmd := exec.Command("sh", "./scripts/build-release.sh", "2.0.0", "release-v2.0.0", f.dist)
 	cmd.Dir = "../.."
-	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GO_STUB_LOG="+log, "GO_STUB_FAIL="+fail, "HOMEBREW_TAP_DIR="+f.tap, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "GO_STUB_LOG="+log, "GO_STUB_FAIL="+fail, "HOMEBREW_TAP_DIR="+f.tap, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "AGY_SWAP_SIGNING_KEY_FILE=", "AGY_SWAP_RELEASE_PUBKEY=")
+	cmd.Env = append(cmd.Env, extraEnv...)
 	out, err := cmd.CombinedOutput()
 	data, readErr := os.ReadFile(log)
 	if readErr != nil {
@@ -347,6 +349,50 @@ func TestReleaseBuildStopsWhenSourceIsNotReleasable(t *testing.T) {
 	}
 	if strings.Contains(log, "\nbuild ") {
 		t.Fatalf("assets compiled from unverified source:\n%s", log)
+	}
+}
+
+// A release that was meant to be signed must never come out unsigned, and a
+// public key must never be built in without a signature that matches it.
+func TestReleaseBuildStopsOnIncompleteSigningSetup(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "signing.key")
+	if err := os.WriteFile(key, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	for name, env := range map[string][]string{
+		"key file missing":         {"AGY_SWAP_SIGNING_KEY_FILE=" + key + ".missing", "AGY_SWAP_RELEASE_PUBKEY=" + pub},
+		"key only":                 {"AGY_SWAP_SIGNING_KEY_FILE=" + key},
+		"public key only":          {"AGY_SWAP_RELEASE_PUBKEY=" + pub},
+		"public key as a PEM file": {"AGY_SWAP_SIGNING_KEY_FILE=" + key, "AGY_SWAP_RELEASE_PUBKEY=signing.pub"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log, err := runRecordedReleaseBuild(t, "", env...)
+			if err == nil {
+				t.Fatalf("release build accepted an incomplete signing setup:\n%s", log)
+			}
+			if strings.Contains(log, "build -trimpath") {
+				t.Fatalf("binaries were built before the signing setup was checked:\n%s", log)
+			}
+		})
+	}
+}
+
+func TestReleaseBuildSignsWithACompleteSetup(t *testing.T) {
+	key := filepath.Join(t.TempDir(), "signing.key")
+	if err := os.WriteFile(key, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	log, err := runRecordedReleaseBuild(t, "", "AGY_SWAP_SIGNING_KEY_FILE="+key, "AGY_SWAP_RELEASE_PUBKEY="+pub)
+	if err != nil {
+		t.Fatalf("signed release build failed: %v\n%s", err, log)
+	}
+	signed := strings.Index(log, "run ./cmd/releasetool sign-checksums ")
+	sigChecked := strings.Index(log, "run ./cmd/releasetool verify-signature ")
+	verified := strings.Index(log, "run ./cmd/releasetool verify-assets ")
+	if signed < 0 || sigChecked <= signed || verified <= sigChecked || !strings.Contains(log, "releaseSigningPubKeyB64="+pub) || !strings.Contains(log, "verify-signature ") || !strings.Contains(log, " "+pub) {
+		t.Fatalf("release was not signed, signature-checked against its public key, built with that key, and then verified:\n%s", log)
 	}
 }
 
@@ -738,6 +784,7 @@ func TestVerifyMetadataHandlesCRLF(t *testing.T) {
 		"Makefile":               "VERSION ?= " + ver + "\r\n",
 		"cmd/agy-swap/main.go":   "package main\r\nvar version = \"" + ver + "\"\r\n",
 		"site/index.html":        `{"softwareVersion": "v` + ver + `"}` + "\r\n",
+		"site/nginx.conf":        "return 302 https://raw.githubusercontent.com/aklkbqx/agy-swap/v" + ver + "/install.sh;\r\nreturn 302 https://raw.githubusercontent.com/aklkbqx/agy-swap/v" + ver + "/install.ps1;\r\n",
 		"CHANGELOG.md":           "# Changelog\r\n## " + ver + "\r\n",
 		"site/package.json":      `{"version": "` + ver + `"}`,
 		"site/package-lock.json": `{"version": "` + ver + `", "packages": {"": {"version": "` + ver + `"}}}`,
@@ -749,6 +796,14 @@ func TestVerifyMetadataHandlesCRLF(t *testing.T) {
 	}
 	if err := verifyMetadata(ver, root); err != nil {
 		t.Fatalf("verifyMetadata failed on CRLF inputs: %v", err)
+	}
+	// The website must not hand out an installer from another version.
+	unpinned := "return 302 https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.sh;"
+	if err := os.WriteFile(filepath.Join(root, "site/nginx.conf"), []byte(unpinned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyMetadata(ver, root); err == nil || !strings.Contains(err.Error(), "nginx.conf") {
+		t.Fatalf("unpinned installer redirect accepted: %v", err)
 	}
 }
 

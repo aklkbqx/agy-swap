@@ -55,7 +55,22 @@ func TestWindowsInstallerDecodedText(t *testing.T) {
 	testWindowsInstaller(t, true, "", "2.0.0", true, "", false)
 }
 
-func testWindowsInstaller(t *testing.T, decoded bool, checksum, version string, wantSuccess bool, wantError string, failVersionCommand bool) {
+// A company certificate must reach curl.exe, and a wrong path must stop the
+// install instead of falling back to the default certificate store.
+func TestWindowsInstallerCABundle(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "company root.pem")
+	if err := os.WriteFile(bundle, []byte("fixture certificate"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("used", func(t *testing.T) {
+		testWindowsInstaller(t, false, "", "2.0.0", true, "", false, "AGY_SWAP_CA_BUNDLE="+bundle)
+	})
+	t.Run("missing", func(t *testing.T) {
+		testWindowsInstaller(t, false, "", "2.0.0", false, "AGY_SWAP_CA_BUNDLE file was not found", false, "AGY_SWAP_CA_BUNDLE="+bundle+".missing")
+	})
+}
+
+func testWindowsInstaller(t *testing.T, decoded bool, checksum, version string, wantSuccess bool, wantError string, failVersionCommand bool, extraEnv ...string) {
 	t.Helper()
 	ps, err := exec.LookPath("powershell.exe")
 	if err != nil {
@@ -104,8 +119,8 @@ $ProgressPreference = 'SilentlyContinue'
 if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
   throw 'Native saved-file regression requires Windows PowerShell 5.1'
 }
-function Invoke-WebRequest {
-  param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+function Save-Fixture {
+  param([string]$Uri, [string]$OutFile)
   $base = 'https://github.com/aklkbqx/agy-swap/releases/download/v2.0.0/'
   if ($Uri -eq ($base + $env:AGY_SWAP_INSTALLER_ASSET)) {
     Copy-Item -LiteralPath $env:AGY_SWAP_INSTALLER_FIXTURE -Destination $OutFile
@@ -114,6 +129,20 @@ function Invoke-WebRequest {
   } else {
     throw 'Unexpected release URL'
   }
+}
+function Invoke-WebRequest {
+  param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+  if ($env:AGY_SWAP_CA_BUNDLE) { throw 'The CA bundle was not used for this download' }
+  Save-Fixture $Uri $OutFile
+}
+function curl.exe {
+  $ca = [array]::IndexOf($args, '--cacert')
+  $pr = [array]::IndexOf($args, '--proto-redir')
+  $out = [array]::IndexOf($args, '-o')
+  if ($ca -lt 0 -or $args[$ca + 1] -ne $env:AGY_SWAP_CA_BUNDLE) { throw 'curl.exe did not receive the CA bundle' }
+  if ($pr -lt 0 -or $args[$pr + 1] -ne '=https') { throw 'curl.exe did not restrict redirects to HTTPS' }
+  Save-Fixture $args[$out - 1] $args[$out + 1]
+  $global:LASTEXITCODE = 0
 }
 if ($env:AGY_SWAP_INSTALLER_DECODED -eq '1') {
   $text = [IO.File]::ReadAllText($env:AGY_SWAP_INSTALLER_SCRIPT, [Text.Encoding]::UTF8)
@@ -139,6 +168,7 @@ exit $LASTEXITCODE
 		"AGY_SWAP_INSTALLER_SCRIPT="+installer,
 		"AGY_SWAP_INSTALLER_TARGET="+targetDir,
 		fmt.Sprintf("AGY_SWAP_INSTALLER_DECODED=%d", boolToInt(decoded)))
+	cmd.Env = append(cmd.Env, extraEnv...)
 	out, runErr := cmd.CombinedOutput()
 	// Report process failures without publishing user-profile/host paths.
 	safe := strings.ReplaceAll(string(out), root, "<review-temp>")
@@ -156,15 +186,21 @@ exit $LASTEXITCODE
 	want := previous
 	if wantSuccess {
 		want = fixture
-		backup, err := os.ReadFile(target + ".bak")
-		if err != nil || !bytes.Equal(backup, previous) {
-			t.Fatal("installer did not preserve the previous binary backup")
-		}
-	} else if _, err := os.Stat(target + ".bak"); !os.IsNotExist(err) {
-		t.Fatal("rejected candidate reached the replacement/backup stage")
+	}
+	if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
+		t.Fatal("installer left behind a stale .old binary")
 	}
 	if !bytes.Equal(installed, want) {
 		t.Fatal("installed target bytes differ from the accepted fixture or preserved previous binary")
+	}
+	if entries, err := os.ReadDir(targetDir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".agy-swap-install-") {
+				t.Fatalf("installer left behind staging directory %s", entry.Name())
+			}
+		}
 	}
 	remaining, err := os.ReadDir(downloads)
 	if err != nil || len(remaining) != 0 {

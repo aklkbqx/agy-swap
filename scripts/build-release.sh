@@ -18,6 +18,26 @@ if [ "$(go env GOHOSTOS)" != darwin ]; then
   echo 'Run on the macOS release builder: Darwin assets require Security.framework and cgo.' >&2
   exit 1
 fi
+# Signing is all or nothing. The updater only reads a raw base64 public key, and
+# a binary that carries one refuses every release without a matching signature.
+signing_key=${AGY_SWAP_SIGNING_KEY_FILE:-}
+signing_pubkey=${AGY_SWAP_RELEASE_PUBKEY:-}
+if [ -n "$signing_key$signing_pubkey" ]; then
+  if [ -z "$signing_key" ] || [ -z "$signing_pubkey" ]; then
+    echo 'Set both AGY_SWAP_SIGNING_KEY_FILE and AGY_SWAP_RELEASE_PUBKEY to sign, or neither' >&2
+    exit 1
+  fi
+  if [ ! -r "$signing_key" ]; then
+    echo 'AGY_SWAP_SIGNING_KEY_FILE is not readable' >&2
+    exit 1
+  fi
+  if ! printf '%s' "$signing_pubkey" | LC_ALL=C grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+    echo 'AGY_SWAP_RELEASE_PUBKEY must be a 32-byte Ed25519 public key in base64' >&2
+    exit 1
+  fi
+else
+  echo 'Release will not be signed: no signing key is configured'
+fi
 go run ./cmd/releasetool verify-metadata "$version" .
 # Assets come only from the clean annotated tag, built by a patched toolchain.
 go run ./cmd/releasetool verify-source "$version" .
@@ -35,8 +55,8 @@ cleanup() {
 trap cleanup EXIT
 mkdir "$stage/assets"
 ldflags="-s -w -X main.version=$version -X main.buildID=$build_id"
-if [ -n "${AGY_SWAP_RELEASE_PUBKEY:-}" ]; then
-  ldflags="$ldflags -X github.com/aklkbqx/agy-swap/v3/internal/app.releaseSigningPubKeyB64=$AGY_SWAP_RELEASE_PUBKEY"
+if [ -n "$signing_pubkey" ]; then
+  ldflags="$ldflags -X github.com/aklkbqx/agy-swap/v3/internal/app.releaseSigningPubKeyB64=$signing_pubkey"
 fi
 for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   platform=${target%/*}
@@ -57,8 +77,9 @@ for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 wi
   printf 'Built %s\n' "$asset"
 done
 go run ./cmd/releasetool checksums "$stage/assets"
-if [ -n "${AGY_SWAP_SIGNING_KEY_FILE:-}" ] && [ -r "${AGY_SWAP_SIGNING_KEY_FILE:-}" ]; then
-  go run ./cmd/releasetool sign-checksums "$stage/assets/checksums.txt" "$AGY_SWAP_SIGNING_KEY_FILE" "$stage/assets/checksums.txt.sig"
+if [ -n "$signing_key" ]; then
+  go run ./cmd/releasetool sign-checksums "$stage/assets/checksums.txt" "$signing_key" "$stage/assets/checksums.txt.sig"
+  go run ./cmd/releasetool verify-signature "$stage/assets/checksums.txt" "$stage/assets/checksums.txt.sig" "$signing_pubkey"
 fi
 go run ./cmd/releasetool verify-assets "$version" "$stage/assets"
 go run ./cmd/releasetool verify-builds "$version" "$stage/assets" .

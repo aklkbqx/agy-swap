@@ -15,22 +15,22 @@ go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest
 # Or clone and build a local binary
 git clone https://github.com/aklkbqx/agy-swap.git
 cd agy-swap
-go build -trimpath -ldflags "-s -w -X main.version=3.3.0 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
+go build -trimpath -ldflags "-s -w -X main.version=3.3.1 -X main.buildID=local" -o agy-swap ./cmd/agy-swap
 ./agy-swap version
 ```
 
 ### On a restricted network
 
-Corporate networks that inspect TLS (Zscaler, Fortinet, Netskope), block GitHub downloads, or redirect DNS can use these environment variables with `install.sh` and `agy-swap update` (the PowerShell installer supports `AGY_SWAP_RELEASE_MIRROR` and `AGY_SWAP_INSECURE`):
+Corporate networks that inspect TLS (Zscaler, Fortinet, Netskope), block GitHub downloads, or redirect DNS can use these environment variables with `install.sh` and `agy-swap update` (the PowerShell installer supports `AGY_SWAP_CA_BUNDLE`, `AGY_SWAP_RELEASE_MIRROR` and `AGY_SWAP_INSECURE`):
 
 | Variable | What it does |
 | :--- | :--- |
-| `AGY_SWAP_CA_BUNDLE` | Trust a custom root certificate PEM file (also reads `CURL_CA_BUNDLE`). Safest option for TLS inspection (updater and `install-agy` always verify TLS) |
+| `AGY_SWAP_CA_BUNDLE` | Trust a custom root certificate PEM file (`install.sh` and the updater also read `CURL_CA_BUNDLE`; `install.ps1` needs `curl.exe`, included with Windows 10 and later). Safest option for TLS inspection (updater and `install-agy` always verify TLS) |
 | `AGY_SWAP_RELEASE_MIRROR` | Download release binaries and `checksums.txt` from an internal HTTPS mirror URL |
 | `AGY_SWAP_DOH_URL` | Override the HTTPS DNS-over-HTTPS resolver used after a TLS error (defaults to Cloudflare `1.1.1.1`, then Google `8.8.8.8`, ignoring private IP answers) |
 | `AGY_SWAP_GO_FALLBACK=1` | Build the release with `go install` after any download error (needs Go on your PATH; does not run on Windows) |
 | `AGY_SWAP_NO_GO_FALLBACK=1` | Disable the automatic `go install` fallback on TLS certificate errors |
-| `AGY_SWAP_INSECURE=1` | Skip TLS certificate checks in `install.sh` / `install.ps1` only as a last resort (still verifies SHA-256 checksums; ignored by `agy-swap update` and `install-agy`) |
+| `AGY_SWAP_INSECURE=1` | Skip TLS certificate checks in `install.sh` / `install.ps1` only as a last resort. The checksum comes over the same unchecked connection, so it catches a damaged download but not a tampered one (ignored by `agy-swap update` and `install-agy`) |
 
 Trust your company's root certificate:
 
@@ -315,6 +315,20 @@ Interactive runtime cards (`same-account` model switch, model compatibility chec
 | `Ctrl+C` | Wait cards & interactive prompts | Exits cleanly and restores raw terminal mode while preserving any generated handoff brief |
 
 Non-interactive streams and reduced-motion setups print a clean static summary card without redraw sequences and apply card defaults automatically after `auto_swap.model_prompt_timeout_seconds`.
+
+### Memory watchdog
+
+On macOS, `agy-swap watchdog` parks the largest idle agy sessions when memory pressure stays high. `install-agent` runs it in the background after you sign in.
+
+```bash
+# Check once without changing anything
+agy-swap watchdog --once --dry-run
+
+# Run it in the background
+agy-swap watchdog install-agent
+```
+
+iOS Simulators are left running by default. Add `--shutdown-simulators` to let the watchdog shut down every booted simulator first, including any you are using. If you installed the background agent before v3.3.1, run `install-agent` again to add the option.
 
 ### Diagnostics, statusline, backups, and support
 

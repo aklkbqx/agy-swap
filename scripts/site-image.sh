@@ -19,16 +19,17 @@ smoke() { # IMAGE VERSION
     tries=$((tries + 1)); [ "$tries" -lt 30 ] || { echo "site never became healthy" >&2; return 1; }
     sleep 1
   done
-  for path in / /ko/ /install.html /guides/ /guides/antigravity-quota-limits/ /compare/ /security/ /commands/ /llms-full.txt /og-panorama.png /sitemap.xml /robots.txt /version.json; do
+  for path in / /ko/ /install.html /guides/ /guides/antigravity-quota-limits/ /compare/ /security/ /commands/ /llms-full.txt /og-panorama.png /og-install.png /og-guides.png /sitemap.xml /robots.txt /version.json; do
     code=$(curl -s -o /dev/null -w '%{http_code}' "$base$path"); [ "$code" = 200 ] || { echo "$path returned $code" >&2; return 1; }
   done
   curl -fsS "$base/version.json" | grep -Eq "\"version\"[[:space:]]*:[[:space:]]*\"$2\"" || { echo "/version.json does not report version $2" >&2; return 1; }
   for path in /install.sh /install.ps1; do
     code=$(curl -s -o /dev/null -w '%{http_code}' "$base$path"); [ "$code" = 302 ] || { echo "$path returned $code, want 302" >&2; return 1; }
+    curl -s -o /dev/null -w '%{redirect_url}' "$base$path" | grep -Fq "/agy-swap/v$2$path" || { echo "$path does not redirect to the v$2 installer" >&2; return 1; }
   done
   code=$(curl -s -o /dev/null -w '%{http_code}' "$base/demo/ws"); [ "$code" = 404 ] || { echo "/demo/ws returned $code, want 404" >&2; return 1; }
-  code=$(curl -s -o /dev/null -w '%{http_code}' "$base/install"); [ "$code" = 200 ] || { echo "/install returned $code, want 200" >&2; return 1; }
-  curl -fsS "$base/install" | grep -q "<title>Install agy-swap" || { echo "/install does not serve the install page" >&2; return 1; }
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$base/install"); [ "$code" = 301 ] || { echo "/install returned $code, want 301" >&2; return 1; }
+  curl -fsSL "$base/install" | grep -q "<title>Install agy-swap" || { echo "/install does not lead to the install page" >&2; return 1; }
   code=$(curl -s -o /dev/null -w '%{http_code}' "$base/no-such-page"); [ "$code" = 404 ] || { echo "/no-such-page returned $code, want 404" >&2; return 1; }
   code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept-Encoding: gzip' -H 'Range: bytes=0-1' "$base/media/switch.mp4"); [ "$code" = 206 ] || { echo "/media/switch.mp4 range returned $code, want 206" >&2; return 1; }
   if curl -fsSI -H 'Accept-Encoding: gzip' "$base/media/switch.mp4" | grep -iq '^content-encoding:'; then
@@ -48,6 +49,10 @@ case "${1:-}" in
   release)
     version=${2:?usage: site-image.sh release VERSION [--push]}
     push=${3:-}
+    # The pushed site makes this version the default download, so its files must exist first.
+    if [ "$push" = --push ]; then
+      (cd "$root" && go run ./cmd/releasetool verify-published "$version")
+    fi
     commit=$(git -C "$root/site" rev-parse --short "v$version^{commit}")
     work=$(mktemp -d)
     trap 'docker rm -f "$container" >/dev/null 2>&1 || true; git -C "$root/site" worktree remove --force "$work/src" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT

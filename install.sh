@@ -2,7 +2,7 @@
 # Install the native agy-swap binary. No Python runtime is required.
 set -euo pipefail
 
-VERSION="${AGY_SWAP_VERSION:-3.3.0}"
+VERSION="${AGY_SWAP_VERSION:-3.3.1}"
 VERSION="${VERSION#v}"
 TARGET_DIR="${AGY_SWAP_TARGET_DIR:-${HOME}/.local/bin}"
 TARGET_FILE="${TARGET_DIR}/agy-swap"
@@ -148,6 +148,13 @@ download_release_pair() {
   download_file "${base}/checksums.txt" "${tmp_dir}/checksums.txt" && \
     download_file "${base}/${asset_name}" "${tmp_dir}/${asset_name}"
 }
+
+if [[ -n "${AGY_SWAP_CA_BUNDLE:-}" && ! -f "${AGY_SWAP_CA_BUNDLE}" ]]; then
+  printf "  %b!%b AGY_SWAP_CA_BUNDLE file was not found: %s\n" "$YELLOW" "$NC" "$AGY_SWAP_CA_BUNDLE" >&2
+fi
+if [[ "${AGY_SWAP_INSECURE:-0}" == "1" ]]; then
+  printf "  %b!%b TLS certificate checks are off. The checksum comes over the same connection, so it cannot detect a tampered download.\n" "$YELLOW" "$NC" >&2
+fi
 
 download_ok=0
 if [[ -n "${AGY_SWAP_RELEASE_MIRROR:-}" && "$RELEASE_BASE" != */v"${VERSION}" ]]; then

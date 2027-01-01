@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,8 +23,8 @@ func liveClient() *http.Client {
 	return &http.Client{Timeout: 30 * time.Second}
 }
 
-func fetch(client *http.Client, url string) (int, []byte, http.Header, error) {
-	resp, err := client.Get(url)
+func fetch(client *http.Client, address string) (int, []byte, http.Header, error) {
+	resp, err := client.Get(address)
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -152,27 +153,45 @@ func verifyLive(releaseVersion, dist, baseURL string, client *http.Client) error
 	if err != nil {
 		return err
 	}
-	// Routes that have no file of their own: /install and any unknown path.
-	compareRoute := func(path, file string, want int, label string) {
-		built, readErr := os.ReadFile(filepath.Join(dist, file))
-		if readErr != nil {
-			return
+	// /install has no file of its own. One 301 to the canonical page keeps a
+	// single address in search results, and must stay on this host.
+	baseParsed, baseErr := url.Parse(baseURL)
+	redirectsToPage := func(status int, header http.Header) bool {
+		target, parseErr := url.Parse(header.Get("Location"))
+		if status != http.StatusMovedPermanently || parseErr != nil || target.Path != "/install.html" {
+			return false
 		}
-		status, live, header, fetchErr := fetch(client, baseURL+path)
-		if fetchErr == nil && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") && (status != want || !bytes.Equal(edgeAnalyticsBeacon.ReplaceAll(live, nil), built)) {
-			status, live, _, fetchErr = fetch(client, baseURL+path+"?v=v"+releaseVersion)
+		if target.Host == "" {
+			return target.Scheme == ""
+		}
+		return baseErr == nil && strings.EqualFold(target.Scheme, baseParsed.Scheme) && strings.EqualFold(target.Host, baseParsed.Host)
+	}
+	status, _, header, err := fetch(client, baseURL+"/install")
+	if err == nil && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") && !redirectsToPage(status, header) {
+		status, _, header, err = fetch(client, baseURL+"/install?v=v"+releaseVersion)
+	}
+	switch {
+	case err != nil:
+		fault("/install: %v", err)
+	case !redirectsToPage(status, header):
+		fault("/install returned %d to %q, want 301 to /install.html", status, header.Get("Location"))
+	}
+	if built, readErr := os.ReadFile(filepath.Join(dist, "404.html")); readErr == nil {
+		const missing = "/agy-swap-verify-missing-page"
+		const label = "unknown path (404 page)"
+		status, live, header, fetchErr := fetch(client, baseURL+missing)
+		if fetchErr == nil && strings.EqualFold(header.Get("CF-Cache-Status"), "HIT") && (status != http.StatusNotFound || !bytes.Equal(edgeAnalyticsBeacon.ReplaceAll(live, nil), built)) {
+			status, live, _, fetchErr = fetch(client, baseURL+missing+"?v=v"+releaseVersion)
 		}
 		switch {
 		case fetchErr != nil:
 			fault("%s: %v", label, fetchErr)
-		case status != want:
-			fault("%s returned %d, want %d", label, status, want)
+		case status != http.StatusNotFound:
+			fault("%s returned %d, want %d", label, status, http.StatusNotFound)
 		case !bytes.Equal(edgeAnalyticsBeacon.ReplaceAll(live, nil), built):
-			fault("%s differs from the built %s", label, file)
+			fault("%s differs from the built 404.html", label)
 		}
 	}
-	compareRoute("/install", "install.html", http.StatusOK, "/install")
-	compareRoute("/agy-swap-verify-missing-page", "404.html", http.StatusNotFound, "unknown path (404 page)")
 	if len(faults) > 0 {
 		return errors.New("live site does not match release v" + releaseVersion + ":\n  " + strings.Join(faults, "\n  "))
 	}

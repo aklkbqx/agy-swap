@@ -11,7 +11,7 @@ if ([Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
 }
 [Net.ServicePointManager]::SecurityProtocol = $tlsProto
 
-if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.3.0' }
+if ([string]::IsNullOrWhiteSpace($Version)) { $Version = '3.3.1' }
 if ([string]::IsNullOrWhiteSpace($TargetDir)) { $TargetDir = Join-Path $env:LOCALAPPDATA 'Programs\agy-swap' }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -51,8 +51,19 @@ try {
   Write-Host "[info] Installing agy-swap $tag for windows/$arch..." -ForegroundColor Cyan
   Write-Host "  Downloading release binary from GitHub..." -ForegroundColor Gray
 
+  $caBundle = $env:AGY_SWAP_CA_BUNDLE
+  $useCaBundle = -not $Insecure -and -not [string]::IsNullOrWhiteSpace($caBundle)
+  if ($useCaBundle) {
+    if (-not (Test-Path -LiteralPath $caBundle -PathType Leaf)) { throw "AGY_SWAP_CA_BUNDLE file was not found: $caBundle" }
+    if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { throw 'AGY_SWAP_CA_BUNDLE needs curl.exe, which was not found on PATH' }
+  }
+
   $iwrParams = @{ UseBasicParsing = $true }
   if ($Insecure) {
+    Write-Host '  [warn] TLS certificate checks are off. The checksum comes over the same connection, so it cannot detect a tampered download.' -ForegroundColor Yellow
+    if (-not [string]::IsNullOrWhiteSpace($caBundle)) {
+      Write-Host '  [warn] AGY_SWAP_INSECURE=1 ignores AGY_SWAP_CA_BUNDLE.' -ForegroundColor Yellow
+    }
     if ($PSVersionTable.PSVersion.Major -ge 6) {
       $iwrParams['SkipCertificateCheck'] = $true
     } else {
@@ -62,12 +73,22 @@ try {
     }
   }
 
+  function Save-ReleaseFile([string]$Uri, [string]$OutFile) {
+    if (-not $useCaBundle) {
+      Invoke-WebRequest -Uri $Uri -OutFile $OutFile @iwrParams
+      return
+    }
+    # Company proxies often publish no revocation list, so an unreachable list is not an error.
+    & curl.exe -fsSL --proto '=https' --proto-redir '=https' '--tlsv1.2' --ssl-revoke-best-effort --cacert $caBundle $Uri -o $OutFile
+    if ($LASTEXITCODE -ne 0) { throw "curl.exe could not download $Uri (exit code $LASTEXITCODE)" }
+  }
+
   $downloaded = $false
   $lastDownloadErr = $null
   foreach ($base in $bases) {
     try {
-      Invoke-WebRequest -Uri "$base/checksums.txt" -OutFile (Join-Path $tmp 'checksums.txt') @iwrParams
-      Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset) @iwrParams
+      Save-ReleaseFile "$base/checksums.txt" (Join-Path $tmp 'checksums.txt')
+      Save-ReleaseFile "$base/$asset" (Join-Path $tmp $asset)
       $downloaded = $true
       break
     } catch {
@@ -147,14 +168,15 @@ try {
   }
 
   try { & $target --sync-session *> $null } catch {}
+  $global:LASTEXITCODE = 0
 
   Write-Host "`nInstallation complete! Run 'agy-swap' to launch the interactive manager.`n" -ForegroundColor Green
 } catch {
   Write-Host "`nError during installation: $_" -ForegroundColor Red
   Write-Host "If you are behind a corporate proxy or VPN with custom SSL inspection, try:" -ForegroundColor Yellow
-  Write-Host "  1) Pass your company root PEM via curl: curl.exe --cacert C:\path\to\company-ca.pem -fsSL https://raw.githubusercontent.com/aklkbqx/agy-swap/main/install.ps1 -o install.ps1; `$env:AGY_SWAP_CA_BUNDLE='C:\path\to\company-ca.pem'; .\install.ps1" -ForegroundColor Gray
+  Write-Host "  1) Pass your company root PEM via curl: curl.exe --cacert C:\path\to\company-ca.pem -fsSL https://agy-swap.aklkbqx.com/install.ps1 -o install.ps1; `$env:AGY_SWAP_CA_BUNDLE='C:\path\to\company-ca.pem'; .\install.ps1" -ForegroundColor Gray
   Write-Host "  2) Compile via Go: go install github.com/aklkbqx/agy-swap/v3/cmd/agy-swap@latest" -ForegroundColor Gray
-  Write-Host "  3) Last resort only (skips TLS cert verification, keeps SHA-256 check): `$env:AGY_SWAP_INSECURE='1'; .\install.ps1" -ForegroundColor Gray
+  Write-Host "  3) Last resort only (turns off TLS certificate checks; anyone on the network path could replace the download): `$env:AGY_SWAP_INSECURE='1'; .\install.ps1" -ForegroundColor Gray
   exit 1
 } finally {
   if ($overrodeCertCallback) { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCallback }

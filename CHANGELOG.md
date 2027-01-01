@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.3.1
+
+### Fixes
+
+- Finish a manual switch started from the daemon. It could wait for itself and time out.
+- Report an error when a switch or a breaker reset cannot be saved. A damaged auto-swap state file is kept as a copy.
+- Close the running agent before an in-place handoff changes the account. If the agent does not exit, the session and the active account stay as they were.
+- Reuse a fresh sign-in when the computer's clock is wrong. When Google rejects a saved sign-in, refresh it once and try again.
+- Keep the daemon available to its own clients after repeated failed sign-in attempts by other programs.
+- Hide more kinds of credentials in handoff briefs, including private key fragments, PGP keys and workspace names.
+- Keep a prompt you have typed but not sent when an idle session is closed to free memory or after recovery.
+- Keep account links working after repeated invalid links.
+- Leave a pane alone during recovery when you started using it while its session waited to restart.
+- Wait a few minutes before trying `/compact` again when it fails because quota ran out. Routine quota updates used to cancel the wait.
+- Leave iOS simulators running when memory is low. Run `agy-swap watchdog --shutdown-simulators` to allow the watchdog to shut them down.
+- Use `AGY_SWAP_CA_BUNDLE` in the Windows installer. Both installers now warn when `AGY_SWAP_INSECURE=1` turns off certificate checks.
+- Website update for v3.3.1.
+
 ## 3.3.0
 
 ### Features

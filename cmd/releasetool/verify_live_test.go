@@ -22,6 +22,8 @@ type fakeSite struct {
 	missing        map[string]bool
 	notFoundStatus int
 	installerHost  string
+	// Before v3.3.1 /install answered with the page itself.
+	installServesPage bool
 }
 
 func (f *fakeSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +54,12 @@ func (f *fakeSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		name += "index.html"
 	}
 	if name == "install" {
-		name = "install.html"
+		if f.installServesPage {
+			name = "install.html"
+		} else {
+			http.Redirect(w, r, "/install.html", http.StatusMovedPermanently)
+			return
+		}
 	}
 	notFound := func() {
 		w.WriteHeader(f.notFoundStatus)
@@ -144,7 +151,7 @@ func TestVerifyLiveReportsEveryDeploymentFault(t *testing.T) {
 		"unhealthy":            {func(f *fakeSite) { f.health = 503 }, "/healthz"},
 		"soft 404":             {func(f *fakeSite) { f.notFoundStatus = 200 }, "unknown path"},
 		"stale 404 page":       {func(f *fakeSite) { f.overrides["404.html"] = "<title>Old</title>" }, "404 page"},
-		"install route":        {func(f *fakeSite) { f.missing["install.html"] = true }, "/install"},
+		"install route":        {func(f *fakeSite) { f.installServesPage = true }, "/install returned 200"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			site, server := newFakeSite(t)
@@ -203,5 +210,27 @@ func TestVerifyLiveAcceptsPrettyPrintedDockerVersionJSON(t *testing.T) {
 	site.overrides["version.json"] = "{\n  \"version\": \"1.9.9\",\n  \"release\": \"v1.9.9-old\"\n}\n"
 	if err := verifyLive("2.0.0", site.dist, server.URL, liveClient()); err == nil || !strings.Contains(err.Error(), "/version.json") {
 		t.Fatalf("mismatched pretty-printed version.json accepted: %v", err)
+	}
+}
+
+func TestVerifyLiveRejectsCrossHostInstallRedirect(t *testing.T) {
+	for _, target := range []string{"https://evil.example/install.html", "//evil.example/install.html"} {
+		t.Run(target, func(t *testing.T) {
+			site, server := newFakeSite(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/install" {
+					w.Header().Set("Location", target)
+					w.WriteHeader(http.StatusMovedPermanently)
+					return
+				}
+				site.ServeHTTP(w, r)
+			}))
+			defer server.Close()
+			defer srv.Close()
+			site.installerHost = srv.URL
+			if err := verifyLive("2.0.0", site.dist, srv.URL, liveClient()); err == nil || !strings.Contains(err.Error(), "/install") {
+				t.Fatalf("cross-host redirect %q accepted: %v", target, err)
+			}
+		})
 	}
 }
