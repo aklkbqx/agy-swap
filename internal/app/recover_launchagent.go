@@ -135,6 +135,9 @@ func buildWatchdogLaunchAgentPlist(home, binPath string, opts watchdogOptions) s
 		"--swap-mb", strconv.FormatInt(opts.SwapMB, 10),
 		"--idle-min", opts.IdleMin.String(),
 	}
+	if opts.ShutdownSimulators {
+		args = append(args, "--shutdown-simulators")
+	}
 	if strings.TrimSpace(opts.SysHoldBin) != "" {
 		args = append(args, "--syshold-bin", strings.TrimSpace(opts.SysHoldBin))
 	}

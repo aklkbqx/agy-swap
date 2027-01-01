@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,15 +37,16 @@ type notifyCall struct {
 }
 
 type fakeRecoverDriver struct {
-	mu       sync.Mutex
-	panes    []sysHoldPaneInfo
-	listErr  error
-	sent     []sentPaneText
-	captures map[string]string
-	statuses []statusCall
-	notifies []notifyCall
-	onSend   func(sentPaneText)
-	onNotify func() error
+	mu         sync.Mutex
+	panes      []sysHoldPaneInfo
+	listErr    error
+	captureErr error
+	sent       []sentPaneText
+	captures   map[string]string
+	statuses   []statusCall
+	notifies   []notifyCall
+	onSend     func(sentPaneText)
+	onNotify   func() error
 }
 
 func (f *fakeRecoverDriver) ListPanes(_ context.Context) ([]sysHoldPaneInfo, error) {
@@ -73,7 +75,14 @@ func (f *fakeRecoverDriver) SendText(_ context.Context, paneID, text string, ent
 func (f *fakeRecoverDriver) CaptureScreen(_ context.Context, paneID string, _ int) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.captures[paneID], nil
+	if f.captureErr != nil {
+		return "", f.captureErr
+	}
+	// A pane without a scripted screen shows the empty prompt of an idle agy.
+	if screen, ok := f.captures[paneID]; ok {
+		return screen, nil
+	}
+	return emptyPromptScreen, nil
 }
 
 func (f *fakeRecoverDriver) SetPaneStatus(_ context.Context, paneID, status, agent, sessionID, detail string, park bool) error {
@@ -345,9 +354,9 @@ func TestRecoverSlotWaveGateAutoParkPromoteAndPromptFallback(t *testing.T) {
 	drv := &fakeRecoverDriver{
 		panes: panes,
 		captures: map[string]string{
-			"pane1": "All tests passed.",
-			"pane2": "Antigravity CLI · Ask anything...",
-			"pane3": "Build complete.",
+			"pane1": agyScreen("All tests passed.", ">"),
+			"pane2": agyScreen("Antigravity CLI", ">"),
+			"pane3": agyScreen("Build complete.", ">"),
 		},
 	}
 
@@ -673,6 +682,56 @@ func TestRecoverControlCharInjectionGuardAndExitVerification(t *testing.T) {
 	}
 }
 
+func TestRecoverWaveLoopLeavesPanesTakenWhileQueued(t *testing.T) {
+	paths := testPaths(t)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{
+		{PaneID: "p-editor", FgName: "vim"},
+		{PaneID: "p-other-pane", FgName: "zsh"},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sleeps := 0
+	deps := recoverDeps{
+		paths:  paths,
+		driver: drv,
+		now:    func() time.Time { return now },
+		sleep: func(_ context.Context, d time.Duration) error {
+			now = now.Add(d)
+			sleeps++
+			if sleeps >= 3 {
+				cancel()
+			}
+			return nil
+		},
+		isProcessAlive:   func(int) bool { return false },
+		probeBudget:      func(int, int64) LocalSessionBudget { return LocalSessionBudget{} },
+		pollInterval:     10 * time.Second,
+		readinessTimeout: 40 * time.Millisecond,
+		readinessPoll:    20 * time.Millisecond,
+		fallbackAfter:    20 * time.Millisecond,
+	}
+	if err := requireFreeRecoveryPane(ctx, deps, "p-editor"); !errors.Is(err, errRecoveryPaneInUse) {
+		t.Fatalf("want errRecoveryPaneInUse for vim pane, got %v", err)
+	}
+	if err := requireFreeRecoveryPane(ctx, deps, "p-closed"); !errors.Is(err, errRecoveryPaneClosed) {
+		t.Fatalf("want errRecoveryPaneClosed for missing pane, got %v", err)
+	}
+	conv := "11111111-1111-1111-1111-111111111111"
+	queue := []recoveryCandidate{
+		{PaneID: "p-editor", ConversationID: conv, CWD: t.TempDir()},
+		{PaneID: "p-closed", ConversationID: conv, CWD: t.TempDir()},
+	}
+	var summary RecoveryRunSummary
+	(&Application{paths: paths}).runRecoveryWaveLoop(ctx, recoverOptions{MaxSlots: 2}, deps, queue, &summary)
+	if len(drv.sent) != 0 {
+		t.Fatalf("typed into a pane that is no longer an idle shell: %+v", drv.sent)
+	}
+	if summary.Skipped != 2 || summary.Launched != 0 || summary.Failed != 0 {
+		t.Fatalf("want 2 skipped, got %+v", summary)
+	}
+}
+
 func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testing.T) {
 	t.Run("waiting_user returns alive without fallback text", func(t *testing.T) {
 		paths := testPaths(t)
@@ -685,7 +744,7 @@ func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testin
 		}); err != nil {
 			t.Fatal(err)
 		}
-		drv := &fakeRecoverDriver{}
+		drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{{PaneID: "p-wait", FgName: "zsh"}}}
 		deps := recoverDeps{
 			paths:            paths,
 			driver:           drv,
@@ -696,9 +755,9 @@ func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testin
 			readinessPoll:    10 * time.Millisecond,
 			fallbackAfter:    20 * time.Millisecond,
 		}
-		slot, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-wait", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()})
-		if !ok || slot == nil || len(drv.sent) != 1 {
-			t.Fatalf("expected immediate alive without fallback SendText, ok=%v sent=%+v", ok, drv.sent)
+		slot, err := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-wait", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()})
+		if err != nil || slot == nil || len(drv.sent) != 1 {
+			t.Fatalf("expected immediate alive without fallback SendText, err=%v sent=%+v", err, drv.sent)
 		}
 	})
 
@@ -714,7 +773,7 @@ func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testin
 		}); err != nil {
 			t.Fatal(err)
 		}
-		drv := &fakeRecoverDriver{}
+		drv := &fakeRecoverDriver{panes: []sysHoldPaneInfo{{PaneID: "p-clean", FgName: "zsh"}}}
 		deps := recoverDeps{
 			paths:            paths,
 			driver:           drv,
@@ -725,8 +784,8 @@ func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testin
 			readinessPoll:    10 * time.Millisecond,
 			fallbackAfter:    20 * time.Millisecond,
 		}
-		if slot, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-clean", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); ok || slot != nil || len(drv.sent) != 1 {
-			t.Fatalf("CleanExit must fail launch without fallback, ok=%v sent=%+v", ok, drv.sent)
+		if slot, err := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-clean", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); err == nil || slot != nil || len(drv.sent) != 1 {
+			t.Fatalf("CleanExit must fail launch without fallback, err=%v sent=%+v", err, drv.sent)
 		}
 	})
 
@@ -754,8 +813,8 @@ func TestLaunchRecoveredPaneNoFallbackOnWaitingUserCleanExitOrStalePID(t *testin
 			readinessPoll:    20 * time.Millisecond,
 			fallbackAfter:    20 * time.Millisecond,
 		}
-		if _, ok := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-stale", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); ok || len(drv.sent) != 1 {
-			t.Fatalf("stale checkpoint PID must not inject fallback prompt, ok=%v sent=%+v", ok, drv.sent)
+		if _, err := launchRecoveredPane(context.Background(), deps, recoveryCandidate{PaneID: "p-stale", ConversationID: "11111111-1111-1111-1111-111111111111", CWD: t.TempDir()}); err == nil || len(drv.sent) != 1 {
+			t.Fatalf("stale checkpoint PID must not inject fallback prompt, err=%v sent=%+v", err, drv.sent)
 		}
 	})
 }
@@ -776,7 +835,7 @@ func TestRecoverWaveLoopExitsCleanlyWhenIdleParkDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	drv := &fakeRecoverDriver{
-		panes: []sysHoldPaneInfo{{PaneID: "p-idlepark-off", FgName: "agy"}},
+		panes: []sysHoldPaneInfo{{PaneID: "p-idlepark-off", FgName: "zsh"}},
 		onSend: func(s sentPaneText) {
 			_ = WritePaneCheckpoint(paths, PaneCheckpoint{
 				PaneID:         s.PaneID,

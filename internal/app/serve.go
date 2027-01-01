@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -394,13 +393,11 @@ func buildDaemonPoolsForAccount(acc Account, now time.Time) ([]providers.PoolSna
 func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (providers.SwapResult, error) {
 	a := b.app
 	if !req.DryRun {
-		if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-			if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-				if lock, lErr := acquireFileLock(lockPath); lErr == nil {
-					defer func() { _ = lock.Close() }()
-				}
-			}
+		lock, lockErr := a.lockAutoSwap()
+		if lockErr != nil {
+			return providers.SwapResult{}, lockErr
 		}
+		defer func() { _ = lock.Close() }()
 	}
 	accounts, err := a.store.Load(true)
 	if err != nil {
@@ -455,7 +452,11 @@ func (b *appAgyBridge) Switch(ctx context.Context, req providers.SwapRequest) (p
 	if req.NoRestartIDE {
 		reloadMode = "manual"
 	}
-	if !a.applyAccountWithModeManual(ctx, token, email, reloadMode, !req.Automated) {
+	var record func(string) error
+	if !req.Automated {
+		record = a.recordManualSwitchLocked
+	}
+	if !a.applyAccountThenRecord(ctx, token, email, reloadMode, record) {
 		return providers.SwapResult{Provider: "agy", Mode: "global", From: from, To: email, Switched: false}, errors.New("credential apply failed")
 	}
 	if req.Automated {
@@ -490,13 +491,11 @@ func (b *appAgyBridge) ToggleAutoSwap(_ context.Context, enabled bool) error {
 }
 
 func (b *appAgyBridge) ResetBreaker(_ context.Context) error {
-	if lockPath := autoSwapLockPath(b.app.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
+	lock, err := b.app.lockAutoSwap()
+	if err != nil {
+		return err
 	}
+	defer func() { _ = lock.Close() }()
 	st := b.app.loadAutoSwapState()
 	st.CircuitOpen = false
 	st.CircuitReason = ""
@@ -509,8 +508,7 @@ func (b *appAgyBridge) ResetBreaker(_ context.Context) error {
 	st.AccountZeroProgress = nil
 	st.AccountLastZeroProgressAt = nil
 	st.RecentTransitions = nil
-	b.app.saveAutoSwapState(st)
-	return nil
+	return b.app.saveAutoSwapReset(st)
 }
 
 func (b *appAgyBridge) Doctor(ctx context.Context) []providers.DoctorCheck {

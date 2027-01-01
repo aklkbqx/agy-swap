@@ -107,6 +107,14 @@ func isLoopbackOrigin(origin string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// isAllowedLocalRequest reports whether a request may reach the daemon at all.
+// Browsers leave Origin out of plain cross-site GETs, so Sec-Fetch-Site is
+// checked too. Native clients send neither header.
+func isAllowedLocalRequest(r *http.Request) bool {
+	return isLoopbackHostHeader(r.Host) && isLoopbackOrigin(r.Header.Get("Origin")) &&
+		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site")
+}
+
 func generateBootToken() (string, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -485,21 +493,21 @@ func (s *Server) routes() http.Handler {
 
 func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
+		if !isAllowedLocalRequest(r) {
 			writeEnvelope(w, http.StatusForbidden, APIEnvelope{OK: false, Error: "cross-origin or non-loopback host rejected"})
 			return
 		}
-		if s.gov != nil {
-			if ok, wait := s.gov.AllowAuthAttempt(); !ok {
-				writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
-					OK:    false,
-					Error: fmt.Sprintf("too many failed auth attempts; retry in %s", wait.Round(time.Second)),
-				})
-				return
-			}
-		}
+		// Check the token first. The cooldown is for failed attempts, and any
+		// local process can cause those, so it must not lock out a valid client.
 		if !s.isAuthorizedRequest(r) {
 			if s.gov != nil {
+				if ok, wait := s.gov.AllowAuthAttempt(); !ok {
+					writeEnvelope(w, http.StatusTooManyRequests, APIEnvelope{
+						OK:    false,
+						Error: fmt.Sprintf("too many failed auth attempts; retry in %s", wait.Round(time.Second)),
+					})
+					return
+				}
 				s.gov.RecordAuthFailure()
 			}
 			writeEnvelope(w, http.StatusUnauthorized, APIEnvelope{OK: false, Error: "unauthorized"})
@@ -525,7 +533,7 @@ func (s *Server) isAuthorizedRequest(r *http.Request) bool {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
+	if !isAllowedLocalRequest(r) {
 		writeEnvelope(w, http.StatusForbidden, APIEnvelope{OK: false, Error: "cross-origin or non-loopback host rejected"})
 		return
 	}
@@ -809,10 +817,14 @@ func (s *Server) handleBreakerReset(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	s.gov.Reset(req.Provider)
 	if (req.Provider == "" || strings.EqualFold(req.Provider, "agy")) && s.cfg.AgyAdapter != nil {
-		_ = s.cfg.AgyAdapter.ResetBreaker(r.Context())
+		if err := s.cfg.AgyAdapter.ResetBreaker(r.Context()); err != nil {
+			s.traceDaemon("breaker_reset", req.Provider, "", "error", 0, map[string]any{"error": err.Error()})
+			writeEnvelope(w, http.StatusInternalServerError, APIEnvelope{OK: false, Error: "breaker was not reset: " + err.Error()})
+			return
+		}
 	}
+	s.gov.Reset(req.Provider)
 	st := s.gov.State()
 	s.traceDaemon("breaker_reset", req.Provider, "", "ok", 0, map[string]any{
 		"host_open": st.HostOpen,

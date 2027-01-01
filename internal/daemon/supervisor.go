@@ -274,6 +274,20 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		return res, nil
 	}
 
+	inPlace := placement == "in-place" && req.TerminalID != ""
+	launchLine := ""
+	if inPlace {
+		// Close the running agent before anything shared changes: if it does not
+		// exit, the pane and the active account both stay as they were.
+		launchLine, err = formatCheckedShellCommand(withLaunchEnv(argv, env))
+		if err != nil {
+			return res, err
+		}
+		if err := s.returnPaneToShell(ctx, req.TerminalID); err != nil {
+			return res, err
+		}
+	}
+
 	globalSwap := isGlobalProviderAccount(targetProvider, targetAccount)
 	// For global-singleton providers (agy / non-env gemini OAuth), switch global account first.
 	if globalSwap && targetAccount != "" {
@@ -292,7 +306,7 @@ func (s *Supervisor) executeHandoffLocked(ctx context.Context, req HandoffReques
 		}
 	}
 
-	return s.dispatchHandoff(ctx, req, cwd, sourceProvider, globalSwap, res)
+	return s.dispatchHandoff(ctx, req, cwd, sourceProvider, launchLine, globalSwap, res)
 }
 
 func (s *Supervisor) resolveHandoffSource(ctx context.Context, req HandoffRequest) (cwd, sourceProvider, terminalTail string) {
@@ -367,7 +381,7 @@ func isGlobalProviderAccount(provider, account string) bool {
 func (s *Supervisor) dispatchHandoff(
 	ctx context.Context,
 	req HandoffRequest,
-	cwd, sourceProvider string,
+	cwd, sourceProvider, launchLine string,
 	globalSwap bool,
 	res HandoffResult,
 ) (HandoffResult, error) {
@@ -386,9 +400,11 @@ func (s *Supervisor) dispatchHandoff(
 		"herdr.handoff_from":  fmt.Sprintf("%s->%s", handoffFrom, res.TargetProvider),
 	}
 
-	launchArgv := withLaunchEnv(res.LaunchArgv, res.LaunchEnv)
-	if res.Placement == "in-place" && req.TerminalID != "" {
-		if err := s.executeInPlaceHandoff(ctx, req.TerminalID, launchArgv, labels); err != nil {
+	if launchLine != "" {
+		if err := s.hc.SetLabels(ctx, req.TerminalID, labels); err != nil {
+			return res, err
+		}
+		if err := s.hc.Send(ctx, req.TerminalID, launchLine); err != nil {
 			return res, err
 		}
 		res.Executed = true
@@ -398,7 +414,7 @@ func (s *Supervisor) dispatchHandoff(
 		return res, nil
 	}
 
-	termID, err := s.hc.RunBackground(ctx, cwd, launchArgv, labels)
+	termID, err := s.hc.RunBackground(ctx, cwd, withLaunchEnv(res.LaunchArgv, res.LaunchEnv), labels)
 	if err != nil {
 		return res, err
 	}
@@ -409,37 +425,33 @@ func (s *Supervisor) dispatchHandoff(
 	return res, nil
 }
 
-func (s *Supervisor) executeInPlaceHandoff(ctx context.Context, terminalID string, argv []string, labels map[string]string) error {
-	// Gracefully exit the active CLI back to unix_agent_argv's persistent shell,
-	// then poll GetTerminal until IsIdleShell() before sending the launch command.
-	if term, err := s.hc.GetTerminal(ctx, terminalID); err == nil && !term.IsIdleShell() {
-		// hc send submits Enter automatically; omit trailing "\n" to avoid double-submit.
-		_ = s.hc.Send(ctx, terminalID, "/exit")
-		delay := s.exitGraceDelay
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
-		if termAfter, err := s.hc.GetTerminal(ctx, terminalID); err != nil || !termAfter.IsIdleShell() {
-			_ = s.hc.Interrupt(ctx, terminalID)
-		}
-		if err := s.waitForIdleShell(ctx, terminalID); err != nil {
-			return err
-		}
-	}
-	if err := s.hc.SetLabels(ctx, terminalID, labels); err != nil {
-		return err
-	}
-	cmdLine, err := formatCheckedShellCommand(argv)
+// returnPaneToShell closes the agent running in terminalID and waits until its
+// persistent shell is idle, so the launch command is never typed into an agent.
+func (s *Supervisor) returnPaneToShell(ctx context.Context, terminalID string) error {
+	term, err := s.hc.GetTerminal(ctx, terminalID)
 	if err != nil {
-		return err
+		return fmt.Errorf("inspect terminal %s: %w", terminalID, err)
 	}
-	return s.hc.Send(ctx, terminalID, cmdLine)
+	if term.IsIdleShell() {
+		return nil
+	}
+	// hc send submits Enter automatically; omit trailing "\n" to avoid double-submit.
+	if err := s.hc.Send(ctx, terminalID, "/exit"); err != nil {
+		return fmt.Errorf("ask the agent in terminal %s to exit: %w", terminalID, err)
+	}
+	if s.exitGraceDelay > 0 {
+		timer := time.NewTimer(s.exitGraceDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if termAfter, err := s.hc.GetTerminal(ctx, terminalID); err != nil || !termAfter.IsIdleShell() {
+		_ = s.hc.Interrupt(ctx, terminalID)
+	}
+	return s.waitForIdleShell(ctx, terminalID)
 }
 
 func (s *Supervisor) waitForIdleShell(ctx context.Context, terminalID string) error {

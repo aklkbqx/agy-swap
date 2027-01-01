@@ -45,6 +45,8 @@ type Application struct {
 	modelMismatchPrompter    func(context.Context, modelMismatchSummary, time.Duration) (modelMismatchChoice, error)
 	sameAccountModelPrompter func(context.Context, sameAccountModelSummary, time.Duration) (sameAccountModelChoice, error)
 	colabRunner              colab.CommandRunner
+	breakerMu                sync.Mutex
+	breaker                  *breakerHold
 }
 
 const (

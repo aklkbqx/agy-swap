@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -416,13 +415,8 @@ func (a *Application) attemptExplicitFallbackSwap(ctx context.Context, activeEma
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	settings, err := a.loadSettings()
 	if err != nil {
 		return autoSwapOutcome{Status: "error", Reason: err.Error()}

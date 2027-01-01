@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -429,20 +430,18 @@ func (a *Application) loadNotificationState() runtimeNotificationState {
 	}
 	return state
 }
-func (a *Application) mergeRuntimeState(sentUpdates map[string]string, lastUpdates map[string]float64, autoSwap *AutoSwapState, preserveExistingNotify bool) {
+func (a *Application) mergeRuntimeState(sentUpdates map[string]string, lastUpdates map[string]float64, autoSwap *AutoSwapState, preserveExistingNotify bool) error {
 	if a.paths.RuntimeState == "" {
-		return
+		return nil
 	}
 	lock, err := acquireFileLock(a.paths.RuntimeState + ".lock")
 	if err != nil {
-		return
+		return fmt.Errorf("lock runtime state: %w", err)
 	}
 	defer func() { _ = lock.Close() }()
-	raw := map[string]json.RawMessage{}
-	if data, err := os.ReadFile(a.paths.RuntimeState); err == nil {
-		if json.Unmarshal(data, &raw) != nil || raw == nil {
-			raw = map[string]json.RawMessage{}
-		}
+	raw, err := a.readRawRuntimeState()
+	if err != nil {
+		return err
 	}
 	diskSent := map[string]string{}
 	if entry, ok := raw["sent"]; ok && (json.Unmarshal(entry, &diskSent) != nil || diskSent == nil) {
@@ -477,18 +476,56 @@ func (a *Application) mergeRuntimeState(sentUpdates map[string]string, lastUpdat
 			raw["auto_swap"] = enc
 		}
 	}
-	_ = atomicWriteJSON(a.paths.RuntimeState, raw)
+	if err := atomicWriteJSON(a.paths.RuntimeState, raw); err != nil {
+		return fmt.Errorf("write runtime state: %w", err)
+	}
+	return nil
+}
+
+// readRawRuntimeState returns the saved fields. A file that no longer parses is
+// copied aside first, so the next write cannot destroy the only record of it.
+// The caller must hold the runtime state lock.
+func (a *Application) readRawRuntimeState() (map[string]json.RawMessage, error) {
+	raw := map[string]json.RawMessage{}
+	data, err := os.ReadFile(a.paths.RuntimeState)
+	if errors.Is(err, os.ErrNotExist) {
+		return raw, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read runtime state: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return raw, nil
+	}
+	if parseErr := json.Unmarshal(data, &raw); parseErr != nil {
+		aside := a.paths.RuntimeState + ".corrupt-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+		if err := os.WriteFile(aside, data, 0o600); err != nil {
+			return nil, fmt.Errorf("keep damaged runtime state: %w", err)
+		}
+		a.traceJournal("state", "corrupt", "", "", parseErr.Error(), 0, 0, map[string]any{"kept_as": filepath.Base(aside)})
+		return map[string]json.RawMessage{}, nil
+	}
+	if raw == nil {
+		raw = map[string]json.RawMessage{}
+	}
+	return raw, nil
+}
+
+func (a *Application) traceStateSaveError(err error) {
+	if err != nil {
+		a.traceJournal("state", "save_failed", "", "", err.Error(), 0, 0, nil)
+	}
 }
 
 func (a *Application) saveNotificationState(state runtimeNotificationState) {
-	a.mergeRuntimeState(state.Sent, state.Last, state.AutoSwap, state.AutoSwap != nil)
+	a.traceStateSaveError(a.mergeRuntimeState(state.Sent, state.Last, state.AutoSwap, state.AutoSwap != nil))
 }
 
 func (a *Application) saveWatchNotificationState(sentUpdates map[string]string, lastUpdates map[string]float64) {
 	if len(sentUpdates) == 0 && len(lastUpdates) == 0 {
 		return
 	}
-	a.mergeRuntimeState(sentUpdates, lastUpdates, nil, false)
+	a.traceStateSaveError(a.mergeRuntimeState(sentUpdates, lastUpdates, nil, false))
 }
 
 func (a *Application) notifyIfDue(state *runtimeNotificationState, key, title, body string, cooldown time.Duration) {
@@ -929,12 +966,23 @@ func (a *Application) applyAccountWithMode(ctx context.Context, token, email, ov
 }
 
 func (a *Application) applyAccountWithModeManual(ctx context.Context, token, email, overrideMode string, recordManual bool) bool {
+	var record func(string) error
+	if recordManual {
+		record = a.recordManualSwitch
+	}
+	return a.applyAccountThenRecord(ctx, token, email, overrideMode, record)
+}
+
+// applyAccountThenRecord applies the credentials, then runs record before the
+// IDE reload. A caller that already holds the auto-swap lock must pass
+// recordManualSwitchLocked: taking the lock twice in one process never returns.
+func (a *Application) applyAccountThenRecord(ctx context.Context, token, email, overrideMode string, record func(string) error) bool {
 	ok, plan := a.applyAccountCore(ctx, token, email, overrideMode)
 	if !ok {
 		return false
 	}
-	if recordManual {
-		a.recordManualSwitch(email)
+	if record != nil {
+		a.traceStateSaveError(record(email))
 	}
 	if plan == nil {
 		return true

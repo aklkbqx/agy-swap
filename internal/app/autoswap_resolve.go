@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -12,13 +11,8 @@ import (
 
 func (a *Application) resolveOrAttemptAutoSwapFor(ctx context.Context, sessionEmail, profileName string, need autoSwapNeed, now time.Time) autoSwapOutcome {
 	callerProvidedNow := !now.IsZero()
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	if !callerProvidedNow {
 		now = autoSwapNow().UTC()
 	}
@@ -521,13 +515,8 @@ func (a *Application) tripAutoSwapCircuitLocked(now time.Time, reason string) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	state := a.loadAutoSwapState()
 	a.tripAutoSwapCircuit(&state, now, reason)
 }

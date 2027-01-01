@@ -51,6 +51,20 @@ func (h *HTTPService) clockSkew() time.Duration {
 	return skew
 }
 
+// clockSkewLimit is the largest gap accepted from a Date header. A bigger one
+// is more likely a broken header than a real clock difference.
+const clockSkewLimit = 24 * time.Hour
+
+// expirySkewLimit caps how much earlier than its saved expiry a token is
+// refreshed. Expiry times are written with this machine's clock, so applying a
+// large skew in full would make a token that was just issued look expired.
+const expirySkewLimit = 15 * time.Minute
+
+// expirySkew is the part of clockSkew that counts against a saved expiry.
+func (h *HTTPService) expirySkew() time.Duration {
+	return min(max(h.clockSkew(), 0), expirySkewLimit)
+}
+
 func NewHTTPService(errOut io.Writer) *HTTPService {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 32
@@ -336,7 +350,9 @@ func retryAfterDuration(err error) (time.Duration, bool) {
 func (h *HTTPService) observeResponseDate(response *http.Response) time.Time {
 	if response != nil {
 		if date, err := http.ParseTime(response.Header.Get("Date")); err == nil {
-			h.skew.Store(int64(time.Until(date)))
+			if skew := time.Until(date); skew.Abs() <= clockSkewLimit {
+				h.skew.Store(int64(skew))
+			}
 			return date
 		}
 	}
@@ -606,14 +622,21 @@ func oauthRefreshClientCandidates(decoded map[string]any) []string {
 }
 
 func (h *HTTPService) accessTokenData(ctx context.Context, tokenData string) (string, string, error) {
+	return h.accessTokenDataWith(ctx, tokenData, false)
+}
+
+// accessTokenDataWith returns a usable access token, refreshing it when it is
+// about to expire. forceRefresh skips the expiry check, for a token that
+// Google has already rejected.
+func (h *HTTPService) accessTokenDataWith(ctx context.Context, tokenData string, forceRefresh bool) (string, string, error) {
 	decoded := decodeToken(tokenData)
 	inner := tokenObject(decoded)
 	if inner == nil {
 		return "", tokenData, fmt.Errorf("refresh token is unavailable")
 	}
-	if access := getString(inner, "access_token"); access != "" {
+	if access := getString(inner, "access_token"); access != "" && !forceRefresh {
 		if expiry, ok := tokenExpiry(inner); ok {
-			if expiry.Sub(time.Now().UTC().Add(h.clockSkew())) > 60*time.Second {
+			if expiry.Sub(time.Now().UTC().Add(h.expirySkew())) > 60*time.Second {
 				return access, tokenData, nil
 			}
 		}

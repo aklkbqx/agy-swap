@@ -37,6 +37,9 @@ type watchdogOptions struct {
 	IdleMin    time.Duration
 	SysHoldBin string
 	PlistPath  string
+	// ShutdownSimulators allows the guard to close every booted iOS Simulator.
+	// simctl cannot tell an idle device from one in use, so it stays off by default.
+	ShutdownSimulators bool
 }
 
 type bootedSimulatorDevice struct {
@@ -142,6 +145,8 @@ func parseWatchdogOptions(argv []string) (watchdogOptions, error) {
 			opts.NoLoad = true
 		case "--json":
 			opts.JSON = true
+		case "--shutdown-simulators":
+			opts.ShutdownSimulators = true
 		case "--interval":
 			v, err := take()
 			if err != nil {
@@ -209,8 +214,8 @@ func parseWatchdogOptions(argv []string) (watchdogOptions, error) {
 func (a *Application) printWatchdogUsage() {
 	fmt.Fprintln(a.Out, `usage: agy-swap watchdog [install-agent] [options]
 
-Monitor host VM pressure and swap usage; cleanly shut down idle simulators
-and park largest-footprint idle agy panes before kernel OOM.
+Monitor host VM pressure and swap usage; park largest-footprint idle agy panes
+before kernel OOM. iOS Simulators are left alone unless --shutdown-simulators is set.
 
 options:
   --once                 Run a single evaluation tick and exit
@@ -219,6 +224,7 @@ options:
   --dwell <dur>          Sustained high-pressure duration before acting (default 30s; critical=immediate)
   --swap-mb <mb>         Swap threshold in MB to trigger high-pressure guard (default 6144)
   --idle-min <dur>       Minimum idle age before parking an idle pane (default 5m)
+  --shutdown-simulators  Also shut down all booted iOS Simulators, including any in use (default off)
   --syshold-bin <path>   Override syshold binary path
   --plist-path <path>    Override LaunchAgent plist output path (install-agent)
   --no-load              Write LaunchAgent plist without running launchctl bootstrap
@@ -363,8 +369,8 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 		return rep
 	}
 
-	// Step 1: Shut down booted iOS Simulators first.
-	if deps.listSimulators != nil {
+	// Step 1: Shut down all booted iOS Simulators first, only when the user opted in.
+	if opts.ShutdownSimulators && deps.listSimulators != nil {
 		if sims, err := deps.listSimulators(ctx); err == nil && len(sims) > 0 {
 			rep.BootedSims = sims
 			act := watchdogAction{
@@ -388,7 +394,7 @@ func runWatchdogTick(ctx context.Context, opts watchdogOptions, deps watchdogDep
 				state.HighPressureSince = ""
 				_ = writeWatchdogState(deps.paths, state)
 				if deps.driver != nil {
-					_ = deps.driver.Notify(ctx, "Pre-OOM Guard", fmt.Sprintf("Shut down %d idle simulator(s) to relieve memory pressure", len(sims)), "info", "agy-swap-watchdog")
+					_ = deps.driver.Notify(ctx, "Pre-OOM Guard", fmt.Sprintf("Shut down %d booted simulator(s) to relieve memory pressure", len(sims)), "info", "agy-swap-watchdog")
 				}
 				rep.Status = "remediated"
 				rep.State = state
@@ -581,6 +587,10 @@ func collectWatchdogIdleVictims(deps watchdogDeps, idleMin time.Duration, now ti
 
 func parkWatchdogVictim(ctx context.Context, deps watchdogDeps, cp PaneCheckpoint) bool {
 	if deps.driver == nil || !cp.InSysHold || strings.TrimSpace(cp.PaneID) == "" {
+		return false
+	}
+	// A draft typed in the prompt would be lost on /exit; leave the pane for a later tick.
+	if _, safe := paneSafeToExit(ctx, deps.driver, cp.PaneID); !safe {
 		return false
 	}
 	if err := deps.driver.SendText(ctx, cp.PaneID, "/exit", true); err != nil {

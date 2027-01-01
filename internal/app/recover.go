@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -843,6 +844,9 @@ func (a *Application) runRecoveryWaveLoop(
 					if parkRecoveredSlot(ctx, deps, slot, cp, summary) {
 						continue
 					}
+					// A draft or an unreadable pane keeps the slot. Look again after
+					// another idle period instead of capturing the screen every poll.
+					slot.IdleSince = now
 				}
 			} else {
 				slot.IdleSince = time.Time{}
@@ -859,12 +863,15 @@ func (a *Application) runRecoveryWaveLoop(
 			}
 			cand := pending[0]
 			pending = pending[1:]
-			slot, ok := launchRecoveredPane(ctx, deps, cand)
-			if ok {
+			slot, launchErr := launchRecoveredPane(ctx, deps, cand)
+			switch {
+			case launchErr == nil:
 				summary.Launched++
 				active = append(active, slot)
 				blockedPolls = 0
-			} else {
+			case errors.Is(launchErr, errRecoveryPaneInUse), errors.Is(launchErr, errRecoveryPaneClosed):
+				summary.Skipped++
+			default:
 				summary.Failed++
 			}
 		}
@@ -896,11 +903,34 @@ func (a *Application) runRecoveryWaveLoop(
 	}
 }
 
-func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCandidate) (*activeRecoveredSlot, bool) {
+var (
+	errRecoveryPaneInUse  = errors.New("pane is no longer an idle shell")
+	errRecoveryPaneClosed = errors.New("pane was closed before recovery")
+	errRecoveryNotReady   = errors.New("recovered session did not become ready")
+)
+
+func requireFreeRecoveryPane(ctx context.Context, deps recoverDeps, paneID string) error {
+	panes, err := deps.driver.ListPanes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range panes {
+		if p.PaneID != paneID {
+			continue
+		}
+		if p.isBareShell() {
+			return nil
+		}
+		return errRecoveryPaneInUse
+	}
+	return errRecoveryPaneClosed
+}
+
+func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCandidate) (*activeRecoveredSlot, error) {
 	if deps.acquireBootGate != nil {
 		lease, err := deps.acquireBootGate(ctx, BootGateOptions{Enabled: true})
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
 		if lease != nil {
 			defer lease.Release()
@@ -914,11 +944,16 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 	prompt := buildRecoveryPrompt(cand)
 	cmdStr, cmdErr := buildRecoveryShellCommand(selfBin, cand, prompt)
 	if cmdErr != nil {
-		return nil, false
+		return nil, cmdErr
+	}
+	// A queued session can wait minutes for a free slot, so the pane may have
+	// been put to other use since the plan was made.
+	if err := requireFreeRecoveryPane(ctx, deps, cand.PaneID); err != nil {
+		return nil, err
 	}
 	launchedAt := deps.now().UTC()
 	if err := deps.driver.SendText(ctx, cand.PaneID, cmdStr, true); err != nil {
-		return nil, false
+		return nil, err
 	}
 
 	deadline := launchedAt.Add(deps.readinessTimeout)
@@ -933,11 +968,11 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 			if cpAt, parseErr := parseUTC(cp.UpdatedAt); parseErr == nil && !cpAt.Before(launchedAt) {
 				cpFresh = true
 				if cp.CleanExit {
-					return nil, false
+					return nil, errRecoveryNotReady
 				}
 				confirmedAlive = true
 				if cp.TurnState == "working" || cp.TurnState == "waiting_user" {
-					return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, true
+					return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, nil
 				}
 			}
 		}
@@ -974,26 +1009,26 @@ func launchRecoveredPane(ctx context.Context, deps recoverDeps, cand recoveryCan
 			break
 		}
 		if err := deps.sleep(ctx, deps.readinessPoll); err != nil {
-			return nil, false
+			return nil, err
 		}
 	}
 
 	if cp, hasCP := ReadPaneCheckpoint(deps.paths, cand.PaneID); hasCP && cp.CleanExit {
 		if cpAt, parseErr := parseUTC(cp.UpdatedAt); parseErr == nil && !cpAt.Before(launchedAt) {
-			return nil, false
+			return nil, errRecoveryNotReady
 		}
 	}
 	if confirmedAlive {
-		return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, true
+		return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, nil
 	}
 	if panes, err := deps.driver.ListPanes(ctx); err == nil {
 		for _, p := range panes {
 			if p.PaneID == cand.PaneID && !p.Exited && !p.isBareShell() {
-				return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, true
+				return &activeRecoveredSlot{Candidate: cand, StartedAt: launchedAt}, nil
 			}
 		}
 	}
-	return nil, false
+	return nil, errRecoveryNotReady
 }
 
 func looksLikeAgyTUIScreen(screenText string) bool {
@@ -1004,11 +1039,75 @@ func looksLikeAgyTUIScreen(screenText string) bool {
 		strings.Contains(lower, "agy-swap")
 }
 
+// screenPromptIsEmpty reports whether the agy prompt box is empty. The box sits
+// between the last two horizontal rules of the screen and holds a lone ">"
+// when nothing is typed. Anything else, including a screen without that
+// layout (a menu, a modal, a shell), counts as possibly holding a draft.
+func screenPromptIsEmpty(screen string) bool {
+	lines := strings.Split(ansiPattern.ReplaceAllString(oscPattern.ReplaceAllString(screen, ""), ""), "\n")
+	var rules []int
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "───") {
+			rules = append(rules, i)
+		}
+	}
+	if len(rules) < 2 {
+		return false
+	}
+	// The lower rule carries the context gauge, which output text never draws.
+	if !strings.Contains(lines[rules[len(rules)-1]], "ctx ") {
+		return false
+	}
+	var box []string
+	for _, line := range lines[rules[len(rules)-2]+1 : rules[len(rules)-1]] {
+		if text := strings.TrimSpace(line); text != "" {
+			box = append(box, text)
+		}
+	}
+	return len(box) == 1 && box[0] == ">"
+}
+
+// oscPattern matches an OSC sequence with its payload (titles, hyperlinks).
+var oscPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+// paneSafeToExit checks the pane before /exit is typed into it. It reports
+// false unless the pane is listed and still running agy, its screen is
+// readable, and the prompt is confirmed empty. That keeps /exit out of a shell
+// that replaced an exited agy and keeps a draft from being submitted.
+func paneSafeToExit(ctx context.Context, driver recoverPaneDriver, paneID string) (string, bool) {
+	panes, err := driver.ListPanes(ctx)
+	if err != nil {
+		return "", false
+	}
+	found := false
+	for _, p := range panes {
+		if p.PaneID != paneID {
+			continue
+		}
+		if p.Exited || p.isBareShell() {
+			return "", false
+		}
+		found = true
+		break
+	}
+	if !found {
+		return "", false
+	}
+	screen, err := driver.CaptureScreen(ctx, paneID, 40)
+	if err != nil || !screenPromptIsEmpty(screen) {
+		return screen, false
+	}
+	return screen, true
+}
+
 func parkRecoveredSlot(ctx context.Context, deps recoverDeps, slot *activeRecoveredSlot, cp PaneCheckpoint, summary *RecoveryRunSummary) bool {
 	if deps.driver == nil {
 		return false
 	}
-	screenText, _ := deps.driver.CaptureScreen(ctx, slot.Candidate.PaneID, 40)
+	screenText, safe := paneSafeToExit(ctx, deps.driver, slot.Candidate.PaneID)
+	if !safe {
+		return false
+	}
 	tail := extractTailSummary(screenText, 240)
 	if tail == "" {
 		tail = "Session reached idle after recovery and was parked to free memory."

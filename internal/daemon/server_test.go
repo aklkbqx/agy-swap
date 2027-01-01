@@ -642,6 +642,14 @@ func TestWSHubBoundsPendingAndMonotonicSeq(t *testing.T) {
 		t.Fatalf("authed dial: %v", errA)
 	}
 	defer func() { _ = authed.CloseNow() }()
+	// Dial returns once the upgrade is done, which can be before the hub adds
+	// the client. An event published in between reaches nobody.
+	for hub.ClientCount() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("hub never registered the authenticated client")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	hub.Publish(Event{Type: "delta", Data: map[string]int{"v": 1}})
 	hub.Publish(Event{Type: "alert", Data: map[string]string{"msg": "urgent"}})

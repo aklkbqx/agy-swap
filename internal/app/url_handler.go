@@ -215,7 +215,16 @@ const (
 	supervisorSessionMaxAge = 24 * time.Hour
 )
 
-func allowOpenURLInvoke(swapDir string, now time.Time) bool {
+// Signed and rejected links are counted separately, so a page that fires
+// forged links cannot use up the budget of the user's own clicks.
+const (
+	openURLSigned   = "signed"
+	openURLRejected = "rejected"
+)
+
+// allowOpenURLInvoke records one link of the given kind and reports whether it
+// is within the limit. Each click is its own process, hence the file lock.
+func allowOpenURLInvoke(swapDir, kind string, now time.Time) bool {
 	if strings.TrimSpace(swapDir) == "" {
 		return true
 	}
@@ -227,24 +236,31 @@ func allowOpenURLInvoke(swapDir string, now time.Time) bool {
 	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return false
 	}
-	var hits []int64
+	lock, err := acquireFileLock(filepath.Join(dir, ".open-url-rate.lock"))
+	if err != nil {
+		return true
+	}
+	defer func() { _ = lock.Close() }()
+
+	hits := map[string][]int64{}
 	if raw, err := os.ReadFile(path); err == nil {
-		if uErr := json.Unmarshal(raw, &hits); uErr != nil {
-			hits = nil // reset corrupt rate-limit state to fail safe without panicking
+		if uErr := json.Unmarshal(raw, &hits); uErr != nil || hits == nil {
+			hits = map[string][]int64{} // unreadable or older format: start counting again
 		}
 	}
 	cutoff := now.Add(-openURLRateLimitWindow).UnixNano()
-	kept := make([]int64, 0, len(hits)+1)
-	for _, ts := range hits {
-		if ts >= cutoff {
+	kept := make([]int64, 0, len(hits[kind])+1)
+	for _, ts := range hits[kind] {
+		// A timestamp from the future (clock moved back) would never expire.
+		if ts >= cutoff && ts <= now.UnixNano() {
 			kept = append(kept, ts)
 		}
 	}
 	if len(kept) >= openURLRateLimitMax {
 		return false
 	}
-	kept = append(kept, now.UnixNano())
-	if payload, mErr := json.Marshal(kept); mErr == nil {
+	hits[kind] = append(kept, now.UnixNano())
+	if payload, mErr := json.Marshal(hits); mErr == nil {
 		_ = atomicWrite(path, payload, 0o600)
 	}
 	return true
@@ -270,14 +286,22 @@ func (a *Application) cmdOpenURL(ctx context.Context, opts extendedOptions, posi
 		})
 		return a.extendedError("_open-url", opts, errors.New("usage: agy-swap _open-url <agy-swap://...>"))
 	}
-	if !allowOpenURLInvoke(a.paths.ConfigDir, autoSwapNow()) {
+	now := autoSwapNow()
+	rateLimited := func(kind string) error {
+		if allowOpenURLInvoke(a.paths.ConfigDir, kind, now) {
+			return nil
+		}
 		a.logClickDebug(0, "url", "rate_limited", "error", "rate_limit_exceeded", map[string]any{
 			"url_redacted": redactedURL,
+			"kind":         kind,
 		})
-		return a.extendedError("_open-url", opts, errors.New("click URL dispatch rate-limited; retry shortly"))
+		return errors.New("click URL dispatch rate-limited; retry shortly")
 	}
 	act, err := hudipc.ParseClickURL(positional[0])
 	if err != nil {
+		if limitErr := rateLimited(openURLRejected); limitErr != nil {
+			return a.extendedError("_open-url", opts, limitErr)
+		}
 		a.logClickDebug(0, "url", "parse_failed", "error", err.Error(), map[string]any{
 			"url_redacted": redactedURL,
 		})
@@ -291,8 +315,10 @@ func (a *Application) cmdOpenURL(ctx context.Context, opts extendedOptions, posi
 		})
 		return a.extendedError("_open-url", opts, fmt.Errorf("click signing secret unavailable: %w", err))
 	}
-	now := autoSwapNow()
 	if !hudipc.VerifyClickToken(sec, act.Action, act.AccountKey, act.SupervisorPID, act.Bucket, act.Signature, now) {
+		if limitErr := rateLimited(openURLRejected); limitErr != nil {
+			return a.extendedError("_open-url", opts, limitErr)
+		}
 		nowBucket := hudipc.ClickWindowBucket(now)
 		a.logClickDebug(act.SupervisorPID, "url", "verify_failed", "error", "signature_or_bucket_mismatch", map[string]any{
 			"action":       act.Action,
@@ -302,6 +328,9 @@ func (a *Application) cmdOpenURL(ctx context.Context, opts extendedOptions, posi
 			"bucket_delta": nowBucket - act.Bucket,
 		})
 		return a.extendedError("_open-url", opts, errors.New("click signature verification failed or expired"))
+	}
+	if limitErr := rateLimited(openURLSigned); limitErr != nil {
+		return a.extendedError("_open-url", opts, limitErr)
 	}
 
 	if act.Action == "cancel" {

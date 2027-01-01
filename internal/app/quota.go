@@ -279,21 +279,21 @@ func (q *QuotaService) fetchProjectAndTier(ctx context.Context, access, authMeth
 	return quotaProject{project: project, tier: tier, tierSource: source, tierPaid: paid, tierTrial: tierMapIsTrial(tier)}, false, nil
 }
 
-func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (access, authMethod string, unified bool, clientKind string, err error) {
+func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account, forceRefresh bool) (access, authMethod string, unified bool, clientKind string, refreshedNow bool, err error) {
 	tokenData, err := accountToken(ctx, account, q.vault)
 	if err != nil {
-		return "", "", false, "", err
+		return "", "", false, "", false, err
 	}
-	access, refreshed, err := q.http.accessTokenData(ctx, tokenData)
+	access, refreshed, err := q.http.accessTokenDataWith(ctx, tokenData, forceRefresh)
 	if err != nil {
-		return "", "", false, "", err
+		return "", "", false, "", false, err
 	}
 	stored := tokenData
 	if refreshed != tokenData {
 		stored = refreshed
 	}
 	if !tokenMatchesEmail(stored, getString(account, "email")) {
-		return "", "", false, "", fmt.Errorf("refreshed token identity does not match the account")
+		return "", "", false, "", false, fmt.Errorf("refreshed token identity does not match the account")
 	}
 	if refreshed != tokenData {
 		account["token_data"] = refreshed
@@ -301,7 +301,7 @@ func (q *QuotaService) resolveFetchAuth(ctx context.Context, account Account) (a
 		rememberTokenExpiry(account, refreshed)
 	}
 	decoded := decodeToken(stored)
-	return access, oauthAuthMethod(decoded), isUnifiedPayload(decoded), oauthClientKind(oauthClientID(decoded)), nil
+	return access, oauthAuthMethod(decoded), isUnifiedPayload(decoded), oauthClientKind(oauthClientID(decoded)), refreshed != tokenData, nil
 }
 
 func (q *QuotaService) fetchWithOptions(ctx context.Context, account Account, allowOnboard bool) (map[string]any, error) {
@@ -406,10 +406,40 @@ func (q *QuotaService) fetchCloudWithOptions(ctx context.Context, account Accoun
 func (q *QuotaService) fetchCloudWithOptionsClearProject(ctx context.Context, account Account, email string, allowOnboard, forceModels, clearProjectCache bool) (map[string]any, error) {
 	ctx, closeISO := q.http.withIsolatedAccountFor(ctx, email)
 	defer closeISO()
-	access, authMethod, unified, clientKind, err := q.resolveFetchAuth(ctx, account)
-	if err != nil {
-		return nil, err
+	snapshot, retry, err := q.fetchCloudOnce(ctx, account, email, allowOnboard, forceModels, clearProjectCache, false)
+	if retry {
+		// The saved token looked valid but Google rejected it: it was revoked,
+		// or this machine's clock is behind. Refresh it and read once more.
+		again, _, againErr := q.fetchCloudOnce(ctx, account, email, allowOnboard, forceModels, clearProjectCache, true)
+		if againErr == nil || !authInvalidationError(againErr) {
+			return again, againErr
+		}
+		// The refresh token was refused as well: report the first answer.
 	}
+	return snapshot, err
+}
+
+// fetchCloudOnce reads quota with one access token. retry reports that Google
+// rejected a token that was not refreshed during this call and can be.
+func (q *QuotaService) fetchCloudOnce(ctx context.Context, account Account, email string, allowOnboard, forceModels, clearProjectCache, forceRefresh bool) (snap map[string]any, retry bool, err error) {
+	access, authMethod, unified, clientKind, refreshed, err := q.resolveFetchAuth(ctx, account, forceRefresh)
+	if err != nil {
+		return nil, false, err
+	}
+	snap, err = q.fetchCloudWithToken(ctx, account, email, access, authMethod, unified, clientKind, allowOnboard, forceModels, clearProjectCache)
+	var cloud *cloudError
+	retry = !refreshed && ctx.Err() == nil && errors.As(err, &cloud) && cloud.Status == http.StatusUnauthorized && q.canRefresh(ctx, account)
+	return snap, retry, err
+}
+
+// canRefresh reports whether the account has a refresh token. Without one the
+// original answer from Google says more than a failed refresh would.
+func (q *QuotaService) canRefresh(ctx context.Context, account Account) bool {
+	tokenData, err := accountToken(ctx, account, q.vault)
+	return err == nil && getString(tokenObject(decodeToken(tokenData)), "refresh_token") != ""
+}
+
+func (q *QuotaService) fetchCloudWithToken(ctx context.Context, account Account, email, access, authMethod string, unified bool, clientKind string, allowOnboard, forceModels, clearProjectCache bool) (map[string]any, error) {
 	if q.diagnostics != nil {
 		q.describeRequestContext(authMethod, unified, clientKind)
 	}

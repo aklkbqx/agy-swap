@@ -60,12 +60,18 @@ var (
 	handoffSecretRE = []handoffSecretPattern{
 		{
 			name:        "pem_private_key",
-			re:          regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
+			re:          regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
 			replacement: "[redacted-private-key]",
 		},
 		{
 			name:        "pem_private_key_truncated",
-			re:          regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\r?\n[A-Za-z0-9+/=]{8,})*`),
+			re:          regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\r?\n(?:[ \t]*\r?\n)*(?:(?:Proc-Type|DEK-Info|Version|Comment):[^\r\n]*|[A-Za-z0-9+/=]{8,}))*`),
+			replacement: "[redacted-private-key]",
+		},
+		{
+			// A capture can hold only the tail of a key: hide the key text before a lone END line.
+			name:        "pem_private_key_lone_end",
+			re:          regexp.MustCompile(`(?m)(?:^(?:(?:Proc-Type|DEK-Info):[^\r\n]*|[ \t]*|[A-Za-z0-9+/=]{8,})\r?\n)*-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`),
 			replacement: "[redacted-private-key]",
 		},
 		{
@@ -174,7 +180,7 @@ var (
 	handoffSecretBareBasicRE  = regexp.MustCompile(`(\bBasic\s+)([A-Za-z0-9+/=]{12,})`)
 	handoffCanaryYa29RE       = regexp.MustCompile(`\bya29\.[^\s"'` + "`" + `<>()\[\]]+`)
 	handoffCanaryRefreshRE    = regexp.MustCompile(`((?:^|[\s"'` + "`" + `:=(\[,{]))(1//[^\s"'` + "`" + `<>()\[\]]+)`)
-	handoffCanaryPEMRE        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	handoffCanaryPEMRE        = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	handoffANSICSIRE          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 	handoffANSIOSCRE          = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
 	handoffBidiRE             = regexp.MustCompile("[\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]")

@@ -466,7 +466,7 @@ func (a *Application) executeManualRecoverySwitch(
 	}
 
 	now := autoSwapNow().UTC()
-	a.recordManualSwitch(targetEmail)
+	a.traceStateSaveError(a.recordManualSwitch(targetEmail))
 	if s != nil {
 		s.lastManualSwitchEmail = targetEmail
 		s.lastManualSwitchAt = now

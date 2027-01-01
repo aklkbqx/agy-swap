@@ -22,6 +22,10 @@ import (
 
 func newSessionGuardTestApp(t *testing.T) (*Application, *bytes.Buffer, *bytes.Buffer) {
 	t.Helper()
+	// Running the suite inside a supervised agy session sets these, and
+	// reconcileActiveSession then skips its work. Tests must not depend on that.
+	t.Setenv("AGY_SWAP_SKIP_SYNC", "")
+	t.Setenv(supervisorPIDEnv, "")
 	paths := testPaths(t)
 	var out, errOut bytes.Buffer
 	in := bytes.NewBuffer(nil)

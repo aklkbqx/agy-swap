@@ -1248,6 +1248,62 @@ func TestProactiveCompactorClearsVerifyBackoffOnPoolWake(t *testing.T) {
 	}
 }
 
+func TestProactiveCompactorKeepsVerifyBackoffAcrossRoutineWrites(t *testing.T) {
+	a, _, _ := newPhaseTestApp(t)
+	now := time.Now().UTC()
+	accs := NewAccounts()
+	accs.Set(compactTestEmail, seedFamilyQuotaAccount(compactTestEmail, "g1-ultra-tier", "Google AI Ultra", 8, 50, now))
+	if err := a.store.Save(accs); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := a.loadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.AutoSwap.Enabled = true
+	settings.AutoSwap.Mode = "turn-boundary"
+	if err = a.store.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	comp := a.newProactiveCompactor(&runNowSession{cwd: a.paths.Home, settings: settings})
+	if comp == nil {
+		t.Fatal("expected non-nil compactor")
+	}
+	comp.verifyBackoffFn = func() time.Duration { return 5 * time.Minute }
+	comp.setVerifyBackoff(compactTestEmail, now)
+
+	loaded, err := a.store.Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, ok := loaded.Get(compactTestEmail)
+	if !ok {
+		t.Fatal("seeded account is missing")
+	}
+	before := StatFingerprint(a.store.QuotaCachePath())
+	if err := a.store.SaveQuotaCache(map[string]QuotaCacheUpdate{
+		compactTestEmail: {Snapshot: getMap(acc["quota_snapshot"]), HasSnapshot: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if StatFingerprint(a.store.QuotaCachePath()).Equal(before) {
+		t.Fatal("the quota cache write did not change the file")
+	}
+	comp.refreshPoolWatch()
+	if !comp.inVerifyBackoff(compactTestEmail, now) {
+		t.Fatal("a routine quota cache write must not cancel the backoff")
+	}
+
+	acc["note"] = "routine save"
+	if err := a.store.Save(loaded); err != nil {
+		t.Fatal(err)
+	}
+	comp.refreshPoolWatch()
+	if !comp.inVerifyBackoff(compactTestEmail, now) {
+		t.Fatal("a routine accounts save must not cancel the backoff")
+	}
+}
+
 func TestProactiveCompactorIgnoresAuto429CooldownAndExpiredResetMaskingHealthyQuota(t *testing.T) {
 	a, _, _ := newPhaseTestApp(t)
 	now := time.Date(2026, 12, 9, 2, 47, 16, 0, time.UTC)

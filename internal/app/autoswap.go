@@ -177,37 +177,126 @@ func accountIsFreeTier(account Account) bool {
 	return info.Class == tierClassFree || (!info.Paid && info.Trial)
 }
 
+// breakerHoldRetry is how often a trip that could not be saved is tried again.
+const breakerHoldRetry = 30 * time.Second
+
+// breakerHold remembers a circuit breaker trip that never reached the disk, so
+// this process keeps honoring it.
+type breakerHold struct {
+	reason    string
+	trippedAt string
+	retryAt   time.Time
+}
+
+// loadAutoSwapState reads the saved state and applies any unsaved trip on top.
 func (a *Application) loadAutoSwapState() AutoSwapState {
-	rt := a.loadNotificationState()
-	if rt.AutoSwap == nil {
-		return AutoSwapState{}
+	var state AutoSwapState
+	if rt := a.loadNotificationState(); rt.AutoSwap != nil {
+		state = *rt.AutoSwap
 	}
-	return *rt.AutoSwap
+	a.breakerMu.Lock()
+	if a.breaker == nil || state.CircuitOpen {
+		a.breaker = nil
+		a.breakerMu.Unlock()
+		return state
+	}
+	state.CircuitOpen = true
+	state.CircuitReason = a.breaker.reason
+	state.CircuitTrippedAt = a.breaker.trippedAt
+	now := time.Now()
+	retry := !now.Before(a.breaker.retryAt)
+	if retry {
+		a.breaker.retryAt = now.Add(breakerHoldRetry)
+	}
+	a.breakerMu.Unlock()
+	if retry {
+		a.traceStateSaveError(a.persistAutoSwapState(state))
+	}
+	return state
 }
 
-func (a *Application) saveAutoSwapState(state AutoSwapState) {
+// persistAutoSwapState writes the state and reports a failed lock or write.
+func (a *Application) persistAutoSwapState(state AutoSwapState) error {
 	rt := a.loadNotificationState()
-	copyState := state
-	rt.AutoSwap = &copyState
-	a.saveNotificationState(rt)
+	return a.mergeRuntimeState(rt.Sent, rt.Last, &state, true)
 }
 
-func (a *Application) recordManualSwitch(email string) {
-	norm := normalizeEmail(email)
-	if a == nil || norm == "" || strings.TrimSpace(a.paths.RuntimeState) == "" {
+// saveAutoSwapState writes the state. A trip that cannot be written stays in
+// force in this process.
+func (a *Application) saveAutoSwapState(state AutoSwapState) {
+	err := a.persistAutoSwapState(state)
+	if err == nil {
 		return
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
+	a.traceStateSaveError(err)
+	if state.CircuitOpen {
+		a.breakerMu.Lock()
+		a.breaker = &breakerHold{
+			reason:    state.CircuitReason,
+			trippedAt: state.CircuitTrippedAt,
+			retryAt:   time.Now().Add(breakerHoldRetry),
 		}
+		a.breakerMu.Unlock()
 	}
+}
+
+// saveAutoSwapReset writes a state whose breaker the user closed. The breaker
+// stays open in this process when the write fails.
+func (a *Application) saveAutoSwapReset(state AutoSwapState) error {
+	if err := a.persistAutoSwapState(state); err != nil {
+		a.traceStateSaveError(err)
+		return err
+	}
+	a.breakerMu.Lock()
+	a.breaker = nil
+	a.breakerMu.Unlock()
+	return nil
+}
+
+// lockAutoSwap takes the lock shared by every terminal that switches accounts.
+// The returned lock may be nil when no config directory is set; closing it is safe.
+func (a *Application) lockAutoSwap() (*fileLock, error) {
+	lockPath := autoSwapLockPath(a.paths.ConfigDir)
+	if lockPath == "" {
+		return nil, nil
+	}
+	if err := ensurePrivateDir(filepath.Dir(lockPath)); err != nil {
+		return nil, fmt.Errorf("lock auto-swap: %w", err)
+	}
+	lock, err := acquireFileLock(lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("lock auto-swap: %w", err)
+	}
+	return lock, nil
+}
+
+// lockAutoSwapOrTrace is for bookkeeping that must still run without the lock.
+func (a *Application) lockAutoSwapOrTrace() *fileLock {
+	lock, err := a.lockAutoSwap()
+	if err != nil {
+		a.traceJournal("state", "lock_failed", "", "", err.Error(), 0, 0, nil)
+	}
+	return lock
+}
+
+func (a *Application) recordManualSwitch(email string) error {
+	if a == nil || normalizeEmail(email) == "" || strings.TrimSpace(a.paths.RuntimeState) == "" {
+		return nil
+	}
+	lock, err := a.lockAutoSwap()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	return a.recordManualSwitchLocked(email)
+}
+
+// recordManualSwitchLocked requires the caller to hold the auto-swap lock.
+func (a *Application) recordManualSwitchLocked(email string) error {
 	state := a.loadAutoSwapState()
-	state.LastManualSwitchEmail = norm
+	state.LastManualSwitchEmail = normalizeEmail(email)
 	state.LastManualSwitchAt = isoTime(autoSwapNow().UTC())
-	a.saveAutoSwapState(state)
+	return a.persistAutoSwapState(state)
 }
 
 func (a *Application) tripAutoSwapCircuit(state *AutoSwapState, now time.Time, reason string) {
@@ -422,13 +511,8 @@ func (a *Application) recordSwapTransitionAndCheckPingPong(from, to, class strin
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	state := a.loadAutoSwapState()
 	reason, tripped := state.recordSwapTransitionAndCheckPingPong(from, to, class, minDwell, now)
 	a.saveAutoSwapState(state)
@@ -439,13 +523,8 @@ func (a *Application) recordZeroProgressSwap(completedTurns int, lifetime time.D
 	if a == nil || isOneShotFallback {
 		return false
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	state := a.loadAutoSwapState()
 	tripped := state.recordZeroProgressSwap(completedTurns, lifetime, false)
 	a.saveAutoSwapState(state)
@@ -456,13 +535,8 @@ func (a *Application) recordZeroProgressSwapForAccount(email string, completedTu
 	if a == nil || isOneShotFallback {
 		return false
 	}
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	state := a.loadAutoSwapState()
 	tripped := state.recordZeroProgressSwapForAccount(email, completedTurns, lifetime, false, autoSwapNow().UTC())
 	a.saveAutoSwapState(state)
@@ -520,13 +594,8 @@ func (a *Application) attemptGuardrailedAutoSwap(ctx context.Context, activeEmai
 }
 
 func (a *Application) attemptGuardrailedAutoSwapFor(ctx context.Context, activeEmail, profileName string, need autoSwapNeed, now time.Time) autoSwapOutcome {
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
-	}
+	lock := a.lockAutoSwapOrTrace()
+	defer func() { _ = lock.Close() }()
 	return a.attemptGuardrailedAutoSwapLockedWithContext(ctx, activeEmail, "", profileName, need, now, true)
 }
 
@@ -1188,13 +1257,11 @@ func (a *Application) cmdAutoSwapStatus(opts extendedOptions, settings AppSettin
 }
 
 func (a *Application) cmdAutoSwapReset(opts extendedOptions, suspendedEmails []string) int {
-	if lockPath := autoSwapLockPath(a.paths.ConfigDir); lockPath != "" {
-		if ensurePrivateDir(filepath.Dir(lockPath)) == nil {
-			if lock, err := acquireFileLock(lockPath); err == nil {
-				defer func() { _ = lock.Close() }()
-			}
-		}
+	lock, err := a.lockAutoSwap()
+	if err != nil {
+		return a.extendedError("auto-swap reset", opts, err)
 	}
+	defer func() { _ = lock.Close() }()
 	state := a.loadAutoSwapState()
 	kept, swaps1h, swaps24h := pruneRollingTimestamps(state.SwapTimestamps, time.Now().UTC())
 	state.SwapTimestamps = kept
@@ -1215,7 +1282,9 @@ func (a *Application) cmdAutoSwapReset(opts extendedOptions, suspendedEmails []s
 	state.AccountZeroProgress = nil
 	state.AccountLastZeroProgressAt = nil
 	state.RecentTransitions = nil
-	a.saveAutoSwapState(state)
+	if err := a.saveAutoSwapReset(state); err != nil {
+		return a.extendedError("auto-swap reset", opts, err)
+	}
 	var warnings []string
 	if len(suspendedEmails) > 0 {
 		warnings = append(warnings, fmt.Sprintf("%d account(s) still marked SUSPENDED (%s); remove or resolve them before auto-swapping", len(suspendedEmails), strings.Join(suspendedEmails, ", ")))

@@ -73,7 +73,7 @@ func TestWatchdogDwellAndCriticalImmediateRemediation(t *testing.T) {
 		},
 		isProcessAlive: func(int) bool { return true },
 	}
-	opts := watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144, IdleMin: 5 * time.Minute}
+	opts := watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144, IdleMin: 5 * time.Minute, ShutdownSimulators: true}
 
 	// First tick at T+0: starts dwell, must NOT shut down simulator yet.
 	rep1 := runWatchdogTick(context.Background(), opts, deps)
@@ -303,7 +303,7 @@ func TestWatchdogFailedSimShutdownNotRemediated(t *testing.T) {
 		},
 		isProcessAlive: func(int) bool { return false },
 	}
-	rep := runWatchdogTick(context.Background(), watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144}, deps)
+	rep := runWatchdogTick(context.Background(), watchdogOptions{Once: true, Dwell: 30 * time.Second, SwapMB: 6144, ShutdownSimulators: true}, deps)
 	if len(rep.Actions) != 1 || rep.Actions[0].Kind != "shutdown_simulators" || rep.Actions[0].Executed {
 		t.Fatalf("expected Executed=false for failed shutdown_simulators, got %+v", rep.Actions)
 	}
@@ -453,5 +453,59 @@ func TestProbeProcessFootprintFallbackGetsFreshContext(t *testing.T) {
 	}
 	if psErr != nil || mb != 256 || src != "rss_fallback" {
 		t.Fatalf("ps fallback failed with stale context: psErr=%v mb=%d src=%q", psErr, mb, src)
+	}
+}
+
+func TestWatchdogLeavesSimulatorsAloneByDefault(t *testing.T) {
+	opts, err := parseWatchdogOptions([]string{"--once"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.ShutdownSimulators {
+		t.Fatal("simulator shutdown must be opt-in")
+	}
+	listed, stopped := 0, 0
+	now := time.Date(2026, 12, 10, 7, 0, 0, 0, time.UTC)
+	deps := watchdogDeps{
+		paths: testPaths(t),
+		now:   func() time.Time { return now },
+		sleep: sleepWithContext,
+		probeMem: func() HostMemorySnapshot {
+			return HostMemorySnapshot{Supported: true, VMPressureLevel: vmPressureCritical}
+		},
+		listSimulators: func(context.Context) ([]bootedSimulatorDevice, error) {
+			listed++
+			return []bootedSimulatorDevice{{UDID: "SIM-1", Name: "iPhone 16", State: "Booted"}}, nil
+		},
+		shutdownSimulators: func(context.Context) error { stopped++; return nil },
+		isProcessAlive:     func(int) bool { return true },
+	}
+	runWatchdogTick(context.Background(), opts, deps)
+	if listed != 0 || stopped != 0 {
+		t.Fatalf("default watchdog touched simulators: listed=%d stopped=%d", listed, stopped)
+	}
+
+	opts, err = parseWatchdogOptions([]string{"--once", "--shutdown-simulators"})
+	if err != nil || !opts.ShutdownSimulators {
+		t.Fatalf("--shutdown-simulators not accepted: opts=%+v err=%v", opts, err)
+	}
+	runWatchdogTick(context.Background(), opts, deps)
+	if stopped != 1 {
+		t.Fatalf("opted-in watchdog did not shut down simulators: stopped=%d", stopped)
+	}
+}
+
+func TestWatchdogPlistCarriesSimulatorChoice(t *testing.T) {
+	opts, err := parseWatchdogOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const flag = "<string>--shutdown-simulators</string>"
+	if xml := buildWatchdogLaunchAgentPlist("/tmp/home", "/tmp/agy-swap", opts); strings.Contains(xml, flag) {
+		t.Fatalf("default plist shuts down simulators:\n%s", xml)
+	}
+	opts.ShutdownSimulators = true
+	if xml := buildWatchdogLaunchAgentPlist("/tmp/home", "/tmp/agy-swap", opts); !strings.Contains(xml, flag) {
+		t.Fatalf("plist lost --shutdown-simulators:\n%s", xml)
 	}
 }

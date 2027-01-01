@@ -163,7 +163,7 @@ func (h *WSHub) ClientCount() int {
 // (either `X-Swap-Token` upgrade header OR first-frame JSON `{"type":"auth","token":"..."}`),
 // sends an initial snapshot frame, and streams coalesced updates until disconnect.
 func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot func(context.Context) Snapshot) {
-	if !isLoopbackHostHeader(r.Host) || !isLoopbackOrigin(r.Header.Get("Origin")) {
+	if !isAllowedLocalRequest(r) {
 		http.Error(w, "forbidden cross-origin websocket", http.StatusForbidden)
 		return
 	}
@@ -187,13 +187,9 @@ func (h *WSHub) ServeWS(w http.ResponseWriter, r *http.Request, initialSnapshot 
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	if !headerAuthed && h.allowAuthTry != nil {
-		if ok, _ := h.allowAuthTry(); !ok {
-			http.Error(w, "too many failed auth attempts", http.StatusTooManyRequests)
-			return
-		}
-	}
-
+	// A client without a header token may still send a valid one in its first
+	// frame, so the cooldown does not apply yet. pendingAuthSem and
+	// wsAuthTimeout limit how many such connections can wait.
 	var releasePendingOnce sync.Once
 	releasePendingAuth := func() {}
 	if !headerAuthed && h.pendingAuthSem != nil {

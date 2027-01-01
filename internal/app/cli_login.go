@@ -238,7 +238,7 @@ func (a *Application) finalizeAddedAccountSession(ctx context.Context, savedEmai
 	}
 	if activeEmail != "" && savedToken != "" {
 		if a.credentials.Apply(ctx, savedToken, activeEmail) {
-			a.recordManualSwitch(activeEmail)
+			a.traceStateSaveError(a.recordManualSwitch(activeEmail))
 		}
 	}
 }

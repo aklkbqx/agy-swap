@@ -385,7 +385,10 @@ func (a *Application) newProactiveCompactor(s *runNowSession) *proactiveCompacto
 		return a.ensureProactiveSwapReady(ctx, nil, settings, email, autoSwapNow())
 	}
 	var watchPaths []string
-	for _, pth := range []string{a.paths.Accounts, a.store.QuotaCachePath(), a.paths.Settings, a.paths.PoolWakePath()} {
+	// The quota cache and accounts files are left out: every status line render
+	// and quota refresh rewrites them, which would cancel the backoff at once.
+	// Changes that make an account usable again touch the pool wake file.
+	for _, pth := range []string{a.paths.Settings, a.paths.PoolWakePath()} {
 		if strings.TrimSpace(pth) != "" {
 			watchPaths = append(watchPaths, pth)
 		}
