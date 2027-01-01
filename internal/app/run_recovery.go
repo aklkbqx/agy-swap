@@ -585,8 +585,12 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 			})
 			a.reconcileActiveSession(context.Background())
 			exitCode := a.finishRunExit(ctx, s.command, s.opts, child.WaitErr)
-			if paneTracker != nil && exitCode == 0 && ctx.Err() == nil && child.WaitErr == nil {
-				paneTracker.MarkCleanExit()
+			if paneTracker != nil {
+				if exitCode == 0 && ctx.Err() == nil && child.WaitErr == nil {
+					paneTracker.MarkCleanExit()
+				} else {
+					paneTracker.MarkAbortedExit()
+				}
 			}
 			return exitCode
 		}
@@ -594,6 +598,9 @@ func (a *Application) superviseRunNow(ctx context.Context, s *runNowSession) int
 		next, code, relaunch := a.recoverRunNowWithContext(ctx, s, child, history, authMismatches, sessionEmail, sessionLogPath, currentArgs, attempt, launchTime, lastWasOneShotFallback)
 		lastWasOneShotFallback = false
 		if !relaunch {
+			if paneTracker != nil {
+				paneTracker.MarkAbortedExit()
+			}
 			return code
 		}
 		currentArgs, history, authMismatches, pendingFallback = next.Args, next.History, next.AuthMismatches, next.ResumeFallback

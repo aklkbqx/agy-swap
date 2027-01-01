@@ -52,12 +52,15 @@ type PaneCheckpoint struct {
 }
 
 type sysHoldPaneSyncPayload struct {
-	PaneID     string
-	TurnState  string
-	ConvID     string
-	Project    string
-	WaitDetail string
-	CleanExit  bool
+	PaneID       string
+	TurnState    string
+	ConvID       string
+	Project      string
+	WaitDetail   string
+	CleanExit    bool
+	SessionStart bool
+	Park         bool
+	LaunchGen    uint64
 }
 
 func isSafeIdentifierToken(raw string) bool {
@@ -367,27 +370,53 @@ func resolveSysHoldBinary(home, override string) string {
 	return ""
 }
 
+func buildSysHoldPaneStatusArgs(p sysHoldPaneSyncPayload) []string {
+	convID := strings.TrimSpace(p.ConvID)
+	project := strings.TrimSpace(p.Project)
+	if p.Park {
+		args := []string{"pane", "status", "--park", "--agent", "agy"}
+		if convID != "" {
+			args = append(args, "--session", convID)
+		}
+		if project != "" {
+			args = append(args, "--repo", project)
+		}
+		return append(args, "--", p.PaneID, "done")
+	}
+	status := mapTurnStateToSysHoldStatus(p.TurnState, p.CleanExit)
+	args := []string{"pane", "status"}
+	if p.SessionStart && convID != "" && (status == "idle" || status == "working") {
+		args = append(args, "--session-start")
+	}
+	if strings.TrimSpace(p.WaitDetail) != "" && !p.CleanExit {
+		args = append(args, "--detail", p.WaitDetail)
+	}
+	args = append(args, "--agent", "agy")
+	if convID != "" {
+		args = append(args, "--session", convID)
+	}
+	if project != "" {
+		args = append(args, "--repo", project)
+	}
+	return append(args, "--", p.PaneID, status)
+}
+
 func defaultSysHoldPaneSync(home string) func(context.Context, sysHoldPaneSyncPayload) error {
 	return func(ctx context.Context, p sysHoldPaneSyncPayload) error {
 		bin := resolveSysHoldBinary(home, "")
 		if bin == "" || strings.TrimSpace(p.PaneID) == "" {
 			return nil
 		}
-		status := mapTurnStateToSysHoldStatus(p.TurnState, p.CleanExit)
-		args := []string{"pane", "status"}
-		if strings.TrimSpace(p.WaitDetail) != "" && !p.CleanExit {
-			args = append(args, "--detail", p.WaitDetail)
-		}
-		args = append(args, "--agent", "agy")
-		if strings.TrimSpace(p.ConvID) != "" {
-			args = append(args, "--session", p.ConvID)
-		}
-		if strings.TrimSpace(p.Project) != "" {
-			args = append(args, "--repo", p.Project)
-		}
-		args = append(args, "--", p.PaneID, status)
+		args := buildSysHoldPaneStatusArgs(p)
 		cmd := exec.CommandContext(ctx, bin, args...)
-		return cmd.Run()
+		out, err := cmd.CombinedOutput()
+		if err != nil && p.SessionStart && strings.Contains(string(out), "session-start") {
+			fallback := p
+			fallback.SessionStart = false
+			retryCmd := exec.CommandContext(ctx, bin, buildSysHoldPaneStatusArgs(fallback)...)
+			return retryCmd.Run()
+		}
+		return err
 	}
 }
 
@@ -397,6 +426,7 @@ type paneCheckpointTracker struct {
 	pid              int
 	mirrorSessionRec bool
 	rec              PaneCheckpoint
+	launchGen        uint64
 	swarm            *swarmActivityProbe
 	syncFn           func(context.Context, sysHoldPaneSyncPayload) error
 	syncCh           chan sysHoldPaneSyncPayload
@@ -469,9 +499,42 @@ func newPaneCheckpointTrackerWithDeps(
 
 func (t *paneCheckpointTracker) runSyncLoop() {
 	defer close(t.doneCh)
+	var boundConvID string
+	var boundLaunchGen uint64
 	for payload := range t.syncCh {
 		ctx, cancel := context.WithTimeout(context.Background(), sysHoldSyncTimeout)
-		_ = t.syncFn(ctx, payload)
+		if payload.Park {
+			_ = t.syncFn(ctx, payload)
+			boundConvID = ""
+			boundLaunchGen = 0
+			cancel()
+			continue
+		}
+		convID := strings.TrimSpace(payload.ConvID)
+		needStart := convID != "" && (convID != boundConvID || payload.LaunchGen != boundLaunchGen)
+		status := mapTurnStateToSysHoldStatus(payload.TurnState, payload.CleanExit)
+		if needStart && status == "waiting" {
+			bind := sysHoldPaneSyncPayload{
+				PaneID:       payload.PaneID,
+				TurnState:    "working",
+				ConvID:       payload.ConvID,
+				Project:      payload.Project,
+				SessionStart: true,
+				LaunchGen:    payload.LaunchGen,
+			}
+			if err := t.syncFn(ctx, bind); err == nil {
+				boundConvID = convID
+				boundLaunchGen = payload.LaunchGen
+			}
+			payload.SessionStart = false
+			_ = t.syncFn(ctx, payload)
+		} else {
+			payload.SessionStart = needStart
+			if err := t.syncFn(ctx, payload); err == nil && convID != "" {
+				boundConvID = convID
+				boundLaunchGen = payload.LaunchGen
+			}
+		}
 		cancel()
 	}
 }
@@ -498,7 +561,7 @@ func (t *paneCheckpointTracker) Close() {
 	})
 }
 
-func (t *paneCheckpointTracker) enqueueSyncLocked() {
+func (t *paneCheckpointTracker) enqueueSyncLocked(park bool) {
 	if t.closed || !t.rec.InSysHold || t.syncCh == nil {
 		return
 	}
@@ -509,6 +572,8 @@ func (t *paneCheckpointTracker) enqueueSyncLocked() {
 		Project:    t.rec.Project,
 		WaitDetail: t.rec.WaitDetail,
 		CleanExit:  t.rec.CleanExit,
+		Park:       park,
+		LaunchGen:  t.launchGen,
 	}
 	select {
 	case t.syncCh <- payload:
@@ -524,7 +589,7 @@ func (t *paneCheckpointTracker) enqueueSyncLocked() {
 	}
 }
 
-func (t *paneCheckpointTracker) persistLocked(syncSysHold bool) {
+func (t *paneCheckpointTracker) persistLocked(syncSysHold, park bool) {
 	nowStr := isoTime(t.now().UTC())
 	t.rec.UpdatedAt = nowStr
 	recCopy := t.rec
@@ -532,7 +597,7 @@ func (t *paneCheckpointTracker) persistLocked(syncSysHold bool) {
 	pid := t.pid
 	mirror := t.mirrorSessionRec
 	if syncSysHold {
-		t.enqueueSyncLocked()
+		t.enqueueSyncLocked(park)
 	}
 	_ = WritePaneCheckpoint(paths, recCopy)
 	if mirror && pid > 0 {
@@ -556,7 +621,7 @@ func (t *paneCheckpointTracker) RecordChildPID(childPID int) {
 	}
 	t.mu.Lock()
 	t.rec.ChildPID = childPID
-	t.persistLocked(false)
+	t.persistLocked(false, false)
 	t.mu.Unlock()
 }
 
@@ -565,6 +630,7 @@ func (t *paneCheckpointTracker) RecordLaunch(account, cwd, convID, model string,
 		return
 	}
 	t.mu.Lock()
+	t.launchGen++
 	if strings.TrimSpace(account) != "" {
 		t.rec.Account = strings.TrimSpace(account)
 	}
@@ -591,7 +657,7 @@ func (t *paneCheckpointTracker) RecordLaunch(account, cwd, convID, model string,
 		t.rec.TurnState = "idle"
 	}
 	t.refreshSubagentsLocked()
-	t.persistLocked(true)
+	t.persistLocked(true, false)
 	t.mu.Unlock()
 }
 
@@ -625,7 +691,7 @@ func (t *paneCheckpointTracker) RecordTurnState(convID, turnState, detail, model
 	}
 	t.refreshSubagentsLocked()
 	changed := normState != prevState || t.rec.ConversationID != prevConv || t.rec.WaitDetail != prevDetail
-	t.persistLocked(changed)
+	t.persistLocked(changed, false)
 	t.mu.Unlock()
 }
 
@@ -638,7 +704,21 @@ func (t *paneCheckpointTracker) MarkCleanExit() {
 	t.rec.TurnState = "idle"
 	t.rec.WaitDetail = ""
 	t.refreshSubagentsLocked()
-	t.persistLocked(true)
+	t.persistLocked(true, true)
+	t.mu.Unlock()
+	t.Close()
+}
+
+func (t *paneCheckpointTracker) MarkAbortedExit() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.rec.CleanExit = false
+	t.rec.TurnState = "idle"
+	t.rec.WaitDetail = ""
+	t.refreshSubagentsLocked()
+	t.persistLocked(true, true)
 	t.mu.Unlock()
 	t.Close()
 }

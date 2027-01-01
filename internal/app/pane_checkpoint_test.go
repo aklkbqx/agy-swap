@@ -244,3 +244,124 @@ func TestPaneCheckpointRejectsUnsafeTBTaskIDAndSerializesSessionUpdates(t *testi
 		t.Fatalf("lost concurrent update fields in session state: %+v", rec)
 	}
 }
+
+func TestPaneCheckpointSessionStartRelaunchSwitchWaitingAndExits(t *testing.T) {
+	paths := testPaths(t)
+	var mu sync.Mutex
+	var events []sysHoldPaneSyncPayload
+	received := make(chan struct{}, 16)
+	tracker := newPaneCheckpointTrackerWithDeps(
+		paths,
+		paths.Home,
+		os.Getpid(),
+		"pane_session_start",
+		true,
+		"/tmp/proj",
+		false,
+		func(_ context.Context, p sysHoldPaneSyncPayload) error {
+			mu.Lock()
+			events = append(events, p)
+			mu.Unlock()
+			received <- struct{}{}
+			return nil
+		},
+		time.Now,
+	)
+	waitFor := func(n int) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			mu.Lock()
+			got := len(events)
+			mu.Unlock()
+			if got >= n {
+				return
+			}
+			select {
+			case <-received:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d events (got %d)", n, got)
+			}
+		}
+	}
+
+	// 1) RecordLaunch with conv1 emits --session-start.
+	tracker.RecordLaunch("a@example.invalid", "/tmp/proj", "conv1", "", true)
+	waitFor(1)
+	// 2) Relaunch / account swap with SAME conv1 increments launchGen and emits --session-start again.
+	tracker.RecordLaunch("b@example.invalid", "/tmp/proj", "conv1", "", true)
+	waitFor(2)
+	// 3) Conversation switch conv1 -> conv2 emits --session-start.
+	tracker.RecordTurnState("conv2", "working", "", "")
+	waitFor(3)
+	// 4) Brand-new conv3 arriving first as waiting_user sends working --session-start then waiting.
+	tracker.RecordTurnState("conv3", "waiting_user", "ask_question", "")
+	waitFor(5)
+	// 5) MarkCleanExit sends Park=true with CleanExit=true.
+	tracker.MarkCleanExit()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 6 {
+		t.Fatalf("events len = %d, want 6: %+v", len(events), events)
+	}
+	if !events[0].SessionStart || events[0].ConvID != "conv1" {
+		t.Fatalf("events[0] = %+v, want SessionStart conv1", events[0])
+	}
+	if !events[1].SessionStart || events[1].ConvID != "conv1" || events[1].LaunchGen <= events[0].LaunchGen {
+		t.Fatalf("events[1] = %+v, want relaunch SessionStart conv1 with higher launchGen", events[1])
+	}
+	if !events[2].SessionStart || events[2].ConvID != "conv2" {
+		t.Fatalf("events[2] = %+v, want SessionStart conv2", events[2])
+	}
+	if !events[3].SessionStart || events[3].ConvID != "conv3" || events[3].TurnState != "working" {
+		t.Fatalf("events[3] = %+v, want bind working SessionStart conv3", events[3])
+	}
+	if events[4].SessionStart || events[4].ConvID != "conv3" || events[4].TurnState != "waiting_user" || events[4].WaitDetail != "ask_question" {
+		t.Fatalf("events[4] = %+v, want waiting_user ask_question conv3", events[4])
+	}
+	if !events[5].Park || !events[5].CleanExit {
+		t.Fatalf("events[5] = %+v, want Park=true CleanExit=true", events[5])
+	}
+
+	argsStart := buildSysHoldPaneStatusArgs(events[0])
+	if !strings.Contains(strings.Join(argsStart, " "), "--session-start") {
+		t.Fatalf("buildSysHoldPaneStatusArgs(start) = %v", argsStart)
+	}
+	argsPark := buildSysHoldPaneStatusArgs(events[5])
+	if !strings.Contains(strings.Join(argsPark, " "), "--park") || argsPark[len(argsPark)-1] != "done" {
+		t.Fatalf("buildSysHoldPaneStatusArgs(park) = %v", argsPark)
+	}
+
+	// 6) Verify MarkAbortedExit emits Park=true with CleanExit=false and preserves CleanExit=false on disk.
+	var mu2 sync.Mutex
+	var aborted []sysHoldPaneSyncPayload
+	got2 := make(chan struct{}, 4)
+	tracker2 := newPaneCheckpointTrackerWithDeps(
+		paths, paths.Home, os.Getpid(), "pane_abort", true, "/tmp/proj", false,
+		func(_ context.Context, p sysHoldPaneSyncPayload) error {
+			mu2.Lock()
+			aborted = append(aborted, p)
+			mu2.Unlock()
+			got2 <- struct{}{}
+			return nil
+		},
+		time.Now,
+	)
+	tracker2.RecordLaunch("a@example.invalid", "/tmp/proj", "convA", "", true)
+	select {
+	case <-got2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tracker2 launch sync")
+	}
+	tracker2.MarkAbortedExit()
+	mu2.Lock()
+	defer mu2.Unlock()
+	if len(aborted) != 2 || !aborted[1].Park || aborted[1].CleanExit {
+		t.Fatalf("MarkAbortedExit events = %+v, want Park=true CleanExit=false", aborted)
+	}
+	cp, ok := ReadPaneCheckpoint(paths, "pane_abort")
+	if !ok || cp.CleanExit || cp.TurnState != "idle" {
+		t.Fatalf("pane_abort checkpoint = ok=%v cp=%+v, want CleanExit=false TurnState=idle", ok, cp)
+	}
+}
